@@ -91,6 +91,13 @@ use super::{
     AccountCacheDiagnostics, AccountJournalDiagnostics,
     account_cache::AccountCacheLedger,
     account_journal::AccountJournalLedger,
+    generated::{
+        ACCESS_LIST_ADDRESS_PAIR_BOUND, ACCESS_LIST_CONSTRUCTION_OTHER_PAIR_BOUND,
+        ACCESS_LIST_CONSTRUCTION_PAIR_BOUND, ACCOUNT_CACHE_WORK_BOUND,
+        ACCOUNT_JOURNAL_OPCODE_BUDGETS, ACCOUNT_JOURNAL_WORK_BOUND, STORAGE_JOURNAL_WORK_BOUND,
+        STORAGE_TRANSITION_WORK_BOUND,
+    },
+    model::checked_selector_bound,
     storage_journal::StorageJournalLedger,
     storage_transition::{StorageTransitionLedger, StorageTransitionReceipt},
     transient_journal::TransientStorageJournalLedger,
@@ -101,7 +108,7 @@ use super::{
     CodePreparationSelectors, MemorySelectors, OperationModelInput, OperationPricingInput,
     OperationRoute, OperationRoutePricingInput, ResourceSelectors, StorageJournalDiagnostics,
     StorageTransitionDiagnostics, StorageTransitionIncompleteness, TransactionPayloadSelectors,
-    TransientStorageJournalDiagnostics, ZkGasError, ZkGasModel,
+    TransientStorageJournalDiagnostics, UnzenGuardReserves, ZkGasError, ZkGasModel,
 };
 
 /// Per-transaction selectors known before execution begins.
@@ -406,6 +413,8 @@ struct TransactionSelectors {
     storage_transition: Option<StorageTransitionReceipt>,
     /// Independent transaction-local transient map work and distinct materialization scope.
     transient_storage_journal: TransientStorageJournalLedger,
+    /// Successful reduced-scalar work completed even if an ancestor later reverts.
+    successful_ecmul_work_units: u64,
     /// First observation failure that makes this quote untrusted.
     diagnostic: Option<ZkGasAccumulatorError>,
     /// Whether execution emitted any opcode, spawn, or precompile operation event.
@@ -427,6 +436,7 @@ impl TransactionSelectors {
             account_cache_keys: None,
             storage_transition: None,
             transient_storage_journal: TransientStorageJournalLedger::default(),
+            successful_ecmul_work_units: 0,
             diagnostic: None,
             has_operation_trace: false,
         }
@@ -467,6 +477,10 @@ impl From<OperationRoute> for RouteKey {
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ZkGasBlockSnapshot {
+    /// Whether unrelated full-model selectors were intentionally omitted.
+    pub reserve_only: bool,
+    /// Successful ECMUL reduced-scalar work in this finalized prefix.
+    pub successful_ecmul_work_units: u64,
     /// Non-anchor transaction count in this prefix.
     pub started_non_anchor_transactions: u64,
     /// Native value-transfer count in this prefix.
@@ -503,6 +517,37 @@ pub struct ZkGasBlockSnapshot {
 }
 
 impl ZkGasBlockSnapshot {
+    /// Returns raw experimental reserves after validating every required observation.
+    ///
+    /// A retained collector failure invalidates the receipt even if the visible counters are zero.
+    /// These checks share the reference receipt invariants without applying reference tariffs.
+    pub fn unzen_guard_reserves(&self) -> Result<UnzenGuardReserves, ZkGasError> {
+        if let Some(diagnostic) = self.diagnostic {
+            return Err(match diagnostic {
+                ZkGasAccumulatorError::Pricing(error) => error,
+                ZkGasAccumulatorError::ArithmeticOverflow |
+                ZkGasAccumulatorError::CountOverflow => ZkGasError::ArithmeticOverflow,
+                _ => ZkGasError::InvalidInput("unzen_guard_collector_diagnostic"),
+            });
+        }
+        Ok(UnzenGuardReserves {
+            successful_ecmul_work_units: self.successful_ecmul_work_units,
+            effective_access_list_items: checked_selector_bound(
+                "access_list_items",
+                self.access_list_items,
+                super::types::SELECTOR_BOUND,
+            )?,
+            raw_access_list_storage_keys: self.access_list_construction.raw_storage_keys,
+            access_list_same_low32_pairs: self.access_list_construction_pairs()?,
+            access_list_other_key_pairs: self.access_list_construction_other_pairs()?,
+            access_list_address_pairs: self.access_list_address_pairs()?,
+            storage_journal_work_units: self.storage_journal_work_units()?,
+            account_journal_work_units: self.account_journal_work_units()?,
+            account_cache_work_units: self.account_cache_work_units()?,
+            storage_transition_work_units: self.storage_transition_work_units()?,
+        })
+    }
+
     /// Returns complete read-through and forward-map units from validated physical receipts.
     pub fn storage_transition_work_units(&self) -> Result<u64, ZkGasError> {
         let d = self.storage_transition;
@@ -541,8 +586,11 @@ impl ZkGasBlockSnapshot {
         {
             return Err(invalid());
         }
-        ZkGasModel.price_storage_transition_work(d.work_units)?;
-        Ok(d.work_units)
+        checked_selector_bound(
+            "storage_transition_work_units",
+            d.work_units,
+            STORAGE_TRANSITION_WORK_BOUND,
+        )
     }
 
     /// Returns complete progressive block-cache work; partial observations fail closed.
@@ -576,8 +624,7 @@ impl ZkGasBlockSnapshot {
         if d.comparison_equivalents != numerator / 5 + u64::from(numerator % 5 != 0) {
             return Err(ZkGasError::InvalidInput("inconsistent_account_cache_work"));
         }
-        ZkGasModel.price_account_cache_work(d.work_units)?;
-        Ok(d.work_units)
+        checked_selector_bound("account_cache_work_units", d.work_units, ACCOUNT_CACHE_WORK_BOUND)
     }
 
     /// Returns finalized Account work, rejecting missing/duplicate or overflowed captures.
@@ -600,8 +647,11 @@ impl ZkGasBlockSnapshot {
         {
             return Err(ZkGasError::InvalidInput("inconsistent_account_journal_work"));
         }
-        ZkGasModel.price_account_journal_work(self.account_journal.work_units)?;
-        Ok(self.account_journal.work_units)
+        checked_selector_bound(
+            "account_journal_work_units",
+            d.work_units,
+            ACCOUNT_JOURNAL_WORK_BOUND,
+        )
     }
 
     /// Returns checked raw-prefix pairs; an incomplete capture cannot price as zero.
@@ -610,8 +660,11 @@ impl ZkGasBlockSnapshot {
             return Err(ZkGasError::InvalidInput("incomplete_access_list_construction"));
         }
         let pairs = self.access_list_construction.comparison_pairs;
-        ZkGasModel.price_access_list_construction_pairs(pairs)?;
-        Ok(pairs)
+        checked_selector_bound(
+            "access_list_construction_pairs",
+            pairs,
+            ACCESS_LIST_CONSTRUCTION_PAIR_BOUND,
+        )
     }
 
     /// Returns checked different-low32 pairs without treating incomplete captures as zero.
@@ -628,8 +681,11 @@ impl ZkGasBlockSnapshot {
             return Err(ZkGasError::InvalidInput("inconsistent_access_list_construction_pairs"));
         }
         let pairs = self.access_list_construction.other_pairs;
-        ZkGasModel.price_access_list_construction_other_pairs(pairs)?;
-        Ok(pairs)
+        checked_selector_bound(
+            "access_list_construction_other_pairs",
+            pairs,
+            ACCESS_LIST_CONSTRUCTION_OTHER_PAIR_BOUND,
+        )
     }
 
     /// Returns finalized transaction-local raw address pairs, never cross-transaction pairs.
@@ -641,8 +697,7 @@ impl ZkGasBlockSnapshot {
             return Err(ZkGasError::InvalidInput("access_list_address_item_count"));
         }
         let pairs = self.access_list_construction.raw_address_pairs;
-        ZkGasModel.price_access_list_address_pairs(pairs)?;
-        Ok(pairs)
+        checked_selector_bound("access_list_address_pairs", pairs, ACCESS_LIST_ADDRESS_PAIR_BOUND)
     }
 
     /// Returns the aggregate ordinary plus transient journal units within the single priced domain.
@@ -660,8 +715,7 @@ impl ZkGasBlockSnapshot {
             .comparison_work_units_upper
             .checked_add(self.transient_storage_journal.comparison_work_units_upper)
             .ok_or(ZkGasError::ArithmeticOverflow)?;
-        ZkGasModel.price_storage_journal_work(units)?;
-        Ok(units)
+        checked_selector_bound("storage_journal_work_units", units, STORAGE_JOURNAL_WORK_BOUND)
     }
 }
 
@@ -688,6 +742,10 @@ pub struct ZkGasAttemptedBlockSnapshot {
 #[derive(Debug, Default)]
 /// One block-prefix aggregate shared by committed and attempted observations.
 struct SelectorPrefix {
+    /// Whether this prefix omits unrelated full-model selectors.
+    reserve_only: bool,
+    /// Successful ECMUL reduced-scalar work across merged transactions.
+    successful_ecmul_work_units: u64,
     /// Non-anchor transaction count.
     non_anchor_transactions: u64,
     /// Nonzero native-value transfer count.
@@ -743,6 +801,18 @@ impl SelectorPrefix {
         self.transient_storage_journal.merge(transaction.transient_storage_journal.diagnostics());
         if self.diagnostic.is_none() {
             self.diagnostic = transaction.diagnostic;
+        }
+        match self.successful_ecmul_work_units.checked_add(transaction.successful_ecmul_work_units)
+        {
+            Some(units) => self.successful_ecmul_work_units = units,
+            None => {
+                self.diagnostic.get_or_insert(ZkGasAccumulatorError::ArithmeticOverflow);
+            }
+        }
+        if self.reserve_only {
+            // Raw address counts are already checked independently by the construction ledger.
+            self.access_list_items = self.access_list_construction.raw_address_items;
+            return;
         }
         let payload = transaction.transaction_payload.unwrap_or_else(|| {
             self.diagnostic.get_or_insert(ZkGasAccumulatorError::MissingSignedTransactionPayload);
@@ -844,8 +914,10 @@ impl SelectorPrefix {
     }
 
     /// Returns an owned public snapshot of this prefix.
-    fn snapshot(&self) -> ZkGasBlockSnapshot {
+    fn snapshot(&self, include_full: bool) -> ZkGasBlockSnapshot {
         ZkGasBlockSnapshot {
+            reserve_only: self.reserve_only || !include_full,
+            successful_ecmul_work_units: self.successful_ecmul_work_units,
             started_non_anchor_transactions: self.non_anchor_transactions,
             native_value_transfers: self.native_value_transfers,
             authorization_validations: self.authorization_validations,
@@ -853,7 +925,11 @@ impl SelectorPrefix {
             access_list_construction: self.access_list_construction,
             code_preparation: self.code_preparation,
             transaction_payload: self.transaction_payload,
-            operation_routes: self.operation_routes.values().copied().collect(),
+            operation_routes: if include_full {
+                self.operation_routes.values().copied().collect()
+            } else {
+                Vec::new()
+            },
             resources: self.resources.selectors(),
             storage_journal: self.storage_journal,
             account_journal: self.account_journal,
@@ -902,6 +978,38 @@ pub struct ZkGasAccumulator {
 }
 
 impl ZkGasAccumulator {
+    /// Creates independent committed and attempted prefixes for raw reserve collection.
+    pub(crate) fn new_unzen_guard() -> Self {
+        Self {
+            committed: SelectorPrefix { reserve_only: true, ..Default::default() },
+            attempted: SelectorPrefix { reserve_only: true, ..Default::default() },
+            ..Self::default()
+        }
+    }
+
+    /// Whether opcode routes, memory, signed payload and resources are collected.
+    pub(crate) const fn collects_full_model(&self) -> bool {
+        !self.committed.reserve_only
+    }
+
+    /// Returns complete committed raw reserves without materializing full-model route rows.
+    pub(crate) fn committed_unzen_guard_reserves(&self) -> Result<UnzenGuardReserves, ZkGasError> {
+        self.committed.snapshot(false).unzen_guard_reserves()
+    }
+
+    /// Returns complete attempted raw reserves and the count of observed transaction scopes.
+    pub(crate) fn attempted_unzen_guard_reserves(
+        &self,
+    ) -> (Result<UnzenGuardReserves, ZkGasError>, u64) {
+        (self.attempted.snapshot(false).unzen_guard_reserves(), self.attempted_transaction_count)
+    }
+
+    /// Selects opcodes with account, ordinary storage or transient storage journal work.
+    pub(crate) const fn collects_unzen_guard_step(opcode: u8) -> bool {
+        matches!(opcode, 0x54 | 0x55 | 0x5c | 0x5d) ||
+            ACCOUNT_JOURNAL_OPCODE_BUDGETS[opcode as usize] != 0
+    }
+
     /// Retains one policy budget per executed opcode attempt, including early failures.
     pub(crate) fn observe_account_journal_opcode(&mut self, opcode: u8) {
         if let Some(transaction) = self.in_flight.as_mut() {
@@ -1012,7 +1120,9 @@ impl ZkGasAccumulator {
         if self.in_flight.is_some() {
             return Err(ZkGasAccumulatorError::TransactionAlreadyActive);
         }
-        let validation = if metadata.is_anchor && metadata.authorization_validations != 0 {
+        let validation = if !self.collects_full_model() {
+            Ok(())
+        } else if metadata.is_anchor && metadata.authorization_validations != 0 {
             Err(ZkGasError::InvalidInput("anchor_authorization_validations"))
         } else {
             ZkGasModel
@@ -1067,6 +1177,25 @@ impl ZkGasAccumulator {
         let result = self.observe_operation(input);
         self.retain_diagnostic(result.err());
         result
+    }
+
+    /// Records successful ECMUL work independently of model pricing and ancestor disposition.
+    ///
+    /// The caller seals this event at actual revm completion, before any inspector callback.
+    pub(crate) fn observe_successful_ecmul(&mut self, work_units: Option<u64>) {
+        let Some(transaction) = self.in_flight.as_mut() else { return };
+        let next = work_units
+            .ok_or(ZkGasError::MissingInput("successful_ecmul_work_units"))
+            .and_then(|units| {
+                transaction
+                    .successful_ecmul_work_units
+                    .checked_add(units)
+                    .ok_or(ZkGasError::ArithmeticOverflow)
+            });
+        match next {
+            Ok(total) => transaction.successful_ecmul_work_units = total,
+            Err(error) => self.retain_diagnostic(Some(error.into())),
+        }
     }
 
     /// Prices and stages one direct-precompile event.
@@ -1250,14 +1379,14 @@ impl ZkGasAccumulator {
 
     /// Returns an owned committed block snapshot; in-flight data is excluded.
     pub fn committed_snapshot(&self) -> ZkGasBlockSnapshot {
-        self.committed.snapshot()
+        self.committed.snapshot(true)
     }
 
     /// Returns selectors from every transaction whose EVM pricing scope began.
     pub fn attempted_snapshot(&self) -> ZkGasAttemptedBlockSnapshot {
         ZkGasAttemptedBlockSnapshot {
             transaction_count: self.attempted_transaction_count,
-            block: self.attempted.snapshot(),
+            block: self.attempted.snapshot(true),
         }
     }
 
@@ -1804,7 +1933,7 @@ mod priced_journal_scope_tests {
         transaction.storage_journal.diagnostics.comparison_work_units_upper = 1_000_000_000_001;
         let mut prefix = SelectorPrefix::default();
         prefix.merge_transaction(&transaction);
-        let snapshot = prefix.snapshot();
+        let snapshot = prefix.snapshot(true);
         assert_eq!(snapshot.storage_journal.comparison_work_units_upper, 1_000_000_000_001);
         assert_eq!(
             snapshot.shadow_report().status(),
@@ -1986,5 +2115,37 @@ mod storage_transition_scope_tests {
         snapshot.storage_transition = d;
         snapshot.storage_transition.work_units = 1_000_000_000_001;
         assert!(snapshot.storage_transition_work_units().is_err());
+    }
+}
+
+#[cfg(test)]
+mod unzen_guard_tests {
+    use super::*;
+
+    #[test]
+    fn guard_snapshots_require_complete_container_and_access_list_observations() {
+        let mut accumulator = ZkGasAccumulator::new_unzen_guard();
+        accumulator
+            .begin_transaction(TransactionMetadata { access_list_items: 1, ..Default::default() })
+            .unwrap();
+        accumulator.complete_account_journal_population([]).unwrap();
+        accumulator.complete_storage_transition_population([]).unwrap();
+        accumulator.commit_transaction().unwrap();
+        assert_eq!(
+            accumulator.committed_snapshot().unzen_guard_reserves(),
+            Err(ZkGasError::InvalidInput("incomplete_access_list_construction"))
+        );
+
+        let mut accumulator = ZkGasAccumulator::new_unzen_guard();
+        accumulator.begin_transaction(TransactionMetadata::default()).unwrap();
+        accumulator.commit_transaction().unwrap();
+        assert!(accumulator.committed_snapshot().unzen_guard_reserves().is_err());
+
+        let mut accumulator = ZkGasAccumulator::default();
+        accumulator.begin_transaction(TransactionMetadata::default()).unwrap();
+        accumulator.complete_account_journal_population([]).unwrap();
+        accumulator.complete_storage_transition_population([]).unwrap();
+        accumulator.commit_transaction().unwrap();
+        assert!(accumulator.committed_snapshot().unzen_guard_reserves().is_err());
     }
 }

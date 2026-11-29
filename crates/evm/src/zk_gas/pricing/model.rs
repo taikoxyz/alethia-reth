@@ -579,12 +579,11 @@ impl ZkGasModel {
     /// Pairs count raw occurrences in one transaction/owner low32 group. This is deliberately
     /// conservative for duplicate keys and does not claim a universal hash-table-work bound.
     pub fn price_access_list_construction_pairs(self, pairs: u64) -> Result<i128, ZkGasError> {
-        if pairs > ACCESS_LIST_CONSTRUCTION_PAIR_BOUND {
-            return Err(ZkGasError::SelectorOutOfRange {
-                selector: "access_list_construction_pairs",
-                value: pairs,
-            });
-        }
+        let pairs = checked_selector_bound(
+            "access_list_construction_pairs",
+            pairs,
+            ACCESS_LIST_CONSTRUCTION_PAIR_BOUND,
+        )?;
         checked_mul(ACCESS_LIST_CONSTRUCTION_PAIR_TARIFF, pairs)
     }
 
@@ -596,12 +595,11 @@ impl ZkGasModel {
         self,
         pairs: u64,
     ) -> Result<i128, ZkGasError> {
-        if pairs > ACCESS_LIST_CONSTRUCTION_OTHER_PAIR_BOUND {
-            return Err(ZkGasError::SelectorOutOfRange {
-                selector: "access_list_construction_other_pairs",
-                value: pairs,
-            });
-        }
+        let pairs = checked_selector_bound(
+            "access_list_construction_other_pairs",
+            pairs,
+            ACCESS_LIST_CONSTRUCTION_OTHER_PAIR_BOUND,
+        )?;
         checked_mul(ACCESS_LIST_CONSTRUCTION_OTHER_PAIR_TARIFF, pairs)
     }
 
@@ -610,12 +608,11 @@ impl ZkGasModel {
     /// This empirical conservative reserve has its own domain and no second discount; it
     /// neither reuses inner key pairs nor predicts a particular runtime hash allocation.
     pub fn price_access_list_address_pairs(self, pairs: u64) -> Result<i128, ZkGasError> {
-        if pairs > ACCESS_LIST_ADDRESS_PAIR_BOUND {
-            return Err(ZkGasError::SelectorOutOfRange {
-                selector: "access_list_address_pairs",
-                value: pairs,
-            });
-        }
+        let pairs = checked_selector_bound(
+            "access_list_address_pairs",
+            pairs,
+            ACCESS_LIST_ADDRESS_PAIR_BOUND,
+        )?;
         checked_mul(ACCESS_LIST_ADDRESS_PAIR_TARIFF, pairs)
     }
 
@@ -624,46 +621,39 @@ impl ZkGasModel {
     /// This independent domain can exceed the ordinary selector bound. The generated tariff is
     /// already normalized and receives no further discount or per-event rounding.
     pub fn price_storage_journal_work(self, units: u64) -> Result<i128, ZkGasError> {
-        if units > STORAGE_JOURNAL_WORK_BOUND {
-            return Err(ZkGasError::SelectorOutOfRange {
-                selector: "storage_journal_work_units",
-                value: units,
-            });
-        }
+        let units = checked_selector_bound(
+            "storage_journal_work_units",
+            units,
+            STORAGE_JOURNAL_WORK_BOUND,
+        )?;
         checked_mul(STORAGE_JOURNAL_WORK_TARIFF, units)
     }
 
     /// Prices the independent normalized read-through and forward storage-map reserve without a
     /// discount.
     pub fn price_storage_transition_work(self, units: u64) -> Result<i128, ZkGasError> {
-        if units > STORAGE_TRANSITION_WORK_BOUND {
-            return Err(ZkGasError::SelectorOutOfRange {
-                selector: "storage_transition_work_units",
-                value: units,
-            });
-        }
+        let units = checked_selector_bound(
+            "storage_transition_work_units",
+            units,
+            STORAGE_TRANSITION_WORK_BOUND,
+        )?;
         checked_mul(STORAGE_TRANSITION_WORK_TARIFF, units)
     }
 
     /// Prices empirical Account work in its independent domain without another discount.
     pub fn price_account_journal_work(self, units: u64) -> Result<i128, ZkGasError> {
-        if units > ACCOUNT_JOURNAL_WORK_BOUND {
-            return Err(ZkGasError::SelectorOutOfRange {
-                selector: "account_journal_work_units",
-                value: units,
-            });
-        }
+        let units = checked_selector_bound(
+            "account_journal_work_units",
+            units,
+            ACCOUNT_JOURNAL_WORK_BOUND,
+        )?;
         checked_mul(ACCOUNT_JOURNAL_WORK_TARIFF, units)
     }
 
     /// Prices the empirical block-cache proxy in its independent domain without another discount.
     pub fn price_account_cache_work(self, units: u64) -> Result<i128, ZkGasError> {
-        if units > ACCOUNT_CACHE_WORK_BOUND {
-            return Err(ZkGasError::SelectorOutOfRange {
-                selector: "account_cache_work_units",
-                value: units,
-            });
-        }
+        let units =
+            checked_selector_bound("account_cache_work_units", units, ACCOUNT_CACHE_WORK_BOUND)?;
         checked_mul(ACCOUNT_CACHE_WORK_TARIFF, units)
     }
 
@@ -1418,7 +1408,16 @@ fn validate_blob_source_domain(input: &ProposalPricingInput<'_>) -> Result<(), Z
 
 /// Rejects values outside the authenticated selector envelope.
 fn bounded(name: &'static str, value: u64) -> Result<u64, ZkGasError> {
-    if value > SELECTOR_BOUND {
+    checked_selector_bound(name, value, SELECTOR_BOUND)
+}
+
+/// Validates a raw selector's declared domain before either reserve or reference pricing.
+pub(super) fn checked_selector_bound(
+    name: &'static str,
+    value: u64,
+    bound: u64,
+) -> Result<u64, ZkGasError> {
+    if value > bound {
         return Err(ZkGasError::SelectorOutOfRange { selector: name, value });
     }
     Ok(value)

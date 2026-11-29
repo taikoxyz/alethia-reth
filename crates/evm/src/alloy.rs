@@ -28,8 +28,9 @@ use crate::{
         adapter::ZkGasInspector,
         meter::{ZkGasMeter, ZkGasOutcome},
         pricing::{
-            StateAccess, TransactionMetadata, TransactionPayloadSelectors, ZkGasAccumulator,
-            ZkGasAccumulatorError, ZkGasAttemptedBlockSnapshot, ZkGasBlockSnapshot,
+            StateAccess, TransactionMetadata, TransactionPayloadSelectors, UnzenGuardReserves,
+            ZkGasAccumulator, ZkGasAccumulatorError, ZkGasAttemptedBlockSnapshot,
+            ZkGasBlockSnapshot, ZkGasError, ZkGasMode,
         },
     },
 };
@@ -61,9 +62,8 @@ pub struct TaikoEvmWrapper<DB: Database, I, P> {
     /// (reset, intrinsic charge, commit) and an entry reset here would wipe the intrinsic zk
     /// gas it charges before execution.
     reset_zk_gas_per_transact: bool,
-    /// Runtime collection switch. Disabled by default;
-    /// [`ZkGasMode`](crate::zk_gas::pricing::ZkGasMode) owns explicit activation.
-    collect_zk_gas_pricing: bool,
+    /// Collection mode installed on either execution path. Disabled by default.
+    zk_gas_mode: ZkGasMode,
     /// Temporary guard used by pre-block system calls, which are outside the block transaction
     /// workload calibrated by schema 9.
     suspend_zk_gas_pricing: bool,
@@ -77,7 +77,7 @@ impl<DB: Database, I, P> TaikoEvmWrapper<DB, I, P> {
             inspect,
             derive_anchor_ctx: true,
             reset_zk_gas_per_transact: true,
-            collect_zk_gas_pricing: false,
+            zk_gas_mode: ZkGasMode::Disabled,
             suspend_zk_gas_pricing: false,
         }
     }
@@ -257,6 +257,17 @@ pub trait TaikoZkGasEvm {
     /// Enables or disables schema-9 selector collection.
     fn set_zk_gas_pricing_enabled(&mut self, enabled: bool);
 
+    /// Selects the block-local observer without changing the legacy meter.
+    fn set_zk_gas_mode(&mut self, mode: ZkGasMode);
+
+    /// Reads checked raw reserves from committed scopes without constructing a Shadow quote.
+    fn zk_gas_unzen_guard_reserves(&self) -> Option<Result<UnzenGuardReserves, ZkGasError>>;
+
+    /// Reads checked raw reserves and the count of scopes begun before revm validation.
+    fn zk_gas_attempted_unzen_guard_reserves(
+        &self,
+    ) -> Option<(Result<UnzenGuardReserves, ZkGasError>, u64)>;
+
     /// Attaches canonical signed-envelope metadata to the current pricing scope.
     ///
     /// The block executor must provide this after transact and before commit/reset. Raw RPC
@@ -345,18 +356,30 @@ where
 
     /// Moves the block-local pricing collector onto the active plain or inspected execution path.
     fn set_zk_gas_pricing_enabled(&mut self, enabled: bool) {
-        self.collect_zk_gas_pricing = enabled;
+        self.set_zk_gas_mode(if enabled { ZkGasMode::Shadow } else { ZkGasMode::Disabled });
+    }
+
+    /// Installs the requested scope policy, preserving an existing prefix on path switches.
+    ///
+    /// Switching collection modes starts a new prefix because omitted selectors cannot be
+    /// recovered.
+    fn set_zk_gas_mode(&mut self, mode: ZkGasMode) {
+        let preserve = self.zk_gas_mode == mode;
+        self.zk_gas_mode = mode;
         let plain = self.base_evm_mut().take_zk_gas_pricing();
         let inspected = self.base_evm_mut().inner.inspector.take_pricing();
         debug_assert!(
             plain.is_none() || inspected.is_none(),
             "only one pricing collector may be active"
         );
-        if !enabled {
+        if mode == ZkGasMode::Disabled {
             return;
         }
-        let accumulator = if self.inspect { inspected.or(plain) } else { plain.or(inspected) }
-            .unwrap_or_default();
+        let existing = if self.inspect { inspected.or(plain) } else { plain.or(inspected) };
+        let accumulator = existing.filter(|_| preserve).unwrap_or_else(|| match mode {
+            ZkGasMode::UnzenGuard => ZkGasAccumulator::new_unzen_guard(),
+            ZkGasMode::Disabled | ZkGasMode::Shadow => ZkGasAccumulator::default(),
+        });
         if self.inspect {
             self.base_evm_mut().inner.inspector.install_pricing(accumulator);
             self.base_evm_mut().use_inspector_zk_gas_pricing();
@@ -365,9 +388,23 @@ where
         }
     }
 
+    /// Reads validated raw reserves without allocating full-model route rows.
+    fn zk_gas_unzen_guard_reserves(&self) -> Option<Result<UnzenGuardReserves, ZkGasError>> {
+        Some(self.zk_gas_pricing()?.committed_unzen_guard_reserves())
+    }
+
+    /// Reads attempted reserves and their scope count from the independent attempted prefix.
+    fn zk_gas_attempted_unzen_guard_reserves(
+        &self,
+    ) -> Option<(Result<UnzenGuardReserves, ZkGasError>, u64)> {
+        Some(self.zk_gas_pricing()?.attempted_unzen_guard_reserves())
+    }
+
     /// Records signed-envelope selectors without changing execution or legacy metering.
     fn record_transaction_payload(&mut self, payload: TransactionPayloadSelectors) {
-        if let Some(accumulator) = self.zk_gas_pricing_mut() {
+        if let Some(accumulator) = self.zk_gas_pricing_mut() &&
+            accumulator.collects_full_model()
+        {
             let result = accumulator.observe_transaction_payload(payload);
             accumulator.retain_diagnostic(result.err());
         }
@@ -487,11 +524,11 @@ where
         // Instantiate exactly one collector for the selected execution path. The system-call
         // wrapper temporarily suspends this bracket, so pre-block/anchor marker work is not
         // collected even though ordinary system calls reuse `transact` internally.
-        if self.collect_zk_gas_pricing &&
+        if self.zk_gas_mode != ZkGasMode::Disabled &&
             !self.suspend_zk_gas_pricing &&
             self.zk_gas_pricing().is_none()
         {
-            self.set_zk_gas_pricing_enabled(true);
+            self.set_zk_gas_mode(self.zk_gas_mode);
         }
         // RPC callers that reuse one EVM (`eth_estimateGas`'s repeated runs of one transaction,
         // `eth_callBundle`'s and the intra-block replay helpers' transaction sequences) never
@@ -504,16 +541,22 @@ where
         }
         self.maybe_derive_anchor_execution_ctx(&tx)?;
         let collect_pricing = !self.suspend_zk_gas_pricing && self.zk_gas_pricing().is_some();
+        let collect_full_model = collect_pricing && self.zk_gas_mode == ZkGasMode::Shadow;
         let native_value_transfer_candidate = if collect_pricing {
-            let treasury = get_treasury_address(self.chain_id());
-            let is_anchor = self.base_evm().extra_execution_ctx.as_ref().is_some_and(|context| {
-                context.anchor_caller_address() == tx.caller &&
-                    context.anchor_caller_nonce() == tx.nonce &&
-                    tx.kind.to() == Some(&treasury)
-            });
+            let treasury = if collect_full_model {
+                get_treasury_address(self.chain_id())
+            } else {
+                Address::ZERO
+            };
+            let is_anchor = collect_full_model &&
+                self.base_evm().extra_execution_ctx.as_ref().is_some_and(|context| {
+                    context.anchor_caller_address() == tx.caller &&
+                        context.anchor_caller_nonce() == tx.nonce &&
+                        tx.kind.to() == Some(&treasury)
+                });
             // Count the raw list, never the applied/unique/recovered-valid subset: conversion
             // eagerly recovers every signed entry before this hook on both execution paths.
-            let authorization_count = if !is_anchor && tx.tx_type == 4 {
+            let authorization_count = if collect_full_model && !is_anchor && tx.tx_type == 4 {
                 u64::try_from(tx.authorization_list.len())
             } else {
                 Ok(0)
@@ -575,23 +618,28 @@ where
                     accumulator.observe_transient_storage_materialization(owner, key);
                 }
             }
-            let _ = accumulator.observe_state_access(StateAccess::Account(tx.caller));
-            if let Some(target) = tx.kind.to() {
-                let _ = accumulator.observe_state_access(StateAccess::Account(*target));
-            }
-            for item in &tx.access_list.0 {
-                let _ = accumulator.observe_state_access(StateAccess::Account(item.address));
-                for slot in &item.storage_keys {
-                    let _ = accumulator.observe_state_access(StateAccess::StorageRead {
-                        address: item.address,
-                        slot: U256::from_be_slice(slot.as_slice()),
-                    });
+            if collect_full_model {
+                let _ = accumulator.observe_state_access(StateAccess::Account(tx.caller));
+                if let Some(target) = tx.kind.to() {
+                    let _ = accumulator.observe_state_access(StateAccess::Account(*target));
+                }
+                for item in &tx.access_list.0 {
+                    let _ = accumulator.observe_state_access(StateAccess::Account(item.address));
+                    for slot in &item.storage_keys {
+                        let _ = accumulator.observe_state_access(StateAccess::StorageRead {
+                            address: item.address,
+                            slot: U256::from_be_slice(slot.as_slice()),
+                        });
+                    }
+                }
+                for address in [beneficiary, treasury] {
+                    let _ = accumulator.observe_state_access(StateAccess::Account(address));
                 }
             }
-            for address in [beneficiary, treasury] {
-                let _ = accumulator.observe_state_access(StateAccess::Account(address));
-            }
-            !is_anchor && !tx.value.is_zero() && matches!(tx.kind, TxKind::Call(_))
+            collect_full_model &&
+                !is_anchor &&
+                !tx.value.is_zero() &&
+                matches!(tx.kind, TxKind::Call(_))
         } else {
             false
         };
@@ -620,28 +668,32 @@ where
             // state walk or DB lookup is introduced; empty transactions still supply a receipt.
             let mut storage_transition = Vec::new();
             for (address, account) in &state {
-                let _ = accumulator.observe_state_access(StateAccess::Account(*address));
-                if let Some(code) = &account.info.code {
-                    let _ = accumulator.observe_state_access(StateAccess::Code {
-                        hash: account.info.code_hash,
-                        byte_length: code.len() as u64,
-                    });
+                if collect_full_model {
+                    let _ = accumulator.observe_state_access(StateAccess::Account(*address));
+                    if let Some(code) = &account.info.code {
+                        let _ = accumulator.observe_state_access(StateAccess::Code {
+                            hash: account.info.code_hash,
+                            byte_length: code.len() as u64,
+                        });
+                    }
                 }
                 for (slot, value) in &account.storage {
                     let changed = value.is_changed();
                     storage_transition.push((*address, *slot, changed));
-                    let access = if changed {
-                        StateAccess::StorageWrite { address: *address, slot: *slot }
-                    } else {
-                        StateAccess::StorageRead { address: *address, slot: *slot }
-                    };
-                    let _ = accumulator.observe_state_access(access);
+                    if collect_full_model {
+                        let access = if changed {
+                            StateAccess::StorageWrite { address: *address, slot: *slot }
+                        } else {
+                            StateAccess::StorageRead { address: *address, slot: *slot }
+                        };
+                        let _ = accumulator.observe_state_access(access);
+                    }
                 }
             }
             let _ = accumulator.complete_storage_transition_population(storage_transition);
         }
         let result = result?;
-        if !self.suspend_zk_gas_pricing &&
+        if collect_full_model &&
             let Some(accumulator) = self.zk_gas_pricing_mut() &&
             let Err(error) = accumulator.finalize_native_value_transfer(
                 native_value_transfer_candidate && result.is_success(),
@@ -817,8 +869,8 @@ where
             return;
         }
         self.inspect = enabled;
-        if self.collect_zk_gas_pricing {
-            self.set_zk_gas_pricing_enabled(true);
+        if self.zk_gas_mode != ZkGasMode::Disabled {
+            self.set_zk_gas_mode(self.zk_gas_mode);
         }
     }
 

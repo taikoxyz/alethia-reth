@@ -6271,6 +6271,10 @@ fn zk_gas_ecmul_i0_native_plain_and_inspected_capture_actual_inputs() {
             assert_eq!(&output[64..96], &status);
             assert_eq!(&output[96..128], &return_size);
             assert!(snapshot.diagnostic.is_none());
+            assert_eq!(
+                snapshot.unzen_guard_reserves().unwrap().successful_ecmul_work_units,
+                if expected_output.is_some() { ecmul_i0_expected_work(&input) } else { 0 },
+            );
             let route = snapshot
                 .operation_routes
                 .iter()
@@ -6309,6 +6313,7 @@ fn zk_gas_ecmul_i0_native_plain_and_inspected_capture_actual_inputs() {
     assert_eq!(plain, inspected);
     assert_eq!(ecmul_i0_execute(&input_two, 6_000, false).1, plain.1 + 1);
     assert_eq!(&plain.0[64..128], &[0_u8; 64]);
+    assert_eq!(plain.2.unzen_guard_reserves().unwrap().successful_ecmul_work_units, 0);
     let route = plain
         .2
         .operation_routes
@@ -6399,4 +6404,178 @@ fn zk_gas_ecmul_i0_missing_work_and_native_gas_remain_errors() {
         }),
         Err(ZkGasError::MissingInput("native_gas"))
     );
+}
+
+#[test]
+fn unzen_guard_preserves_successful_ecmul_across_parent_revert_and_scope_reset() {
+    use alloy_primitives::B256;
+    use reth_revm::context_interface::transaction::{AccessList, AccessListItem};
+
+    let data = Bytes::from(ecmul_i0_input(U256::from(1), U256::from(2), U256::from(2)));
+    // Same call wrapper as the proof fixture with the final RETURN changed to REVERT.
+    let mut code = ecmul_i0_call_bytecode(6_000).original_bytes().to_vec();
+    *code.last_mut().unwrap() = opcode::REVERT;
+    let mut reference = None;
+    for mode in [ZkGasMode::Shadow, ZkGasMode::UnzenGuard] {
+        for inspected in [false, true] {
+            let db = db_with_contract(Bytecode::new_raw(Bytes::from(code.clone())));
+            let mut evm = if inspected {
+                TaikoEvmFactory.create_evm_with_inspector(
+                    db,
+                    evm_env(TaikoSpecId::UNZEN),
+                    NoOpInspector,
+                )
+            } else {
+                TaikoEvmFactory.create_evm(db, evm_env(TaikoSpecId::UNZEN))
+            };
+            evm.set_zk_gas_mode(mode);
+            let mut tx = tx_env(1_000_000);
+            tx.data = data.clone();
+            tx.tx_type = 2;
+            let key_with_same_low32 = B256::from((U256::from(1) << 32_u32).to_be_bytes::<32>());
+            tx.access_list = AccessList(vec![
+                AccessListItem {
+                    address: BENCH_TARGET,
+                    storage_keys: vec![B256::ZERO, key_with_same_low32],
+                },
+                AccessListItem {
+                    address: BENCH_TARGET,
+                    storage_keys: vec![B256::with_last_byte(1)],
+                },
+            ]);
+            let execution = evm.transact(tx.clone()).unwrap();
+            assert!(matches!(
+                execution.result,
+                reth_revm::context::result::ExecutionResult::Revert { .. }
+            ));
+            evm.record_transaction_payload(super::pricing::TransactionPayloadSelectors {
+                canonical_transaction_bytes: 200,
+                nonempty_payload_transactions: 1,
+            });
+            evm.reset_transaction_zk_gas();
+            assert_eq!(
+                evm.zk_gas_pricing_snapshot()
+                    .unwrap()
+                    .unzen_guard_reserves()
+                    .unwrap()
+                    .successful_ecmul_work_units,
+                0
+            );
+            assert_eq!(
+                evm.zk_gas_attempted_pricing_snapshot()
+                    .unwrap()
+                    .block
+                    .unzen_guard_reserves()
+                    .unwrap()
+                    .successful_ecmul_work_units,
+                3
+            );
+            // Reset does not commit EVM state, so the same signed scope can execute a second time.
+            assert_eq!(evm.transact(tx).unwrap(), execution);
+            evm.record_transaction_payload(super::pricing::TransactionPayloadSelectors {
+                canonical_transaction_bytes: 200,
+                nonempty_payload_transactions: 1,
+            });
+            evm.commit_transaction_zk_gas_pricing().unwrap();
+            let snapshot = evm.zk_gas_pricing_snapshot().unwrap();
+            let reserves = snapshot.unzen_guard_reserves().unwrap();
+            assert_eq!(reserves.successful_ecmul_work_units, 3);
+            assert_eq!(reserves.effective_access_list_items, 2);
+            assert_eq!(reserves.raw_access_list_storage_keys, 3);
+            assert_eq!(reserves.access_list_same_low32_pairs, 1);
+            assert_eq!(reserves.access_list_other_key_pairs, 2);
+            assert_eq!(reserves.access_list_address_pairs, 1);
+            assert!(reserves.account_journal_work_units > 0);
+            assert!(reserves.account_cache_work_units > 0);
+            if let Some(expected) = reference {
+                assert_eq!(reserves, expected);
+            }
+            reference = Some(reserves);
+            if mode == ZkGasMode::UnzenGuard {
+                assert!(snapshot.operation_routes.is_empty());
+                assert_eq!(snapshot.resources, Default::default());
+                assert_eq!(snapshot.transaction_payload, Default::default());
+            }
+        }
+    }
+}
+
+struct EcmulResultRewritingInspector;
+
+impl<CTX> Inspector<CTX, EthInterpreter> for EcmulResultRewritingInspector {
+    fn call_end(&mut self, _context: &mut CTX, inputs: &CallInputs, outcome: &mut CallOutcome) {
+        if inputs.bytecode_address == Address::with_last_byte(7) {
+            use reth_revm::interpreter::InstructionResult;
+            outcome.result.result = if outcome.result.result.is_ok() {
+                InstructionResult::Revert
+            } else {
+                InstructionResult::Return
+            };
+        }
+    }
+}
+
+#[test]
+fn unzen_guard_seals_ecmul_success_before_inspector_rewrites_result() {
+    for (allowance, expected) in [(6_000, 3), (5_999, 0)] {
+        let mut evm = TaikoEvmFactory.create_evm_with_inspector(
+            db_with_contract(ecmul_i0_call_bytecode(allowance)),
+            evm_env(TaikoSpecId::SHASTA),
+            EcmulResultRewritingInspector,
+        );
+        evm.set_zk_gas_mode(ZkGasMode::UnzenGuard);
+        let mut tx = tx_env(1_000_000);
+        tx.data = Bytes::from(ecmul_i0_input(U256::from(1), U256::from(2), U256::from(2)));
+        let execution = evm.transact(tx).unwrap();
+        let output = execution.result.output().unwrap();
+        assert_eq!(output[95], u8::from(expected == 0), "parent sees rewritten child status");
+        evm.commit_transaction_zk_gas_pricing().unwrap();
+        assert_eq!(
+            evm.zk_gas_unzen_guard_reserves().unwrap().unwrap().successful_ecmul_work_units,
+            expected,
+        );
+    }
+}
+
+struct SyntheticEcmulInspector;
+
+impl<CTX> Inspector<CTX, EthInterpreter> for SyntheticEcmulInspector {
+    fn call(&mut self, _context: &mut CTX, inputs: &mut CallInputs) -> Option<CallOutcome> {
+        if inputs.bytecode_address != Address::with_last_byte(7) {
+            return None;
+        }
+        // Return a tagged success while skipping the provider altogether.
+        let mut outcome =
+            CallOutcome::new_oog(inputs.gas_limit, inputs.return_memory_offset.clone(), 0);
+        outcome.result.result = reth_revm::interpreter::InstructionResult::Return;
+        outcome.was_precompile_called = true;
+        Some(outcome)
+    }
+}
+
+#[test]
+fn experimental_reserves_exclude_synthetic_inspector_results_without_changing_shadow_routes() {
+    for mode in [ZkGasMode::Shadow, ZkGasMode::UnzenGuard] {
+        let mut evm = TaikoEvmFactory.create_evm_with_inspector(
+            db_with_contract(ecmul_i0_call_bytecode(6_000)),
+            evm_env(TaikoSpecId::SHASTA),
+            SyntheticEcmulInspector,
+        );
+        evm.set_zk_gas_mode(mode);
+        let mut tx = tx_env(1_000_000);
+        tx.data = Bytes::from(ecmul_i0_input(U256::from(1), U256::from(2), U256::from(2)));
+        let execution = evm.transact(tx).unwrap();
+        assert_eq!(execution.result.output().unwrap()[95], 1);
+        evm.record_transaction_payload(super::pricing::TransactionPayloadSelectors {
+            canonical_transaction_bytes: 200,
+            nonempty_payload_transactions: 1,
+        });
+        evm.commit_transaction_zk_gas_pricing().unwrap();
+        let snapshot = evm.zk_gas_pricing_snapshot().unwrap();
+        assert_eq!(snapshot.unzen_guard_reserves().unwrap().successful_ecmul_work_units, 0);
+        assert_eq!(
+            snapshot.operation_routes.iter().any(|row| row.route == OperationRoute::Precompile(7)),
+            mode == ZkGasMode::Shadow,
+        );
+    }
 }

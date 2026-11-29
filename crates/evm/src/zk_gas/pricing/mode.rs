@@ -422,10 +422,12 @@ pub enum ZkGasMode {
     Disabled,
     /// Collect execution/resource selectors and publish a non-enforcing diagnostic report.
     Shadow,
+    /// Collect raw Unzen reserve selectors for the explicit native experiment.
+    UnzenGuard,
 }
 
 impl ZkGasMode {
-    /// Modes accepted by runtime configuration.
+    /// Modes accepted by the node runtime configuration.
     pub const ALL: [Self; 2] = [Self::Disabled, Self::Shadow];
 }
 
@@ -698,6 +700,9 @@ impl ZkGasBlockSnapshot {
     /// This never claims to be a complete block quote. Exact MPT selectors are unavailable, so a
     /// successful evaluation is explicitly tagged as incomplete and cannot drive admission.
     pub fn shadow_report(&self) -> ZkGasShadowReport {
+        if self.reserve_only {
+            return ZkGasShadowReport::collector_unavailable();
+        }
         let status = match self.diagnostic {
             Some(error) => ZkGasShadowStatus::Diagnostic(ZkGasShadowDiagnostic::Collector(error)),
             None if self.account_journal.incomplete.is_some() => ZkGasShadowStatus::Diagnostic(

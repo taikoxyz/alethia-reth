@@ -4,7 +4,7 @@
 //! keys. Physical journal membership counts absent/untouched/reverted entries. It is deliberately
 //! independent of transaction-local Account opcode budgets and logical resource/AL declarations.
 
-use super::ZkGasModel;
+use super::generated::ACCOUNT_CACHE_WORK_BOUND;
 use alloy_primitives::Address;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -95,7 +95,9 @@ impl AccountCacheLedger {
             let c = numerator / 5 + u64::from(numerator % 5 != 0);
             let budget = u64::try_from(keys.len()).ok()?.checked_mul(2)?.checked_add(storage)?;
             let work_units = self.diagnostics.work_units.checked_add(c.checked_mul(budget)?)?;
-            ZkGasModel.price_account_cache_work(work_units).ok()?;
+            if work_units > ACCOUNT_CACHE_WORK_BOUND {
+                return None;
+            }
             Some((
                 added,
                 delta,

@@ -428,7 +428,7 @@ pub enum ZkGasError {
         /// Rejected value.
         value: u64,
     },
-    /// A checked fixed-point multiplication or addition overflowed `i128`.
+    /// Checked pricing arithmetic or conversion overflowed the result type.
     ArithmeticOverflow,
     /// A composed component was negative before boundary rounding.
     NegativeComponent(&'static str),

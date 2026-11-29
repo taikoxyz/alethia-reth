@@ -53,8 +53,8 @@ pub(crate) struct PendingPricingStep {
 /// Type-erased hooks let the generic EVM wrapper collect concrete Taiko context facts without
 /// weakening non-Taiko test contexts or duplicating the interpreter loop.
 pub(crate) struct PricingExecutionHooks<CTX> {
-    /// Captures pre-step typed facts for a concrete context.
-    capture: fn(&Interpreter<EthInterpreter>, &CTX) -> PendingPricingStep,
+    /// Captures pre-step typed facts for the current collection mode and concrete context.
+    capture: fn(&Interpreter<EthInterpreter>, &CTX, bool) -> Option<PendingPricingStep>,
     /// Finalizes post-step selectors for a concrete context.
     finish: fn(
         PendingPricingStep,
@@ -152,15 +152,26 @@ struct PendingTransientStorageInput {
 }
 
 impl PendingPricingStep {
-    /// Captures every typed feature that would be destroyed by opcode execution.
+    /// Captures required features before opcode execution destroys the pre-step state.
+    ///
+    /// Reserve-only collection requires a snapshot only for opcodes with journal work.
     pub(crate) fn capture<DB: Database>(
         interpreter: &Interpreter<EthInterpreter>,
         context: &TaikoEvmContext<DB>,
-    ) -> Self {
+        full_model: bool,
+    ) -> Option<Self> {
         let opcode = interpreter.bytecode.opcode();
+        if !full_model && !ZkGasAccumulator::collects_unzen_guard_step(opcode) {
+            return None;
+        }
         let stack_value = |index| interpreter.stack.peek(index).map_err(|_| ());
         let stack_u64 = |index| u64::try_from(stack_value(index)?).map_err(|_| ());
         let model_input = match opcode {
+            0x54 => capture_storage_input(interpreter, context, None)
+                .map(PendingModelInput::StorageLoad),
+            0x55 => capture_storage_input(interpreter, context, Some(1))
+                .map(PendingModelInput::StorageStore),
+            _ if !full_model => Ok(PendingModelInput::Default),
             0x0a => stack_value(1)
                 .map(|value| PendingModelInput::Exp(value.bit_len().div_ceil(8) as u64)),
             0x20 => stack_u64(1).map(PendingModelInput::Keccak),
@@ -181,10 +192,6 @@ impl PendingPricingStep {
             0x36 => Ok(PendingModelInput::CalldataSize(interpreter.input.input().len() as u64)),
             0x42 => Ok(PendingModelInput::ContextValue(classify_value(context.block.timestamp))),
             0x51..=0x53 => Ok(PendingModelInput::MemoryAccess),
-            0x54 => capture_storage_input(interpreter, context, None)
-                .map(PendingModelInput::StorageLoad),
-            0x55 => capture_storage_input(interpreter, context, Some(1))
-                .map(PendingModelInput::StorageStore),
             0x5e => stack_u64(2).map(|bytes| PendingModelInput::MemoryCopy(bytes.div_ceil(32))),
             0x37 | 0x3e => stack_u64(2).map(PendingModelInput::Copy),
             0xa0 => Ok(PendingModelInput::Default),
@@ -195,15 +202,19 @@ impl PendingPricingStep {
             0xf3 => stack_u64(1).map(PendingModelInput::Return),
             _ => Ok(PendingModelInput::Default),
         };
-        let resource_account = matches!(opcode, 0x31 | 0x3b | 0x3c | 0x3f | 0xff)
+        let resource_account = (full_model && matches!(opcode, 0x31 | 0x3b | 0x3c | 0x3f | 0xff))
             .then(|| interpreter.stack.peek(0).ok())
             .flatten()
             .map(|value| Address::from_word(B256::from(value.to_be_bytes())));
-        Self {
+        Some(Self {
             opcode,
-            gas_remaining: interpreter.gas.remaining(),
-            memory_words: interpreter.memory.len().div_ceil(32),
-            memory_expansion_cost: interpreter.gas.memory().expansion_cost,
+            gas_remaining: if full_model { interpreter.gas.remaining() } else { 0 },
+            memory_words: if full_model { interpreter.memory.len().div_ceil(32) } else { 0 },
+            memory_expansion_cost: if full_model {
+                interpreter.gas.memory().expansion_cost
+            } else {
+                0
+            },
             model_input,
             resource_account,
             transient_storage: match opcode {
@@ -212,7 +223,7 @@ impl PendingPricingStep {
                 }
                 _ => None,
             },
-        }
+        })
     }
 
     /// Records independent Account and storage work for an executed step before legacy metering.
@@ -263,6 +274,9 @@ impl PendingPricingStep {
         context: &TaikoEvmContext<DB>,
         accumulator: &mut ZkGasAccumulator,
     ) -> Result<(), ZkGasAccumulatorError> {
+        if !accumulator.collects_full_model() {
+            return Ok(());
+        }
         let raw_gas = self.gas_remaining.saturating_sub(interpreter.gas.remaining());
         let selected_spawn = is_spawn_opcode(self.opcode) &&
             matches!(interpreter.bytecode.action(), Some(InterpreterAction::NewFrame(_)));
@@ -581,8 +595,10 @@ pub(crate) fn run_metered_plain<CTX: ContextTr>(
     pricing_hooks: Option<PricingExecutionHooks<CTX>>,
 ) -> InterpreterAction {
     loop {
-        let pricing_step = if pricing.is_some() {
-            pricing_hooks.map(|hooks| (hooks.capture)(interpreter, context))
+        let pricing_step = if let Some(accumulator) = pricing.as_deref() {
+            pricing_hooks.and_then(|hooks| {
+                (hooks.capture)(interpreter, context, accumulator.collects_full_model())
+            })
         } else {
             None
         };

@@ -23,6 +23,8 @@ use revm_database_interface::{Database, DatabaseCommit};
 
 use crate::factory::TaikoBlockExecutionCtx;
 use alethia_reth_chainspec::spec::TaikoExecutorSpec;
+#[cfg(feature = "prover")]
+use alethia_reth_evm::zk_gas::pricing::{UnzenGuardReserves, ZkGasError};
 use alethia_reth_evm::{
     alloy::{TAIKO_GOLDEN_TOUCH_ADDRESS, TaikoAnchorEvm, TaikoZkGasEvm},
     handler::get_treasury_address,
@@ -49,9 +51,13 @@ pub struct CommittedBlockExecutionOutcome<T, R> {
     /// Includes validation failures and declared access lists, but excludes executor rejections
     /// for remaining native block gas or intrinsic zk gas, which occur before the scope begins.
     pub attempted_zk_gas_shadow_report: Option<ZkGasShadowReport>,
+    /// Committed experimental reserves when an observer is installed, or its validation error.
+    pub unzen_guard_reserves: Option<Result<UnzenGuardReserves, ZkGasError>>,
+    /// Attempted experimental reserves when an observer is installed, or its validation error.
+    pub attempted_unzen_guard_reserves: Option<Result<UnzenGuardReserves, ZkGasError>>,
     /// Number of attempted transaction scopes, including the anchor transaction.
     ///
-    /// Zero when Shadow mode is disabled or its collector is unavailable.
+    /// Zero when collection is disabled or its observer is unavailable.
     pub attempted_transaction_count: u64,
 }
 
@@ -181,7 +187,7 @@ where
         // commit) in `execute_transaction_without_commit`; the wrapper's per-transact entry
         // reset must stay off or it would wipe the intrinsic charged before `transact` runs.
         evm.set_per_transact_zk_gas_reset_enabled(false);
-        evm.set_zk_gas_pricing_enabled(zk_gas_mode == ZkGasMode::Shadow);
+        evm.set_zk_gas_mode(zk_gas_mode);
         Self {
             evm,
             ctx,
@@ -203,7 +209,7 @@ where
         Evm: TaikoZkGasEvm,
     {
         match self.zk_gas_mode {
-            ZkGasMode::Disabled => None,
+            ZkGasMode::Disabled | ZkGasMode::UnzenGuard => None,
             ZkGasMode::Shadow => Some(
                 self.evm
                     .zk_gas_pricing_snapshot()
@@ -222,7 +228,7 @@ where
         Evm: TaikoZkGasEvm,
     {
         match self.zk_gas_mode {
-            ZkGasMode::Disabled => None,
+            ZkGasMode::Disabled | ZkGasMode::UnzenGuard => None,
             ZkGasMode::Shadow => self
                 .evm
                 .zk_gas_attempted_pricing_snapshot()
@@ -435,15 +441,26 @@ where
         }
 
         let zk_gas_shadow_report = self.zk_gas_shadow_report();
-        let (attempted_zk_gas_shadow_report, attempted_transaction_count) = self
-            .attempted_zk_gas_shadow_report()
-            .map_or((None, 0), |(report, count)| (Some(report), count));
+        let attempted_zk_gas_shadow_report =
+            self.attempted_zk_gas_shadow_report().map(|(report, _)| report);
+        let (unzen_guard_reserves, attempted_unzen_guard_reserves, attempted_transaction_count) =
+            if self.zk_gas_mode == ZkGasMode::Disabled {
+                (None, None, 0)
+            } else {
+                let missing = ZkGasError::MissingInput("unzen_guard_collector");
+                let committed = self.evm.zk_gas_unzen_guard_reserves().unwrap_or(Err(missing));
+                let (attempted, count) =
+                    self.evm.zk_gas_attempted_unzen_guard_reserves().unwrap_or((Err(missing), 0));
+                (Some(committed), Some(attempted), count)
+            };
         let execution_result = self.apply_post_execution_changes()?;
         Ok(CommittedBlockExecutionOutcome {
             execution_result,
             committed_transactions,
             zk_gas_shadow_report,
             attempted_zk_gas_shadow_report,
+            unzen_guard_reserves,
+            attempted_unzen_guard_reserves,
             attempted_transaction_count,
         })
     }
@@ -799,7 +816,7 @@ mod test {
     const BENCH_CALLER: Address = Address::with_last_byte(0x30);
 
     #[test]
-    fn shadow_mode_preserves_canonical_execution_and_unzen_difficulty_input() {
+    fn observational_modes_preserve_canonical_execution_and_unzen_difficulty_input() {
         fn run(mode: ZkGasMode) -> (BlockExecutionResult<reth_ethereum_primitives::Receipt>, u64) {
             let chain_spec = Arc::new(unzen_chain_spec());
             let mut state = State::builder()
@@ -820,7 +837,7 @@ mod test {
                 .expect("transaction executes");
 
             match mode {
-                ZkGasMode::Disabled => {
+                ZkGasMode::Disabled | ZkGasMode::UnzenGuard => {
                     assert!(executor.zk_gas_shadow_report().is_none());
                 }
                 ZkGasMode::Shadow => {
@@ -841,12 +858,14 @@ mod test {
         }
 
         let (disabled, disabled_difficulty) = run(ZkGasMode::Disabled);
-        let (shadow, shadow_difficulty) = run(ZkGasMode::Shadow);
-        assert_eq!(shadow.receipts, disabled.receipts);
-        assert_eq!(shadow.requests, disabled.requests);
-        assert_eq!(shadow.gas_used, disabled.gas_used);
-        assert_eq!(shadow.blob_gas_used, disabled.blob_gas_used);
-        assert_eq!(shadow_difficulty, disabled_difficulty);
+        for mode in [ZkGasMode::Shadow, ZkGasMode::UnzenGuard] {
+            let (observed, difficulty) = run(mode);
+            assert_eq!(observed.receipts, disabled.receipts);
+            assert_eq!(observed.requests, disabled.requests);
+            assert_eq!(observed.gas_used, disabled.gas_used);
+            assert_eq!(observed.blob_gas_used, disabled.blob_gas_used);
+            assert_eq!(difficulty, disabled_difficulty);
+        }
     }
 
     #[test]

@@ -39,9 +39,11 @@ pub struct TaikoEvm<CTX, INSP, P> {
     zk_gas_pricing: Option<ZkGasAccumulator>,
     /// Concrete context hooks installed together with the pricing collector.
     zk_gas_pricing_hooks: Option<PricingExecutionHooks<CTX>>,
-    /// Typed accessor for the single inspected collector, configured only for Shadow.
+    /// Typed accessor for the single inspected collector, configured when collection is enabled.
     /// Keeps direct generic NoOpInspector EVMs free of additional trait bounds.
     zk_gas_inspector_pricing: Option<fn(&mut INSP) -> Option<&mut ZkGasAccumulator>>,
+    /// Reads scalar work already captured by the inspected Shadow CALL start hook.
+    zk_gas_inspector_precompile_work: Option<fn(&INSP) -> Option<u64>>,
 }
 
 impl<CTX: ContextTr, INSP, P> TaikoEvm<CTX, INSP, P> {
@@ -62,6 +64,7 @@ impl<CTX: ContextTr, INSP, P> TaikoEvm<CTX, INSP, P> {
             zk_gas_pricing: None,
             zk_gas_pricing_hooks: None,
             zk_gas_inspector_pricing: None,
+            zk_gas_inspector_precompile_work: None,
         }
     }
 
@@ -95,6 +98,7 @@ impl<CTX: ContextTr, INSP, P> TaikoEvm<CTX, INSP, P> {
     pub(crate) fn take_zk_gas_pricing(&mut self) -> Option<ZkGasAccumulator> {
         self.zk_gas_pricing_hooks = None;
         self.zk_gas_inspector_pricing = None;
+        self.zk_gas_inspector_precompile_work = None;
         self.zk_gas_pricing.take()
     }
 
@@ -122,6 +126,8 @@ where
     /// Enables access to the single collector owned by the inspected adapter.
     pub(crate) fn use_inspector_zk_gas_pricing(&mut self) {
         self.zk_gas_inspector_pricing = Some(crate::zk_gas::adapter::ZkGasInspector::pricing_mut);
+        self.zk_gas_inspector_precompile_work =
+            Some(crate::zk_gas::adapter::ZkGasInspector::pending_precompile_work);
     }
 
     /// Installs an existing schema-9 collector on the plain execution path.
@@ -196,11 +202,16 @@ where
     > {
         let precompile_metering = match &frame_input.frame_input {
             FrameInput::Call(inputs) => {
-                let work_units = (self.zk_gas_pricing.is_some() &&
+                let work_units = ((self.zk_gas_pricing.is_some() ||
+                    self.zk_gas_inspector_pricing.is_some()) &&
                     inputs.bytecode_address == Address::with_last_byte(0x07))
                 .then(|| {
-                    let input = inputs.input.as_bytes(&self.inner.ctx);
-                    super::zk_gas::runtime::bn254_work_units(&input[..input.len().min(96)])
+                    self.zk_gas_inspector_precompile_work
+                        .and_then(|work| work(&self.inner.inspector))
+                        .unwrap_or_else(|| {
+                            let input = inputs.input.as_bytes(&self.inner.ctx);
+                            super::zk_gas::runtime::bn254_work_units(&input[..input.len().min(96)])
+                        })
                 });
                 Some((
                     inputs.gas_limit,
@@ -236,6 +247,7 @@ where
         )?;
 
         if let Some(accumulator) = self.zk_gas_pricing.as_mut() &&
+            accumulator.collects_full_model() &&
             let Some((_, bytecode_address, caller, target, _)) = precompile_metering
         {
             for address in [caller, target, bytecode_address] {
@@ -258,18 +270,33 @@ where
 
         if let ItemOrResult::Result(FrameResult::Call(outcome)) = &result &&
             outcome.was_precompile_called &&
-            let Some((gas_limit, bytecode_address, _, _, work_units)) = precompile_metering &&
-            let Some(accumulator) = self.zk_gas_pricing.as_mut()
+            let Some((gas_limit, bytecode_address, _, _, work_units)) = precompile_metering
         {
-            let native_gas = gas_limit.saturating_sub(outcome.result.gas.remaining());
-            let address = U256::from_be_slice(bytecode_address.as_slice());
-            match u16::try_from(address) {
-                Ok(address) => {
-                    let _ = accumulator.observe_precompile(address, native_gas, work_units);
+            // Seal raw reserve work at the real completion before revm forwards logs or
+            // completion callbacks. Synthetic inspector results bypass frame_init.
+            if bytecode_address == Address::with_last_byte(0x07) &&
+                outcome.result.result.is_ok() &&
+                let Some(accumulator) = self.zk_gas_pricing.as_mut().or_else(|| {
+                    self.zk_gas_inspector_pricing
+                        .and_then(|accessor| accessor(&mut self.inner.inspector))
+                })
+            {
+                accumulator.observe_successful_ecmul(work_units);
+            }
+            // Keep inspected Shadow route attribution in its existing call_end hook.
+            if let Some(accumulator) = self.zk_gas_pricing.as_mut() &&
+                accumulator.collects_full_model()
+            {
+                let native_gas = gas_limit.saturating_sub(outcome.result.gas.remaining());
+                let address = U256::from_be_slice(bytecode_address.as_slice());
+                match u16::try_from(address) {
+                    Ok(address) => {
+                        let _ = accumulator.observe_precompile(address, native_gas, work_units);
+                    }
+                    Err(_) => accumulator.retain_diagnostic(Some(ZkGasAccumulatorError::Pricing(
+                        ZkGasError::InvalidInput("precompile_address"),
+                    ))),
                 }
-                Err(_) => accumulator.retain_diagnostic(Some(ZkGasAccumulatorError::Pricing(
-                    ZkGasError::InvalidInput("precompile_address"),
-                ))),
             }
         }
 
@@ -300,7 +327,9 @@ where
         let context = &mut self.inner.ctx;
         let instructions = &mut self.inner.instruction;
 
-        if let Some(accumulator) = self.zk_gas_pricing.as_mut() {
+        if let Some(accumulator) = self.zk_gas_pricing.as_mut() &&
+            accumulator.collects_full_model()
+        {
             for address in
                 [frame.interpreter.input.caller_address, frame.interpreter.input.target_address]
             {
@@ -356,7 +385,9 @@ where
                     .zk_gas_inspector_pricing
                     .and_then(|accessor| accessor(&mut self.inner.inspector)),
             };
-            if let Some(accumulator) = accumulator {
+            if let Some(accumulator) = accumulator &&
+                accumulator.collects_full_model()
+            {
                 match u64::try_from(outcome.result.output.len()) {
                     Ok(bytes) => {
                         let _ = accumulator.observe_code_preparation(bytes);

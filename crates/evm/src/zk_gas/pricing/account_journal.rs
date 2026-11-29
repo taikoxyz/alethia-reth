@@ -1,5 +1,8 @@
 //! Transaction-local physical Account density and empirical potential-work accounting.
 
+use super::generated::ACCOUNT_JOURNAL_WORK_BOUND;
+
+#[cfg(test)]
 use super::ZkGasModel;
 use alloy_primitives::Address;
 use std::collections::BTreeMap;
@@ -72,9 +75,7 @@ impl AccountJournalDiagnostics {
                 incomplete: self.incomplete,
             })
         })();
-        if let Some(next) =
-            next.filter(|d| ZkGasModel.price_account_journal_work(d.work_units).is_ok())
-        {
+        if let Some(next) = next.filter(|d| d.work_units <= ACCOUNT_JOURNAL_WORK_BOUND) {
             *self = next;
         } else {
             self.incomplete.get_or_insert(AccountJournalIncompleteness::ArithmeticOverflow);
@@ -138,7 +139,9 @@ impl AccountJournalLedger {
             let numerator = n.checked_add(m.checked_mul(4)?)?;
             let c = numerator / 5 + u64::from(numerator % 5 != 0);
             let units = c.checked_mul(self.diagnostics.potential_query_budget.checked_add(n)?)?;
-            ZkGasModel.price_account_journal_work(units).ok()?;
+            if units > ACCOUNT_JOURNAL_WORK_BOUND {
+                return None;
+            }
             Some((n, m, c, units))
         })();
         match result {

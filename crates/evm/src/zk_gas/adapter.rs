@@ -95,6 +95,11 @@ impl<I> ZkGasInspector<I> {
         self.metering.as_ref()?.pricing.as_ref()
     }
 
+    /// Reads scalar work already captured for the current inspected Shadow call.
+    pub(crate) fn pending_precompile_work(&self) -> Option<u64> {
+        self.metering.as_ref()?.pending_precompile_work.last().copied().flatten()
+    }
+
     /// Returns the mutable inspected-path pricing collector, when enabled.
     pub(crate) fn pricing_mut(&mut self) -> Option<&mut ZkGasAccumulator> {
         self.metering.as_mut()?.pricing.as_mut()
@@ -129,7 +134,9 @@ where
         context: &mut TaikoEvmContext<DB>,
     ) {
         self.inner.initialize_interp(interp, context);
-        if let Some(accumulator) = self.metering.as_mut().and_then(|state| state.pricing.as_mut()) {
+        if let Some(accumulator) = self.metering.as_mut().and_then(|state| state.pricing.as_mut()) &&
+            accumulator.collects_full_model()
+        {
             for address in [interp.input.caller_address(), interp.input.target_address()] {
                 let _ = accumulator.observe_state_access(StateAccess::Account(address));
             }
@@ -236,7 +243,7 @@ where
     ) -> Option<CallOutcome> {
         let outcome = self.inner.call(context, inputs);
         if let Some(metering) = &mut self.metering {
-            if metering.pricing.is_some() {
+            if metering.pricing.as_ref().is_some_and(ZkGasAccumulator::collects_full_model) {
                 let work_units =
                     (inputs.bytecode_address == Address::with_last_byte(0x07)).then(|| {
                         let input = inputs.input.as_bytes(context);
@@ -244,7 +251,9 @@ where
                     });
                 metering.pending_precompile_work.push(work_units);
             }
-            if let Some(accumulator) = metering.pricing.as_mut() {
+            if let Some(accumulator) = metering.pricing.as_mut() &&
+                accumulator.collects_full_model()
+            {
                 if let Err(error) = accumulator.confirm_spawn() {
                     accumulator.retain_diagnostic(Some(error));
                 }
@@ -282,7 +291,9 @@ where
                 set_custom_error(context);
             }
             let work_units = metering.pending_precompile_work.pop().flatten();
-            if let Some(accumulator) = metering.pricing.as_mut() {
+            if let Some(accumulator) = metering.pricing.as_mut() &&
+                accumulator.collects_full_model()
+            {
                 let address = U256::from_be_slice(inputs.bytecode_address.as_slice());
                 match u16::try_from(address) {
                     Ok(address) => {
@@ -305,7 +316,9 @@ where
         inputs: &mut CreateInputs,
     ) -> Option<CreateOutcome> {
         let outcome = self.inner.create(context, inputs);
-        if let Some(accumulator) = self.metering.as_mut().and_then(|state| state.pricing.as_mut()) {
+        if let Some(accumulator) = self.metering.as_mut().and_then(|state| state.pricing.as_mut()) &&
+            accumulator.collects_full_model()
+        {
             if let Err(error) = accumulator.confirm_spawn() {
                 accumulator.retain_diagnostic(Some(error));
             }
@@ -353,7 +366,7 @@ struct ZkGasMeteringState {
     max_active_depth: usize,
     /// Optional schema-9 selector collector.
     pricing: Option<ZkGasAccumulator>,
-    /// BN254 scalar work captured by nested CALL callbacks.
+    /// Scalar work retained for each inspected Shadow CALL until its completion.
     pending_precompile_work: Vec<Option<u64>>,
 }
 
@@ -402,9 +415,11 @@ impl ZkGasMeteringState {
             opcode: interpreter.bytecode.opcode(),
             gas_remaining: interpreter.gas.remaining(),
         };
-        if self.pricing.is_some() {
-            self.pending_pricing_steps
-                .insert(depth, PendingPricingStep::capture(interpreter, context));
+        if let Some(pricing) = &self.pricing &&
+            let Some(step) =
+                PendingPricingStep::capture(interpreter, context, pricing.collects_full_model())
+        {
+            self.pending_pricing_steps.insert(depth, step);
         } else {
             self.pending_pricing_steps.remove(&depth);
         }

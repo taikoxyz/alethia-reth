@@ -11,6 +11,7 @@ mod storage_journal;
 mod storage_transition;
 mod transient_journal;
 mod types;
+mod unzen_guard;
 
 pub use access_list_construction::{
     AccessListConstructionDiagnostics, AccessListConstructionIncompleteness,
@@ -35,4 +36,7 @@ pub use types::{
     MptSelectors, OperationModelInput, OperationPricingInput, OperationRoute,
     OperationRoutePricingInput, PricingBreakdown, ProposalPricingInput, ResourceSelectors,
     StorageBranch, TransactionPayloadSelectors, ValueClass, ZkGasError,
+};
+pub use unzen_guard::{
+    UnzenGuardBreakdown, UnzenGuardInput, UnzenGuardProfile, UnzenGuardReserves,
 };

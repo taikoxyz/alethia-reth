@@ -21,7 +21,7 @@ use crate::{
     executor::TaikoBlockExecutor,
     factory::TaikoBlockExecutorFactory,
 };
-use alethia_reth_evm::zk_gas::pricing::ZkGasShadowReport;
+use alethia_reth_evm::zk_gas::pricing::{UnzenGuardReserves, ZkGasError, ZkGasShadowReport};
 
 /// Execution artifacts produced by prover-mode derived block execution.
 #[derive(Debug)]
@@ -45,9 +45,13 @@ pub struct DerivedBlockExecutionOutcome {
     /// Includes validation failures and declared access lists, but excludes executor rejections
     /// for remaining native block gas or intrinsic zk gas, which occur before the scope begins.
     pub attempted_zk_gas_shadow_report: Option<ZkGasShadowReport>,
+    /// Committed experimental reserves when an observer is installed, or its validation error.
+    pub unzen_guard_reserves: Option<Result<UnzenGuardReserves, ZkGasError>>,
+    /// Attempted experimental reserves when an observer is installed, or its validation error.
+    pub attempted_unzen_guard_reserves: Option<Result<UnzenGuardReserves, ZkGasError>>,
     /// Number of attempted transaction scopes, including the anchor transaction.
     ///
-    /// Zero when Shadow mode is disabled or its collector is unavailable.
+    /// Zero when collection is disabled or its observer is unavailable.
     pub attempted_transaction_count: u64,
 }
 
@@ -112,6 +116,8 @@ where
         finalized_block_zk_gas: finalized_zk_gas.load(std::sync::atomic::Ordering::Relaxed),
         zk_gas_shadow_report: execution_outcome.zk_gas_shadow_report,
         attempted_zk_gas_shadow_report: execution_outcome.attempted_zk_gas_shadow_report,
+        unzen_guard_reserves: execution_outcome.unzen_guard_reserves,
+        attempted_unzen_guard_reserves: execution_outcome.attempted_unzen_guard_reserves,
         attempted_transaction_count: execution_outcome.attempted_transaction_count,
     })
 }
@@ -263,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    fn shadow_mode_preserves_derived_state_and_assembled_header() {
+    fn observational_modes_preserve_derived_state_and_assembled_header() {
         fn run(
             mode: ZkGasMode,
             chain_spec: Arc<TaikoChainSpec>,
@@ -321,7 +327,9 @@ mod tests {
         let (disabled, disabled_block) =
             run(ZkGasMode::Disabled, chain_spec.clone(), &parent_header, &derived_block);
         let (shadow, shadow_block) =
-            run(ZkGasMode::Shadow, chain_spec, &parent_header, &derived_block);
+            run(ZkGasMode::Shadow, chain_spec.clone(), &parent_header, &derived_block);
+        let (guard, guard_block) =
+            run(ZkGasMode::UnzenGuard, chain_spec, &parent_header, &derived_block);
 
         assert!(disabled.zk_gas_shadow_report.is_none());
         assert!(disabled.attempted_zk_gas_shadow_report.is_none());
@@ -333,15 +341,33 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(shadow.committed_transactions, disabled.committed_transactions);
-        assert_eq!(shadow.execution_result.receipts, disabled.execution_result.receipts);
-        assert_eq!(shadow.execution_result.requests, disabled.execution_result.requests);
-        assert_eq!(shadow.execution_result.gas_used, disabled.execution_result.gas_used);
-        assert_eq!(shadow.execution_result.blob_gas_used, disabled.execution_result.blob_gas_used);
-        assert_eq!(shadow.hashed_state, disabled.hashed_state);
-        assert_eq!(shadow.finalized_block_zk_gas, disabled.finalized_block_zk_gas);
-        assert_eq!(shadow_block.header(), disabled_block.header());
-        assert_eq!(shadow_block.body(), disabled_block.body());
-        assert_eq!(shadow_block.header().state_root, B256::with_last_byte(0x55));
+        assert!(disabled.unzen_guard_reserves.is_none());
+        assert!(disabled.attempted_unzen_guard_reserves.is_none());
+        assert!(guard.zk_gas_shadow_report.is_none());
+        assert!(guard.attempted_zk_gas_shadow_report.is_none());
+        assert_eq!(
+            guard.unzen_guard_reserves.unwrap().unwrap(),
+            shadow.unzen_guard_reserves.unwrap().unwrap(),
+        );
+        assert_eq!(
+            guard.attempted_unzen_guard_reserves.unwrap().unwrap(),
+            shadow.attempted_unzen_guard_reserves.unwrap().unwrap(),
+        );
+        assert_eq!(guard.attempted_transaction_count, shadow.attempted_transaction_count);
+        for (outcome, block) in [(shadow, shadow_block), (guard, guard_block)] {
+            assert_eq!(outcome.committed_transactions, disabled.committed_transactions);
+            assert_eq!(outcome.execution_result.receipts, disabled.execution_result.receipts);
+            assert_eq!(outcome.execution_result.requests, disabled.execution_result.requests);
+            assert_eq!(outcome.execution_result.gas_used, disabled.execution_result.gas_used);
+            assert_eq!(
+                outcome.execution_result.blob_gas_used,
+                disabled.execution_result.blob_gas_used
+            );
+            assert_eq!(outcome.hashed_state, disabled.hashed_state);
+            assert_eq!(outcome.finalized_block_zk_gas, disabled.finalized_block_zk_gas);
+            assert_eq!(block.header(), disabled_block.header());
+            assert_eq!(block.body(), disabled_block.body());
+            assert_eq!(block.header().state_root, B256::with_last_byte(0x55));
+        }
     }
 }

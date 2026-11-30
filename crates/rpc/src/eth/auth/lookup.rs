@@ -1,8 +1,8 @@
 //! Batch-to-last-block lookup helpers for `taikoAuth` RPC methods.
 
-use alloy_consensus::{BlockHeader as _, Transaction as _};
+use alloy_consensus::{BlockHeader as _, Sealable as _, Transaction as _};
 use alloy_eips::BlockNumberOrTag;
-use alloy_primitives::U256;
+use alloy_primitives::{B256, U256};
 use jsonrpsee::core::RpcResult;
 use reth::chainspec::EthChainSpec;
 use reth_db_api::{DatabaseError, transaction::DbTx};
@@ -186,7 +186,12 @@ where
             let mut has_l1_origin = false;
             let l1_origin_lookup = db_tx.get::<StoredL1OriginTable>(block_number);
             match l1_origin_lookup {
-                Ok(Some(l1_origin)) => {
+                Ok(Some(l1_origin))
+                    if l1_origin_describes_block(
+                        l1_origin.l2_block_hash,
+                        block.header().hash_slow(),
+                    ) =>
+                {
                     // Skip preconfirmation blocks where L1 height is zero.
                     if l1_origin.l1_block_height == U256::ZERO {
                         // Move to the previous block and continue scanning.
@@ -198,7 +203,8 @@ where
                     }
                     has_l1_origin = true;
                 }
-                Ok(None) => {}
+                // A row stored for another block at this height says nothing about this block.
+                Ok(Some(_)) | Ok(None) => {}
                 Err(error) => {
                     // Treat missing-table errors as empty data; fail on real DB errors.
                     if !Self::is_missing_table_error(&error) {
@@ -239,18 +245,40 @@ where
         }
     }
 
-    /// Reads a stored L1 origin by resolved block ID.
+    /// Reads a stored L1 origin by resolved block ID, ignoring a row stored for another block at
+    /// that height than the local one.
     pub(super) fn read_l1_origin_by_block_id(
         &self,
         block_id: U256,
     ) -> RpcResult<Option<RpcL1Origin>> {
         let provider = self.provider.database_provider_ro().map_err(internal_eth_error)?;
-        Ok(provider
+        let Some(origin) = provider
             .into_tx()
             .get::<StoredL1OriginTable>(block_id.to())
             .map_err(internal_eth_error)?
-            .map(|origin| origin.into_rpc()))
+        else {
+            return Ok(None);
+        };
+
+        if let Some(header) =
+            self.provider.sealed_header(block_id.to()).map_err(internal_eth_error)? &&
+            !l1_origin_describes_block(origin.l2_block_hash, header.hash())
+        {
+            return Ok(None);
+        }
+
+        Ok(Some(origin.into_rpc()))
     }
+}
+
+/// Returns whether a stored L1 origin row describes the block with the given hash.
+///
+/// A row is written for a height when a payload is prepared there, so a payload that is
+/// prepared but never inserted, or a block later replaced at that height without a new row, can
+/// leave a row that belongs to another block. A zero row hash carries no block identity and is
+/// kept.
+fn l1_origin_describes_block(l1_origin_block_hash: B256, block_hash: B256) -> bool {
+    l1_origin_block_hash.is_zero() || l1_origin_block_hash == block_hash
 }
 
 /// Returns the last Pacaya block threshold for networks that need batch lookup filtering.

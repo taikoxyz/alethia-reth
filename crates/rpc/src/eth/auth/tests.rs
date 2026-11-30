@@ -728,3 +728,99 @@ async fn set_batch_to_last_block_returns_u256_quantity() {
         Some(block_id)
     );
 }
+
+/// Returns the header of test block `number` carrying `proposal_id` in its extra data.
+fn proposal_block_header(number: u64, proposal_id: u64) -> Header {
+    let mut extra = [0u8; 7];
+    extra[0] = 0x2a;
+    extra[1..7].copy_from_slice(&proposal_id.to_be_bytes()[2..]);
+    Header { number, gas_limit: 1_000_000, extra_data: extra.to_vec().into(), ..Default::default() }
+}
+
+/// Returns the hash of test block `number` carrying `proposal_id`.
+fn proposal_block_hash(number: u64, proposal_id: u64) -> alloy_primitives::B256 {
+    proposal_block_header(number, proposal_id).hash_slow()
+}
+
+/// Inserts blocks `1..=proposal_ids.len()` carrying the given proposal IDs and, when set, an L1
+/// origin row at the given height, and returns the test API with the last block as head.
+fn api_with_proposal_blocks(
+    proposal_ids: &[u64],
+    l1_origin_at: Option<(u64, StoredL1Origin)>,
+) -> TaikoAuthExt<(), (), (), BlockchainProvider<MockNodeTypesWithDB>> {
+    let input = anchor_v4_input();
+    let (factory, mut provider_rw) = create_taiko_test_provider_factory_with_genesis();
+
+    let mut head_header = None;
+    for (index, proposal_id) in proposal_ids.iter().enumerate() {
+        let header = proposal_block_header(index as u64 + 1, *proposal_id);
+        let body =
+            BlockBody { transactions: vec![build_test_anchor_tx(&input)], ..Default::default() };
+        let block = header.clone().into_block(body);
+        let recovered = RecoveredBlock::new_unhashed(block, vec![Address::ZERO]);
+        provider_rw.insert_block(&recovered).expect("insert block");
+        head_header = Some(header);
+    }
+    if let Some((number, l1_origin)) = l1_origin_at {
+        provider_rw
+            .tx_mut()
+            .put::<StoredL1OriginTable>(number, l1_origin)
+            .expect("insert l1 origin");
+    }
+    provider_rw.commit().expect("commit");
+
+    create_test_api(factory, head_header.expect("head header"))
+}
+
+/// Returns a preconfirmation L1 origin row for the given block.
+fn preconf_l1_origin(number: u64, l2_block_hash: alloy_primitives::B256) -> StoredL1Origin {
+    StoredL1Origin {
+        block_id: U256::from(number),
+        l2_block_hash,
+        l1_block_height: U256::ZERO,
+        l1_block_hash: Default::default(),
+        build_payload_args_id: [0x11; 8],
+        is_forced_inclusion: false,
+        signature: [0u8; 65],
+    }
+}
+
+#[test]
+/// Skips a preconfirmation block whose L1 origin row describes it.
+fn scan_skips_preconfirmation_block_with_its_own_l1_origin() {
+    let batch_id = U256::from(1u64);
+    let api = api_with_proposal_blocks(&[1, 1, 2], None);
+    assert_eq!(api.resolve_last_block_number_by_batch_id(batch_id).unwrap(), U256::from(2u64));
+
+    let row = preconf_l1_origin(2, proposal_block_hash(2, 1));
+    let api = api_with_proposal_blocks(&[1, 1, 2], Some((2, row)));
+    assert_eq!(api.resolve_last_block_number_by_batch_id(batch_id).unwrap(), U256::from(1u64));
+}
+
+#[test]
+/// Does not skip a block because of an L1 origin row stored for another block at its height.
+fn scan_ignores_l1_origin_row_of_another_block() {
+    let row = preconf_l1_origin(2, alloy_primitives::B256::repeat_byte(0x42));
+    let api = api_with_proposal_blocks(&[1, 1, 2], Some((2, row)));
+    assert_eq!(
+        api.resolve_last_block_number_by_batch_id(U256::from(1u64)).unwrap(),
+        U256::from(2u64)
+    );
+}
+
+#[test]
+/// Returns no L1 origin when the stored row describes another block at the same height.
+fn read_l1_origin_ignores_row_of_another_block() {
+    let row = preconf_l1_origin(2, alloy_primitives::B256::repeat_byte(0x42));
+    let api = api_with_proposal_blocks(&[1, 1, 2], Some((2, row)));
+    assert_eq!(api.read_l1_origin_by_block_id(U256::from(2u64)).unwrap(), None);
+
+    let hash = proposal_block_hash(2, 1);
+    let api = api_with_proposal_blocks(&[1, 1, 2], Some((2, preconf_l1_origin(2, hash))));
+    assert_eq!(
+        api.read_l1_origin_by_block_id(U256::from(2u64))
+            .unwrap()
+            .map(|origin| origin.l2_block_hash),
+        Some(hash)
+    );
+}

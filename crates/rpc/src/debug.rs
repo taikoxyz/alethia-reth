@@ -3,17 +3,14 @@
 use crate::proof_state::{
     ProofHistoryReadiness, ProofHistoryStateProviderFactory, flatten_blocking_task,
 };
-use alethia_reth_block::{
-    executor::{
-        is_recoverable_non_anchor_tx_error, is_zk_gas_difficulty_mismatch, is_zk_gas_limit_exceeded,
-    },
-    tx_selection::zlib_compressed_len,
+use alethia_reth_block::executor::{
+    is_recoverable_non_anchor_tx_error, is_zk_gas_difficulty_mismatch, is_zk_gas_limit_exceeded,
 };
 use alethia_reth_primitives::{
     payload::builder::decode_recovered_transactions, transaction::is_allowed_tx_type,
 };
 use alloy_consensus::{BlockHeader, transaction::Recovered};
-use alloy_eips::{BlockId, BlockNumberOrTag, eip4844::BYTES_PER_BLOB};
+use alloy_eips::{BlockId, BlockNumberOrTag};
 use alloy_primitives::{B256, Bytes};
 use alloy_rpc_types_debug::ExecutionWitness;
 use async_trait::async_trait;
@@ -41,19 +38,15 @@ use tokio::sync::Semaphore;
 /// Maximum number of concurrent proof-history witness requests.
 const MAX_CONCURRENT_WITNESS_REQUESTS: usize = 3;
 
-/// Block-level tx-list DA limit: the zlib-compressed transaction list must fit in one blob.
+/// Upper bound on the raw (decompressed) RLP tx-list bytes accepted for replay.
 ///
-/// This mirrors the limit the proposer and [`alethia_reth_block::tx_selection`] enforce per block
-/// (`max_da_bytes_per_list`), so a tx list that would never have been a valid block is rejected.
-const MAX_TX_LIST_COMPRESSED_BYTES: usize = BYTES_PER_BLOB;
-
-/// Generous upper bound on the raw (decompressed) tx-list bytes accepted before compression.
-///
-/// This is not a protocol limit; it only bounds the work done by the compressed-size check so an
-/// oversized request (the auth RPC server accepts bodies up to 128 MiB) cannot be handed to zlib.
-/// A valid single block's decompressed tx list is far smaller — a 45M-gas block holds at most
-/// ~11 MiB of zero-byte calldata — so this never rejects a legitimately proposed block.
-const MAX_TX_LIST_RAW_BYTES: usize = 16 * 1024 * 1024;
+/// This is a resource guard, not a protocol limit. Derivation does not cap a block's compressed or
+/// decompressed tx-list size. The replayed list may also carry transactions the block skipped,
+/// which consume no gas, so the block gas limit does not bound it either. The bound is 64 MiB
+/// because the Engine API auth server accepts request bodies of at most 128 MiB, which carry the tx
+/// list as hex. No tx list derived through the Engine API can therefore exceed it. The request-size
+/// limit of the RPC server that serves this method (`--rpc.max-request-size`) applies first.
+const MAX_TX_LIST_RAW_BYTES: usize = 64 * 1024 * 1024;
 
 /// RPC server trait for Taiko proof-history backed `debug_` witness methods.
 #[cfg_attr(not(test), rpc(server, namespace = "debug"))]
@@ -232,9 +225,8 @@ where
     /// normal node execution.
     ///
     /// The raw transaction list is validated and decoded inside the permit-guarded blocking
-    /// closure: the size check zlib-compresses up to 16 MiB and decoding recovers every
-    /// transaction signer, which is far too much CPU for the async RPC workers and must stay
-    /// under the witness concurrency cap.
+    /// closure: decoding recovers every transaction signer, which is far too much CPU for the
+    /// async RPC workers and must stay under the witness concurrency cap.
     async fn execution_witness_for_tx_list_block(
         &self,
         canonical_block: Arc<RecoveredBlock<Block>>,
@@ -389,32 +381,20 @@ fn decode_recovered_tx_list(
     tx_list: Bytes,
 ) -> Result<Vec<Recovered<TransactionSigned>>, EthApiError> {
     let raw = tx_list.as_ref();
-    check_tx_list_size(raw, MAX_TX_LIST_RAW_BYTES, MAX_TX_LIST_COMPRESSED_BYTES)?;
+    check_tx_list_size(raw, MAX_TX_LIST_RAW_BYTES)?;
     decode_recovered_transactions(raw)
         .map_err(|err| EthApiError::EvmCustom(format!("failed to decode tx list: {err}")))
 }
 
-/// Reject a tx list that is too large to be a valid block-level transaction list.
+/// Reject a tx list whose raw RLP bytes exceed `max_raw` before any decoding work.
 ///
-/// `raw` is the decompressed RLP tx list. The cheap `max_raw` byte check runs first to bound the
-/// work of the compression check; the authoritative limit is `max_compressed`, the zlib-compressed
-/// size that must fit the block DA budget (one blob).
-fn check_tx_list_size(
-    raw: &[u8],
-    max_raw: usize,
-    max_compressed: usize,
-) -> Result<(), EthApiError> {
+/// `raw` is the decompressed RLP tx list. The check only bounds replay work; it is not a
+/// protocol rule (see [`MAX_TX_LIST_RAW_BYTES`]), so no DA or compressed-size limit is applied.
+fn check_tx_list_size(raw: &[u8], max_raw: usize) -> Result<(), EthApiError> {
     if raw.len() > max_raw {
         return Err(EthApiError::EvmCustom(format!(
             "tx list size {} exceeds raw limit {max_raw}",
             raw.len(),
-        )));
-    }
-
-    let compressed = zlib_compressed_len(raw);
-    if compressed > max_compressed as u64 {
-        return Err(EthApiError::EvmCustom(format!(
-            "tx list compressed size {compressed} exceeds block DA limit {max_compressed}",
         )));
     }
 
@@ -473,8 +453,10 @@ fn should_skip_disallowed_tx_type(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alethia_reth_block::tx_selection::zlib_compressed_len;
     use alloy_consensus::{Signed, TxEip4844, TxLegacy};
-    use alloy_primitives::{Address, Bytes, Signature, TxKind, U256};
+    use alloy_eips::eip4844::BYTES_PER_BLOB;
+    use alloy_primitives::{Address, Bytes, Signature, TxKind, U256, keccak256};
     use alloy_rlp::Encodable;
     use reth_evm::execute::BlockValidationError;
     use serde_json::json;
@@ -586,31 +568,40 @@ mod tests {
     }
 
     #[test]
-    fn check_tx_list_size_accepts_list_within_limits() {
-        assert!(check_tx_list_size(&[1, 2, 3], 1024, 1024).is_ok());
-    }
+    fn check_tx_list_size_enforces_raw_limit_inclusively() {
+        assert!(check_tx_list_size(&[0u8; 4], 4).is_ok());
 
-    #[test]
-    fn check_tx_list_size_rejects_raw_over_limit() {
-        // The raw guard fires on length alone, before any compression.
-        let err = check_tx_list_size(&[0u8; 10], 4, usize::MAX)
-            .expect_err("raw byte limit must be enforced");
-
+        let err = check_tx_list_size(&[0u8; 5], 4).expect_err("raw byte limit must be enforced");
         assert!(err.to_string().contains("raw limit"), "{err}");
     }
 
     #[test]
-    fn check_tx_list_size_rejects_compressed_over_limit() {
-        let raw = [7u8; 64];
-        let actual = zlib_compressed_len(&raw);
-        assert!(actual > 0);
+    fn decode_recovered_tx_list_accepts_list_larger_than_one_blob_compressed() {
+        // Derivation has no per-block DA limit, so a tx list that does not fit one blob after
+        // zlib compression is still a list a canonical block may have been derived from.
+        let mut input = Vec::with_capacity(2 * BYTES_PER_BLOB);
+        let mut word = B256::ZERO;
+        while input.len() < 2 * BYTES_PER_BLOB {
+            word = keccak256(word);
+            input.extend_from_slice(word.as_slice());
+        }
+        let tx = TxLegacy {
+            chain_id: Some(1),
+            nonce: 0,
+            gas_price: 1,
+            gas_limit: 21_000,
+            to: TxKind::Call(Address::ZERO),
+            value: U256::ZERO,
+            input: input.into(),
+        };
+        let signature = Signature::new(U256::from(1u64), U256::from(1u64), false);
+        let signed: TransactionSigned = Signed::new_unchecked(tx, signature, B256::ZERO).into();
+        let mut encoded = Vec::new();
+        vec![signed].encode(&mut encoded);
+        assert!(zlib_compressed_len(&encoded) > BYTES_PER_BLOB as u64);
 
-        // One byte below the actual compressed size is rejected; exactly at the size is accepted.
-        let err = check_tx_list_size(&raw, raw.len(), (actual - 1) as usize)
-            .expect_err("compressed size limit must be enforced");
-        assert!(err.to_string().contains("compressed size"), "{err}");
-
-        assert!(check_tx_list_size(&raw, raw.len(), actual as usize).is_ok());
+        decode_recovered_tx_list(Bytes::from(encoded))
+            .expect("compressed tx-list size must not limit replay");
     }
 
     fn blob_transaction() -> TransactionSigned {

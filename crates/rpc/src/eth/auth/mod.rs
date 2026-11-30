@@ -268,7 +268,7 @@ where
         )) else {
             return Ok(None);
         };
-        self.read_l1_origin_by_block_id(block_id)
+        self.read_l1_origin_of_canonical_block(block_id)
     }
 
     /// Retrieves the last block ID for the given batch ID.

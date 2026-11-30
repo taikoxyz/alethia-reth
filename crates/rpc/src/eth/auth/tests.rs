@@ -11,7 +11,7 @@ use alethia_reth_db::model::{
 };
 use alethia_reth_primitives::decode_shasta_proposal_id;
 use alloy_consensus::{BlockBody, Header, TxLegacy};
-use alloy_primitives::{Address, Bytes, Signature, TxKind, U256};
+use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256};
 use reth_db::{
     ClientVersion, TableSet, Tables,
     mdbx::{DatabaseArguments, init_db_for},
@@ -727,4 +727,88 @@ async fn set_batch_to_last_block_returns_u256_quantity() {
         api.read_cached_last_block_number_by_batch_id(batch_id).expect("read cached mapping"),
         Some(block_id)
     );
+}
+
+/// `TaikoAuthExt` API used by the batch lookup tests.
+type BatchLookupTestApi = TaikoAuthExt<(), (), (), BlockchainProvider<MockNodeTypesWithDB>>;
+
+/// Inserts three Shasta blocks, the first two in the returned proposal and the last in a newer one,
+/// stores the given L1 origin for the second block, and returns the API and the block headers.
+fn create_batch_lookup_test_api(
+    l1_origin_hash_for_second_block: impl FnOnce(&Header) -> B256,
+    l1_block_height: U256,
+) -> (BatchLookupTestApi, U256, Vec<Header>) {
+    let proposal_id = U256::from(0x010203040506u64);
+    let extra: Bytes = vec![0x2a, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06].into();
+    let newer_extra: Bytes = vec![0x2a, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f].into();
+    let input = anchor_v4_input();
+
+    let (factory, mut provider_rw) = create_taiko_test_provider_factory_with_genesis();
+
+    let mut headers = Vec::new();
+    for number in 1..=3u64 {
+        let header = Header {
+            number,
+            gas_limit: 1_000_000,
+            extra_data: if number == 3 { newer_extra.clone() } else { extra.clone() },
+            ..Default::default()
+        };
+        let body =
+            BlockBody { transactions: vec![build_test_anchor_tx(&input)], ..Default::default() };
+        let block = header.clone().into_block(body);
+        let recovered = RecoveredBlock::new_unhashed(block, vec![Address::ZERO]);
+        provider_rw.insert_block(&recovered).expect("insert block");
+        headers.push(header);
+    }
+
+    {
+        let tx = provider_rw.tx_mut();
+        let l1_origin = StoredL1Origin {
+            block_id: U256::from(2u64),
+            l2_block_hash: l1_origin_hash_for_second_block(&headers[1]),
+            l1_block_height,
+            l1_block_hash: Default::default(),
+            build_payload_args_id: [0u8; 8],
+            is_forced_inclusion: false,
+            signature: [0u8; 65],
+        };
+        tx.put::<StoredL1OriginTable>(2, l1_origin).expect("insert l1 origin");
+    }
+    provider_rw.commit().expect("commit");
+
+    let api = create_test_api(factory, headers[2].clone());
+    (api, proposal_id, headers)
+}
+
+#[test]
+/// Treats an L1 origin that names another block at the height as missing while scanning.
+fn ignores_l1_origin_of_another_block_when_scanning() {
+    let (api, proposal_id, _) =
+        create_batch_lookup_test_api(|_| B256::repeat_byte(0xaa), U256::ZERO);
+
+    let block_id = api.resolve_last_block_number_by_batch_id(proposal_id).unwrap();
+    assert_eq!(block_id, U256::from(2u64));
+    assert!(api.read_l1_origin_of_canonical_block(U256::from(2u64)).unwrap().is_none());
+}
+
+#[test]
+/// Skips a preconfirmation block whose L1 origin names it while scanning.
+fn skips_preconfirmation_block_with_its_own_l1_origin() {
+    let (api, proposal_id, _) =
+        create_batch_lookup_test_api(|header| header.hash_slow(), U256::ZERO);
+
+    let block_id = api.resolve_last_block_number_by_batch_id(proposal_id).unwrap();
+    assert_eq!(block_id, U256::from(1u64));
+}
+
+#[test]
+/// Returns the L1 origin of a canonical block that it names.
+fn reads_l1_origin_of_canonical_block() {
+    let (api, proposal_id, headers) =
+        create_batch_lookup_test_api(|header| header.hash_slow(), U256::from(1u64));
+
+    let block_id = api.resolve_last_block_number_by_batch_id(proposal_id).unwrap();
+    assert_eq!(block_id, U256::from(2u64));
+    let l1_origin = api.read_l1_origin_of_canonical_block(block_id).unwrap().expect("l1 origin");
+    assert_eq!(l1_origin.l2_block_hash, headers[1].hash_slow());
 }

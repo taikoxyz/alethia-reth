@@ -1,5 +1,33 @@
 # Changelog
 
+## [1.5.1](https://github.com/taikoxyz/alethia-reth/compare/v1.5.0...v1.5.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **block:** harden Taiko block validation ([#273](https://github.com/taikoxyz/alethia-reth/issues/273)) ([0cb1b31](https://github.com/taikoxyz/alethia-reth/commit/0cb1b3138271fd5c46dc8416042b75c719d9e0a8))
+
+
+### Chores
+
+* **deps:** bump OP Reth to op-v2.7.0-1 for the proof-history unwind fix ([#267](https://github.com/taikoxyz/alethia-reth/issues/267)) ([58cddc9](https://github.com/taikoxyz/alethia-reth/commit/58cddc993a488ddf168d0d74218a715d13c3449e))
+* **evm:** align wide operand accounting ([#269](https://github.com/taikoxyz/alethia-reth/issues/269)) ([f2bee4b](https://github.com/taikoxyz/alethia-reth/commit/f2bee4b8f20d9c54846f922f5e086295732d16c0))
+* **repo:** migrate Claude workflows to Sonnet 5.5 ([#271](https://github.com/taikoxyz/alethia-reth/issues/271)) ([73f774e](https://github.com/taikoxyz/alethia-reth/commit/73f774ee470b990aa9f24e4d905ea9f24b0a6943))
+* **rpc:** align tx-list witness input limits ([#275](https://github.com/taikoxyz/alethia-reth/issues/275)) ([2cb0ec6](https://github.com/taikoxyz/alethia-reth/commit/2cb0ec6c60b994a171468b72680317272b65df2a))
+
+
+### Tests
+
+* **evm:** cover length operands on i686 ([#270](https://github.com/taikoxyz/alethia-reth/issues/270)) ([a18536f](https://github.com/taikoxyz/alethia-reth/commit/a18536fcc59964a15754d8a25f7cd2aa1b8b2b5d))
+* **repo:** add reference runners for Unzen zk gas conformance ([#266](https://github.com/taikoxyz/alethia-reth/issues/266)) ([fce87ef](https://github.com/taikoxyz/alethia-reth/commit/fce87eff1d7b720852468e566a6df686b5487dbc))
+
+
+### Workflow
+
+* **docker:** push images with keyless WIF instead of GAR_JSON_KEY ([#274](https://github.com/taikoxyz/alethia-reth/issues/274)) ([01c169a](https://github.com/taikoxyz/alethia-reth/commit/01c169a57ad1fe9299bc46f6e077652fdd4e5331))
+* **docker:** re-land keyless WIF login for docker-build.yml ([#279](https://github.com/taikoxyz/alethia-reth/issues/279)) ([f6b79c0](https://github.com/taikoxyz/alethia-reth/commit/f6b79c034c66a9ab9d70113447e34775952c8646))
+* **repo:** restore `GAR_JSON_KEY` docker login ([#274](https://github.com/taikoxyz/alethia-reth/issues/274)) ([#276](https://github.com/taikoxyz/alethia-reth/issues/276)) ([c2f19ca](https://github.com/taikoxyz/alethia-reth/commit/c2f19cad7fdede9f47b9f993b85572046203feb1))
+
 ## [1.5.0](https://github.com/taikoxyz/alethia-reth/compare/v1.4.1...v1.5.0) (2026-11-06)
 
 

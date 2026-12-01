@@ -25,6 +25,7 @@ use super::{
     meter::{ZkGasMeter, ZkGasOutcome, is_spawn_opcode},
     runtime::{halt_for_zk_gas_limit, set_custom_error},
     schedule::ZkGasSchedule,
+    unzen_guard::{GuardTransaction, observe_step},
 };
 
 /// Dedicated custom error string emitted when zk gas accounting exceeds the block limit.
@@ -45,13 +46,15 @@ pub struct ZkGasInspector<I> {
     inner: I,
     /// Optional metering state. `None` keeps all non-metered execution on the pass-through path.
     metering: Option<ZkGasMeteringState>,
+    /// Active only for a real transaction whose caller opted into guard diagnostics.
+    pub(crate) guard_tx: Option<Box<GuardTransaction>>,
 }
 
 impl<I> ZkGasInspector<I> {
     /// Creates a new composite inspector around `inner` and the optional zk gas schedule.
     pub fn new(inner: I, schedule: Option<&'static ZkGasSchedule>) -> Self {
         let metering = schedule.map(ZkGasMeteringState::new);
-        Self { inner, metering }
+        Self { inner, metering, guard_tx: None }
     }
 
     /// Returns a shared reference to the wrapped inner inspector.
@@ -123,6 +126,11 @@ where
             }
         }
         self.inner.step(interp, context);
+        if let Some(tx) = self.guard_tx.as_deref_mut() &&
+            !interp.bytecode.is_end()
+        {
+            observe_step(tx, interp, context);
+        }
     }
 
     /// Charges every completed opcode from the same post-step action used by the production loop.

@@ -6,7 +6,7 @@ use reth_revm::{
         EthFrame, EvmTr, FrameInitOrResult, FrameResult, FrameTr, ItemOrResult, PrecompileProvider,
         instructions::{EthInstructions, InstructionProvider},
     },
-    interpreter::{FrameInput, InterpreterResult, interpreter::EthInterpreter},
+    interpreter::{FrameInput, Interpreter, InterpreterResult, interpreter::EthInterpreter},
 };
 use revm_database_interface::Database;
 
@@ -14,7 +14,16 @@ use crate::zk_gas::{
     meter::{ZkGasMeter, ZkGasOutcome},
     runtime::{run_metered_plain, set_custom_error},
     schedule::ZkGasSchedule,
+    unzen_guard::{self, GuardTransaction},
 };
+
+/// Typed access to a guard transaction from a generic EVM during an opted-in run.
+pub(crate) struct GuardHooks<CTX, INSP> {
+    /// Borrows the transaction held by the composite inspector on both execution paths.
+    pub(crate) transaction: fn(&mut INSP) -> Option<&mut GuardTransaction>,
+    /// Observes a plain interpreter step using the concrete journal type.
+    pub(crate) observe: fn(&mut GuardTransaction, &Interpreter<EthInterpreter>, &CTX),
+}
 
 /// Custom EVM for Taiko, we extend the RevmEvm with
 /// [`TaikoEvmExtraContext`] to provide additional context
@@ -27,6 +36,8 @@ pub struct TaikoEvm<CTX, INSP, P> {
     pub extra_execution_ctx: Option<TaikoEvmExtraExecutionCtx>,
     /// Production-path zk gas meter used when execution does not need an external inspector.
     zk_gas_meter: Option<ZkGasMeter<'static>>,
+    /// Present only inside an explicitly observed transaction, including nested frames.
+    pub(crate) guard_hooks: Option<GuardHooks<CTX, INSP>>,
 }
 
 impl<CTX: ContextTr, INSP, P> TaikoEvm<CTX, INSP, P> {
@@ -40,7 +51,7 @@ impl<CTX: ContextTr, INSP, P> TaikoEvm<CTX, INSP, P> {
             EthFrame<EthInterpreter>,
         >,
     ) -> Self {
-        Self { inner, extra_execution_ctx: None, zk_gas_meter: None }
+        Self { inner, extra_execution_ctx: None, zk_gas_meter: None, guard_hooks: None }
     }
 
     /// Installs a production-path zk gas meter for the provided schedule.
@@ -143,6 +154,15 @@ where
             FrameInput::Create(_) | FrameInput::Empty => None,
         };
 
+        let scalar_work = match (&self.guard_hooks, &frame_input.frame_input) {
+            (Some(_), FrameInput::Call(call))
+                if call.bytecode_address == Address::with_last_byte(7) =>
+            {
+                Some(unzen_guard::bn254_work_units(&call.input.as_bytes(&self.inner.ctx)))
+            }
+            _ => None,
+        };
+
         let is_first_init = self.inner.frame_stack.index().is_none();
         let new_frame = if is_first_init {
             self.inner.frame_stack.start_init()
@@ -156,6 +176,15 @@ where
             &mut self.inner.precompiles,
             frame_input,
         )?;
+
+        if let (Some(work), Some(hooks), ItemOrResult::Result(FrameResult::Call(outcome))) =
+            (scalar_work, &self.guard_hooks, &result) &&
+            outcome.was_precompile_called &&
+            outcome.result.result.is_ok() &&
+            let Some(tx) = (hooks.transaction)(&mut self.inner.inspector)
+        {
+            tx.add_scalar(work);
+        }
 
         if let ItemOrResult::Result(FrameResult::Call(outcome)) = &result &&
             outcome.was_precompile_called &&
@@ -202,21 +231,35 @@ where
         FrameInitOrResult<Self::Frame>,
         ContextError<<<Self::Context as ContextTr>::Db as Database>::Error>,
     > {
-        let Some(meter) = self.zk_gas_meter.as_mut() else {
+        if self.zk_gas_meter.is_none() && self.guard_hooks.is_none() {
             return self.inner.frame_run();
-        };
+        }
 
         let frame = self.inner.frame_stack.get();
         let context = &mut self.inner.ctx;
         let instructions = &mut self.inner.instruction;
 
-        let action = run_metered_plain(
-            context,
-            &mut frame.interpreter,
-            instructions.instruction_table(),
-            instructions.gas_table(),
-            meter,
-        );
+        let action = if let Some(hooks) = &self.guard_hooks &&
+            let Some(tx) = (hooks.transaction)(&mut self.inner.inspector)
+        {
+            run_metered_plain(
+                context,
+                &mut frame.interpreter,
+                instructions.instruction_table(),
+                instructions.gas_table(),
+                self.zk_gas_meter.as_mut(),
+                |interp, ctx| (hooks.observe)(tx, interp, ctx),
+            )
+        } else {
+            run_metered_plain(
+                context,
+                &mut frame.interpreter,
+                instructions.instruction_table(),
+                instructions.gas_table(),
+                self.zk_gas_meter.as_mut(),
+                |_, _| {},
+            )
+        };
 
         frame.process_next_action(context, action).inspect(|i| {
             if i.is_result() {

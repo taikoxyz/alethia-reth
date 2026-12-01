@@ -22,3 +22,6 @@ mod meter_vectors;
 mod tests;
 #[cfg(test)]
 mod vectors;
+
+/// Optional non-enforcing Unzen reserve observations and frozen block quotes.
+pub mod unzen_guard;

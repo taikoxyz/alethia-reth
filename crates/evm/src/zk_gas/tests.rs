@@ -1572,3 +1572,6 @@ fn metered_paths_agree_on_wide_memory_length_charges() {
         }
     }
 }
+
+#[path = "unzen_guard/execution_tests.rs"]
+mod guard_tests;

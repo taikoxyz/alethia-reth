@@ -11,37 +11,28 @@ fn ecmul_i0_input(x: U256, y: U256, scalar: U256) -> Vec<u8> {
     [x.to_be_bytes::<32>(), y.to_be_bytes::<32>(), scalar.to_be_bytes::<32>()].concat()
 }
 
-fn ecmul_i0_expected_work(input: &[u8]) -> u64 {
-    // Use U256 remainder, independently from the runtime's bounded subtraction loop.
-    let mut encoded = [0_u8; 32];
-    let suffix = input.get(64..).unwrap_or_default();
-    let copied = suffix.len().min(32);
-    encoded[..copied].copy_from_slice(&suffix[..copied]);
-    let reduced = U256::from_be_bytes(encoded) % ecmul_i0_order();
-    reduced.bit_len() as u64 +
-        reduced.to_be_bytes::<32>().iter().map(|byte| u64::from(byte.count_ones())).sum::<u64>()
-}
-
 #[test]
 fn zk_gas_ecmul_i0_selector_padding_truncation_and_reduction() {
     let order = ecmul_i0_order();
-    for scalar in [U256::ZERO, order, order + U256::from(1), order + U256::from(2), U256::MAX] {
+    // Golden values computed with unbounded integer subtraction of the group order,
+    // followed by the reduced scalar's bit length and population count.
+    let lengths = [0, 1, 63, 64, 65, 95, 96, 97, 128];
+    for (scalar, expected) in [
+        (U256::ZERO, [0; 9]),
+        (order, [0, 0, 0, 0, 256, 354, 0, 0, 0]),
+        (order + U256::from(1), [0, 0, 0, 0, 256, 354, 2, 2, 2]),
+        (order + U256::from(2), [0, 0, 0, 0, 256, 354, 3, 3, 3]),
+        (U256::MAX, [0, 0, 0, 0, 397, 396, 396, 396, 396]),
+    ] {
         let mut input = ecmul_i0_input(U256::from(1), U256::from(2), scalar);
         input.extend_from_slice(&[0xff; 32]);
-        for length in [0, 1, 63, 64, 65, 95, 96, 97, 128] {
-            let bytes = &input[..length];
+        for (length, work) in lengths.into_iter().zip(expected) {
             assert_eq!(
-                unzen_guard::bn254_work_units(bytes),
-                ecmul_i0_expected_work(bytes),
+                unzen_guard::bn254_work_units(&input[..length]),
+                work,
                 "scalar={scalar}, length={length}"
             );
         }
-    }
-    for (scalar, expected) in [(order, 0), (order + U256::from(1), 2), (order + U256::from(2), 3)] {
-        assert_eq!(
-            unzen_guard::bn254_work_units(&ecmul_i0_input(U256::from(1), U256::from(2), scalar)),
-            expected
-        );
     }
 }
 

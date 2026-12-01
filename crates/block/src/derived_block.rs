@@ -206,6 +206,7 @@ pub fn assemble_filtered_block(
 mod tests {
     use std::sync::Arc;
 
+    use alethia_reth_chainspec::spec::TaikoChainSpec;
     use alloy_consensus::{Header, Signed, TxLegacy, transaction::Recovered};
     use alloy_primitives::{Address, B256, Bytes, ChainId, Signature, TxKind, U256};
     use reth_ethereum_primitives::{Block, BlockBody};
@@ -238,7 +239,16 @@ mod tests {
 
     #[test]
     fn execute_derived_block_skips_invalid_nonce_transaction_and_records_committed_txs() {
-        let chain_spec = Arc::new(crate::testutil::unzen_chain_spec());
+        assert_invalid_nonce_filtered(TaikoChainSpec::default(), false);
+    }
+
+    #[test]
+    fn unzen_shadow_preserves_derived_block_and_receives_a_fresh_meter() {
+        assert_invalid_nonce_filtered(crate::testutil::unzen_chain_spec(), true);
+    }
+
+    fn assert_invalid_nonce_filtered(chain_spec: TaikoChainSpec, expect_meter: bool) {
+        let chain_spec = Arc::new(chain_spec);
         let chain_id = chain_spec.inner.chain().id();
         let config = TaikoEvmConfig::new(chain_spec);
         let parent_header = SealedHeader::seal_slow(Header::default());
@@ -288,9 +298,11 @@ mod tests {
             db_with_contracts(&[(TEST_CALLER, 0)]),
             UnzenGuardMode::Shadow,
             |meter| {
-                let meter = meter.expect("fixture selects Unzen");
-                assert_eq!(meter.block_zk_gas_used(), 0);
-                assert_eq!(meter.tx_zk_gas_used(), 0);
+                assert_eq!(meter.is_some(), expect_meter);
+                if let Some(meter) = meter {
+                    assert_eq!(meter.block_zk_gas_used(), 0);
+                    assert_eq!(meter.tx_zk_gas_used(), 0);
+                }
                 configured = true;
                 Ok(())
             },

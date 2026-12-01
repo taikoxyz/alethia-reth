@@ -203,7 +203,7 @@ impl StorageTransitionLedger {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::STORAGE_TRANSITION_WORK_BOUND, *};
     fn receipt(rows: &[(Address, U256, bool)]) -> StorageTransitionReceipt {
         StorageTransitionReceipt::capture(rows.iter().copied())
     }
@@ -225,5 +225,181 @@ mod tests {
         assert_eq!((ledger.diagnostics().query_budget, ledger.diagnostics().work_units), (9, 36));
         ledger.merge(Some(&receipt(&[(Address::repeat_byte(1), keys[0], true)])));
         assert_eq!((ledger.diagnostics().query_budget, ledger.diagnostics().work_units), (12, 39));
+    }
+
+    #[test]
+    fn growth_readonly_then_write_and_repeated_key_budget() {
+        let a = Address::ZERO;
+        let mut ledger = StorageTransitionLedger::default();
+        ledger.merge(Some(&receipt(&[(a, U256::from(1), true), (a, U256::from(2), false)])));
+        let first = ledger.diagnostics();
+        assert_eq!(
+            (
+                first.physical_slot_receipts,
+                first.changed_slots,
+                first.observed_storage_slots,
+                first.comparison_equivalents,
+                first.query_budget,
+                first.work_units
+            ),
+            (2, 1, 2, 2, 4, 8)
+        );
+        ledger.merge(Some(&receipt(&[(a, U256::from(3), false)])));
+        assert_eq!(
+            (ledger.diagnostics().observed_storage_slots, ledger.diagnostics().work_units),
+            (3, 10)
+        );
+        let same_prefix = (U256::from(1) << 64) + U256::from(1);
+        ledger.merge(Some(&receipt(&[(a, U256::from(1), true), (a, same_prefix, true)])));
+        let d = ledger.diagnostics();
+        assert_eq!(
+            (
+                d.observed_storage_slots,
+                d.max_low32_group,
+                d.comparison_equivalents,
+                d.changed_slots,
+                d.query_budget,
+                d.work_units
+            ),
+            (4, 2, 3, 3, 11, 28)
+        );
+    }
+    #[test]
+    fn batch_order_owner_separation_and_readonly_population_are_valid() {
+        let a = Address::ZERO;
+        let b = Address::repeat_byte(1);
+        let rows: Vec<_> = (1..=6)
+            .map(|n| (a, U256::from(n) << 64, n == 1))
+            .chain((1..=10).map(|n| (b, U256::from(n), false)))
+            .collect();
+        let mut reverse = rows.clone();
+        reverse.reverse();
+        let mut one = StorageTransitionLedger::default();
+        let mut two = StorageTransitionLedger::default();
+        one.merge(Some(&receipt(&rows)));
+        two.merge(Some(&receipt(&reverse)));
+        assert_eq!(one.diagnostics(), two.diagnostics());
+        let d = one.diagnostics();
+        assert_eq!(
+            (
+                d.observed_storage_slots,
+                d.max_owner_slots,
+                d.max_low32_group,
+                d.comparison_equivalents,
+                d.work_units
+            ),
+            (16, 10, 6, 6, 78)
+        );
+        let mut readonly = StorageTransitionLedger::default();
+        readonly.merge(Some(&receipt(&[(a, U256::ZERO, false)])));
+        assert_eq!(
+            (readonly.diagnostics().observed_storage_slots, readonly.diagnostics().work_units),
+            (1, 1)
+        );
+    }
+    #[test]
+    fn repeated_changes_are_charged_again_without_repopulating_union() {
+        let a = Address::ZERO;
+        let mut ledger = StorageTransitionLedger::default();
+        for _ in 0..3 {
+            ledger.merge(Some(&receipt(&[(a, U256::ZERO, true)])));
+        }
+        let d = ledger.diagnostics();
+        assert_eq!(
+            (
+                d.physical_slot_receipts,
+                d.changed_slots,
+                d.observed_storage_slots,
+                d.query_budget,
+                d.work_units
+            ),
+            (3, 3, 1, 9, 9)
+        );
+    }
+    #[test]
+    fn missing_duplicate_and_domain_failure_are_sticky_and_atomic() {
+        let a = Address::ZERO;
+        let mut ledger = StorageTransitionLedger::default();
+        ledger.merge(Some(&receipt(&[])));
+        assert_eq!(ledger.diagnostics().completed_transactions, 1);
+        ledger.merge(None);
+        ledger.merge(Some(&receipt(&[(a, U256::ZERO, true)])));
+        assert_eq!(
+            ledger.diagnostics().incomplete,
+            Some(StorageTransitionIncompleteness::MissingPopulation)
+        );
+        assert_eq!(ledger.diagnostics().observed_storage_slots, 0);
+        let mut duplicate = StorageTransitionLedger::default();
+        duplicate.merge(Some(&receipt(&[(a, U256::ZERO, false), (a, U256::ZERO, true)])));
+        assert_eq!(
+            duplicate.diagnostics().incomplete,
+            Some(StorageTransitionIncompleteness::DuplicateKey)
+        );
+        let mut domain = StorageTransitionLedger::default();
+        domain.diagnostics.work_units = STORAGE_TRANSITION_WORK_BOUND;
+        domain.merge(Some(&receipt(&[(a, U256::ZERO, true)])));
+        assert_eq!(
+            domain.diagnostics().incomplete,
+            Some(StorageTransitionIncompleteness::ArithmeticOverflow)
+        );
+        assert!(domain.owners.is_empty());
+        assert_eq!(domain.diagnostics().work_units, STORAGE_TRANSITION_WORK_BOUND);
+    }
+}
+
+#[cfg(test)]
+mod layout_and_finite_tests {
+    use super::*;
+    #[test]
+    fn big_endian_construction_uses_numeric_low32_and_batch_ceiling() {
+        let mut ledger = StorageTransitionLedger::default();
+        let owner = Address::ZERO;
+        let mut raw = [0_u8; 32];
+        raw[0] = 1;
+        let high = U256::from_be_bytes(raw);
+        let receipt = StorageTransitionReceipt::capture([
+            (owner, U256::ZERO, true),
+            (owner, high, true),
+            (owner, U256::from(1), true),
+        ]);
+        ledger.merge(Some(&receipt));
+        let d = ledger.diagnostics();
+        assert_eq!(
+            (d.observed_storage_slots, d.max_low32_group, d.comparison_equivalents, d.work_units),
+            (3, 2, 3, 27)
+        );
+    }
+    #[test]
+    fn packed_read_shape_reserves_queries_without_claiming_actual_pgu() {
+        let owner = Address::ZERO;
+        let mut ledger = StorageTransitionLedger::default();
+        for t in 0_u64..89 {
+            let mut slots = vec![(owner, U256::ZERO, true)];
+            slots.extend((1..=128).map(|i| (owner, U256::from(t * 128 + i) << 48, false)));
+            ledger.merge(Some(&StorageTransitionReceipt::capture(slots)));
+        }
+        let d = ledger.diagnostics();
+        assert_eq!(
+            (d.physical_slot_receipts, d.changed_slots, d.observed_storage_slots),
+            (11481, 89, 11393)
+        );
+        assert_eq!((d.query_budget, d.work_units), (11659, 67_167_499));
+    }
+
+    #[test]
+    fn finite_transition_shape_has_target_units_without_claiming_whole_block_units() {
+        let mut ledger = StorageTransitionLedger::default();
+        let owner = Address::ZERO;
+        for t in 0_u64..64 {
+            let mut slots = vec![(owner, U256::ZERO, true)];
+            slots.extend((1..=64).map(|i| (owner, U256::from(t * 64 + i) << 48, true)));
+            ledger.merge(Some(&StorageTransitionReceipt::capture(slots)));
+        }
+        let d = ledger.diagnostics();
+        assert_eq!(
+            (d.physical_slot_receipts, d.changed_slots, d.observed_storage_slots),
+            (4160, 4160, 4097)
+        );
+        assert_eq!((d.query_budget, d.work_units), (12480, 25_970_880));
     }
 }

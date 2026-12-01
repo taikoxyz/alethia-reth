@@ -171,3 +171,138 @@ impl AccountJournalLedger {
         self.diagnostics
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_journal_budget_and_physical_population() {
+        let mut ledger = AccountJournalLedger::default();
+        for opcode in [0x31, 0x3b, 0x3c, 0x3f, 0x47] {
+            ledger.observe_opcode(opcode);
+        }
+        for opcode in [0x54, 0x55] {
+            ledger.observe_opcode(opcode);
+        }
+        for opcode in [0xf0, 0xf1, 0xf2, 0xf4, 0xf5, 0xfa, 0xff] {
+            ledger.observe_opcode(opcode);
+        }
+        for opcode in [0x01, 0x5c, 0x5d, 0xfd] {
+            ledger.observe_opcode(opcode);
+        }
+        ledger.complete([Address::ZERO, Address::with_last_byte(1)]);
+        let d = ledger.finish();
+        assert_eq!(d.potential_query_budget, 242);
+        assert_eq!(
+            (d.physical_account_count, d.max_prefix_group, d.comparison_equivalents),
+            (2, 2, 2)
+        );
+        assert_eq!(d.work_units, 488);
+        assert_eq!(d.completed_transactions, 1);
+        assert_eq!(d.incomplete, None);
+    }
+
+    #[test]
+    fn account_journal_requires_exactly_one_physical_receipt() {
+        let mut missing = AccountJournalLedger::default();
+        assert_eq!(
+            missing.finish().incomplete,
+            Some(AccountJournalIncompleteness::MissingPopulation)
+        );
+        let mut duplicate = AccountJournalLedger::default();
+        duplicate.complete([]);
+        duplicate.complete([]);
+        assert_eq!(
+            duplicate.finish().incomplete,
+            Some(AccountJournalIncompleteness::DuplicatePopulation)
+        );
+    }
+
+    #[test]
+    fn account_journal_known_empty_and_network_prefix_rounding() {
+        let mut empty = AccountJournalLedger::default();
+        empty.observe_opcode(0x31);
+        empty.complete([]);
+        assert_eq!(empty.finish().work_units, 0);
+        let mut ledger = AccountJournalLedger::default();
+        ledger.observe_opcode(0x47);
+        ledger.complete([Address::ZERO, Address::repeat_byte(1), Address::repeat_byte(2)]);
+        let d = ledger.finish();
+        assert_eq!(
+            (d.physical_account_count, d.max_prefix_group, d.comparison_equivalents, d.work_units),
+            (3, 1, 2, 10)
+        );
+    }
+
+    #[test]
+    fn account_journal_checked_arithmetic_and_domain_are_sticky() {
+        let mut overflow = AccountJournalLedger::default();
+        overflow.diagnostics.potential_query_budget = u64::MAX;
+        overflow.observe_opcode(0x31);
+        assert_eq!(overflow.diagnostics.potential_query_budget, u64::MAX);
+        overflow.complete([]);
+        assert_eq!(
+            overflow.finish().incomplete,
+            Some(AccountJournalIncompleteness::ArithmeticOverflow)
+        );
+        let mut domain = AccountJournalLedger::default();
+        domain.diagnostics.potential_query_budget = 1_000_000_000_000;
+        domain.complete([Address::ZERO]);
+        assert_eq!(
+            domain.finish().incomplete,
+            Some(AccountJournalIncompleteness::ArithmeticOverflow)
+        );
+        assert_eq!(domain.diagnostics.work_units, 0);
+        let mut late = AccountJournalLedger::default();
+        late.complete([]);
+        late.observe_opcode(0x31);
+        assert_eq!(
+            late.finish().incomplete,
+            Some(AccountJournalIncompleteness::ObservationAfterPopulation)
+        );
+    }
+
+    #[test]
+    fn account_journal_histogram_is_network_order_and_merge_is_atomic() {
+        let mut keys = Vec::new();
+        for i in 0..=255 {
+            let mut bytes = [0u8; 20];
+            bytes[0] = i;
+            keys.push(Address::from(bytes));
+        }
+        let mut ledger = AccountJournalLedger::default();
+        ledger.complete(keys);
+        let d = ledger.finish();
+        assert_eq!(
+            (d.physical_account_count, d.max_prefix_group, d.comparison_equivalents),
+            (256, 1, 52)
+        );
+        let mut prefix =
+            AccountJournalDiagnostics { work_units: 1_000_000_000_000, ..Default::default() };
+        prefix.merge(AccountJournalDiagnostics { work_units: 1, ..Default::default() });
+        assert_eq!(prefix.work_units, 1_000_000_000_000);
+        assert_eq!(prefix.incomplete, Some(AccountJournalIncompleteness::ArithmeticOverflow));
+    }
+
+    #[test]
+    fn every_opcode_matches_the_frozen_account_budget_table() {
+        for opcode in 0..=u8::MAX {
+            let expected = if [0x31, 0x3b, 0x3c, 0x3f, 0x47].contains(&opcode) {
+                2
+            } else if [0x54, 0x55].contains(&opcode) {
+                4
+            } else if [0xf0, 0xf1, 0xf2, 0xf4, 0xf5, 0xfa, 0xff].contains(&opcode) {
+                32
+            } else {
+                0
+            };
+            let mut ledger = AccountJournalLedger::default();
+            ledger.observe_opcode(opcode);
+            ledger.complete([Address::ZERO]);
+            let receipt = ledger.finish();
+            assert_eq!(receipt.potential_query_budget, expected, "opcode={opcode:#04x}");
+            assert_eq!(receipt.work_units, expected + 1, "opcode={opcode:#04x}");
+            assert_eq!(receipt.incomplete, None);
+        }
+    }
+}

@@ -365,6 +365,9 @@ impl GuardCollector {
             self.committed
                 .diagnostic
                 .get_or_insert(UnzenGuardError::InvalidInput("missing_transaction"));
+            self.attempted
+                .diagnostic
+                .get_or_insert(UnzenGuardError::InvalidInput("missing_transaction"));
         }
     }
 
@@ -376,5 +379,94 @@ impl GuardCollector {
     /// Reads all attempted reserves and their transaction count.
     pub(crate) fn attempted(&self) -> (Result<UnzenGuardReserves, UnzenGuardError>, u64) {
         (self.attempted.unzen_guard_reserves(), self.attempts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reth_revm::state::Account;
+
+    #[test]
+    fn failed_attempts_and_discarded_transactions_have_independent_prefixes() {
+        let a = Address::ZERO;
+        let b = Address::with_last_byte(1);
+        let mut collector = GuardCollector::default();
+        let mut accepted = GuardTransaction::default();
+        accepted.account.observe_opcode(0x31);
+        collector.finish(
+            Some(Box::new(accepted)),
+            &EvmState::from_iter([(a, Account::default())]),
+            true,
+        );
+        collector.commit();
+        let committed = UnzenGuardReserves {
+            account_journal_work_units: 3,
+            account_cache_work_units: 2,
+            ..Default::default()
+        };
+        assert_eq!(collector.committed(), Ok(committed));
+        let mut rejected = GuardTransaction::default();
+        rejected.account.observe_opcode(0x31);
+        collector.finish(
+            Some(Box::new(rejected)),
+            &EvmState::from_iter([(a, Account::default()), (b, Account::default())]),
+            false,
+        );
+        let attempted = UnzenGuardReserves {
+            account_journal_work_units: 11,
+            account_cache_work_units: 10,
+            ..Default::default()
+        };
+        assert_eq!(collector.committed(), Ok(committed));
+        assert_eq!(collector.attempted(), (Ok(attempted), 2));
+        collector.discard();
+        assert_eq!(collector.attempted(), (Ok(attempted), 2));
+    }
+
+    #[test]
+    fn persistent_materialization_contributes_to_account_cache_budget() {
+        let mut collector = GuardCollector::default();
+        let mut tx = GuardTransaction::default();
+        tx.storage.observe_materialization(Address::ZERO, U256::ZERO);
+        collector.finish(
+            Some(Box::new(tx)),
+            &EvmState::from_iter([(Address::ZERO, Account::default())]),
+            true,
+        );
+        collector.commit();
+        assert_eq!(
+            collector.committed(),
+            Ok(UnzenGuardReserves {
+                storage_journal_work_units: 1,
+                account_journal_work_units: 1,
+                account_cache_work_units: 3,
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn commit_without_pending_poison_is_sticky_in_both_prefixes() {
+        let error = Err(UnzenGuardError::InvalidInput("missing_transaction"));
+        let mut collector = GuardCollector::default();
+        collector.commit();
+        assert_eq!(collector.committed(), error);
+        assert_eq!(collector.attempted(), (error, 0));
+        collector.finish(Some(Box::default()), &EvmState::default(), true);
+        collector.commit();
+        assert_eq!(collector.committed(), error);
+        assert_eq!(collector.attempted(), (error, 1));
+    }
+
+    #[test]
+    fn discarded_pending_transaction_cannot_be_committed() {
+        let mut collector = GuardCollector::default();
+        collector.finish(Some(Box::default()), &EvmState::default(), true);
+        collector.discard();
+        collector.commit();
+        let error = Err(UnzenGuardError::InvalidInput("missing_transaction"));
+        assert_eq!(collector.committed(), error);
+        assert_eq!(collector.attempted(), (error, 1));
     }
 }

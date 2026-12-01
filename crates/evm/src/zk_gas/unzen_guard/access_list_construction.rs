@@ -178,3 +178,160 @@ impl AccessListConstructionDiagnostics {
         );
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_raw_pairs_match_a_quadratic_oracle_across_items_owners_and_permutations() {
+        let a = Address::ZERO;
+        let b = Address::with_last_byte(1);
+        let entries = vec![
+            (a, vec![U256::ZERO, U256::from(1), U256::ZERO]),
+            (b, vec![U256::from(1), U256::from(2)]),
+            (a, vec![U256::from(1) << 32, U256::from(2)]),
+        ];
+        let flat = entries
+            .iter()
+            .flat_map(|(owner, keys)| keys.iter().map(|key| (*owner, *key)))
+            .collect::<Vec<_>>();
+        let mut low = 0;
+        let mut other = 0;
+        for (index, (owner, key)) in flat.iter().enumerate() {
+            for (prior_owner, prior_key) in &flat[..index] {
+                if owner == prior_owner {
+                    if key.as_limbs()[0] as u32 == prior_key.as_limbs()[0] as u32 {
+                        low += 1;
+                    } else {
+                        other += 1;
+                    }
+                }
+            }
+        }
+        for reverse in [false, true] {
+            let mut items = entries.clone();
+            if reverse {
+                items.reverse();
+                for (_, keys) in &mut items {
+                    keys.reverse();
+                }
+            }
+            let r = AccessListConstructionDiagnostics::capture(items, 3);
+            assert_eq!(
+                (r.comparison_pairs, r.other_pairs, r.owner_pairs),
+                (low, other, low + other)
+            );
+            assert_eq!(r.incomplete, None);
+        }
+        let split = AccessListConstructionDiagnostics::capture(
+            [(a, vec![U256::from(1)]), (b, vec![U256::from(2)])],
+            2,
+        );
+        assert_eq!(split.owner_pairs, 0);
+        let repeated_owner = AccessListConstructionDiagnostics::capture(
+            [(a, vec![U256::from(1)]), (a, vec![U256::from(2)])],
+            2,
+        );
+        assert_eq!(
+            (
+                repeated_owner.comparison_pairs,
+                repeated_owner.other_pairs,
+                repeated_owner.owner_pairs
+            ),
+            (0, 1, 1)
+        );
+        let identical = AccessListConstructionDiagnostics::capture([(a, vec![U256::ZERO; 4])], 1);
+        assert_eq!(
+            (identical.comparison_pairs, identical.other_pairs, identical.owner_pairs),
+            (6, 0, 6)
+        );
+    }
+
+    #[test]
+    fn raw_groups_share_owner_items_and_count_duplicates_without_full_key_dedup() {
+        let owner = Address::ZERO;
+        let receipt = AccessListConstructionDiagnostics::capture(
+            [
+                (owner, vec![U256::ZERO, U256::from(1) << 32]),
+                (owner, vec![U256::ZERO]),
+                (Address::with_last_byte(1), vec![U256::ZERO]),
+            ],
+            3,
+        );
+        assert_eq!(receipt.raw_address_items, 3);
+        assert_eq!(receipt.raw_storage_keys, 4);
+        assert_eq!(receipt.max_low32_group, 3);
+        assert_eq!(receipt.comparison_pairs, 3);
+        assert_eq!(receipt.incomplete, None);
+    }
+
+    #[test]
+    fn numeric_low32_and_distinct_transaction_scopes_do_not_create_false_pairs() {
+        let one = AccessListConstructionDiagnostics::capture(
+            [(Address::ZERO, vec![U256::from(1), U256::from(2), U256::from(3)])],
+            1,
+        );
+        assert_eq!(one.comparison_pairs, 0);
+        assert_eq!(one.max_low32_group, 1);
+        let mut merged = one;
+        merged.merge(one);
+        assert_eq!(merged.raw_storage_keys, 6);
+        assert_eq!(merged.comparison_pairs, 0);
+        let dense =
+            AccessListConstructionDiagnostics::capture([(Address::ZERO, vec![U256::ZERO; 3])], 1);
+        let mut total = dense;
+        total.merge(dense);
+        assert_eq!(total.comparison_pairs, 6);
+        assert_eq!(total.max_low32_group, 3);
+    }
+
+    #[test]
+    fn empty_duplicate_address_items_and_transaction_boundaries_are_preserved() {
+        let receipt = AccessListConstructionDiagnostics::capture(
+            (0..4).map(|_| (Address::ZERO, Vec::<U256>::new())),
+            4,
+        );
+        assert_eq!((receipt.raw_address_items, receipt.raw_address_pairs), (4, 6));
+        assert_eq!((receipt.raw_storage_keys, receipt.owner_pairs), (0, 0));
+        assert_eq!(receipt.incomplete, None);
+        let mut merged = receipt;
+        merged.merge(receipt);
+        assert_eq!((merged.raw_address_items, merged.raw_address_pairs), (8, 12));
+        assert_eq!(merged.incomplete, None);
+    }
+
+    #[test]
+    fn mismatch_bounds_and_overflow_remain_explicit_and_atomic() {
+        use AccessListConstructionIncompleteness::{
+            ArithmeticOverflow, ItemCountMismatch, PairBoundExceeded,
+        };
+        let mismatch =
+            AccessListConstructionDiagnostics::capture([(Address::ZERO, Vec::<U256>::new())], 2);
+        assert_eq!(mismatch.incomplete, Some(ItemCountMismatch));
+        for (items, pairs, error) in [
+            (1, ACCESS_LIST_ADDRESS_PAIR_BOUND, PairBoundExceeded),
+            (u64::MAX, 0, ArithmeticOverflow),
+            (1, u64::MAX, ArithmeticOverflow),
+        ] {
+            let mut receipt = AccessListConstructionDiagnostics {
+                raw_address_items: items,
+                raw_address_pairs: pairs,
+                ..AccessListConstructionDiagnostics::EMPTY
+            };
+            let before = receipt;
+            assert_eq!(receipt.observe_address_item(), Err(error));
+            assert_eq!(receipt, before);
+        }
+        let mut sticky = AccessListConstructionDiagnostics {
+            raw_storage_keys: u64::MAX,
+            incomplete: Some(ItemCountMismatch),
+            ..AccessListConstructionDiagnostics::EMPTY
+        };
+        sticky.merge(AccessListConstructionDiagnostics {
+            raw_storage_keys: 1,
+            ..AccessListConstructionDiagnostics::EMPTY
+        });
+        assert_eq!(sticky.raw_storage_keys, u64::MAX);
+        assert_eq!(sticky.incomplete, Some(ItemCountMismatch));
+    }
+}

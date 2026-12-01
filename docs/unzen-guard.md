@@ -4,7 +4,11 @@ The prover helper `execute_derived_block_with_unzen_guard` accepts
 `UnzenGuardMode::Shadow` to collect raw observations. The default constructor
 uses `Disabled` and allocates no observation ledger. Collection errors appear
 in the diagnostic receipts. Transaction admission and header difficulty use the
-ordinary fork meter.
+ordinary fork meter. The explicit
+`execute_derived_block_with_unzen_guard_and_meter` hook can override that
+fresh meter's schedule before system calls and transactions; an override can
+change candidate selection and must be identified as a separate execution
+profile. Calling the ordinary helper leaves the active fork schedule unchanged.
 
 Each quote is in PGU-equivalent units. Convert the committed raw Unzen score
 with `ceil(raw_unzen * 33858680912 / 8514368607)`, then add the integer reserves
@@ -36,4 +40,19 @@ discarded, including invalid nonce or a failed executor commit predicate.
 Native or intrinsic budget rejections before the EVM bracket do not enter that
 scope. Only the committed receipt pairs with the committed raw Unzen total.
 Both receipt fields are absent when disabled. In shadow mode any required but
-unavailable observation makes its receipt an explicit error.
+unavailable observation makes its receipt an explicit error. In particular,
+the derived-block helpers return `InvalidInput("missing_zk_gas_meter")` for
+both paired receipts when execution has no fork meter, including an empty
+block; the attempted count remains available. The lower-level EVM raw reserve
+collector remains usable independently on pre-Unzen forks, including SHASTA;
+those counters alone cannot supply a missing raw Unzen score. The existing raw
+`finalized_block_zk_gas: u64` field keeps its legacy zero when no meter exists,
+so it is usable for a quote only alongside a valid
+receipt from the requested execution profile. Never replace missing or failed
+receipts with `UnzenGuardReserves::default()`; that value represents a known
+empty observation, not unavailable data.
+
+The observer remains compiled into guest consumers even when collection is
+Disabled. Execution equality tests do not establish equal guest cycles or
+unchanged image IDs; this change does not include guest rebuilds or cycle
+measurements.

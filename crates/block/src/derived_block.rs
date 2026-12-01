@@ -1,5 +1,9 @@
 //! Prover helpers for executing derived candidate blocks.
 
+use alethia_reth_evm::zk_gas::{
+    meter::ZkGasMeter,
+    unzen_guard::{UnzenGuardError, UnzenGuardMode, UnzenGuardReserves},
+};
 use alloy_consensus::transaction::Recovered;
 use reth_ethereum_primitives::{Block, Receipt, TransactionSigned};
 use reth_evm::{
@@ -39,6 +43,12 @@ pub struct DerivedBlockExecutionOutcome {
     pub hashed_state: HashedPostState,
     /// Finalized zk gas accumulated by committed transactions.
     pub finalized_block_zk_gas: u64,
+    /// Raw observations for accepted transactions when shadow collection was requested.
+    pub unzen_guard_reserves: Option<Result<UnzenGuardReserves, UnzenGuardError>>,
+    /// Raw observations for all EVM attempts, including rejected transactions.
+    pub attempted_unzen_guard_reserves: Option<Result<UnzenGuardReserves, UnzenGuardError>>,
+    /// Number of transactions entering the EVM scope before validation.
+    pub attempted_transaction_count: Option<u64>,
 }
 
 /// Derives next-block environment attributes from a candidate derived block header.
@@ -71,20 +81,67 @@ pub fn execute_derived_block<DB>(
 where
     DB: Database + std::fmt::Debug,
 {
+    execute_derived_block_with_unzen_guard(
+        evm_config,
+        parent_header,
+        derived_block,
+        db,
+        UnzenGuardMode::Disabled,
+    )
+}
+
+/// Executes the ordinary derived block pipeline while optionally collecting guard receipts.
+pub fn execute_derived_block_with_unzen_guard<DB>(
+    evm_config: &TaikoEvmConfig,
+    parent_header: &SealedHeader,
+    derived_block: &RecoveredBlock<Block>,
+    db: DB,
+    mode: UnzenGuardMode,
+) -> Result<DerivedBlockExecutionOutcome, BlockExecutionError>
+where
+    DB: Database + std::fmt::Debug,
+{
+    execute_derived_block_with_unzen_guard_and_meter(
+        evm_config,
+        parent_header,
+        derived_block,
+        db,
+        mode,
+        |_| Ok(()),
+    )
+}
+
+/// Runs the prover helper with an explicit fresh-meter configuration callback.
+///
+/// The callback runs once before system calls or transactions. A custom schedule can change
+/// candidate selection; callers using one must identify that execution profile in their reports.
+pub fn execute_derived_block_with_unzen_guard_and_meter<DB>(
+    evm_config: &TaikoEvmConfig,
+    parent_header: &SealedHeader,
+    derived_block: &RecoveredBlock<Block>,
+    db: DB,
+    mode: UnzenGuardMode,
+    configure_meter: impl FnOnce(Option<&mut ZkGasMeter<'static>>) -> Result<(), BlockExecutionError>,
+) -> Result<DerivedBlockExecutionOutcome, BlockExecutionError>
+where
+    DB: Database + std::fmt::Debug,
+{
     let mut state = State::builder().with_database(db).with_bundle_update().build();
     let attributes = attributes_from_derived_block(derived_block)?;
     let evm_env =
         evm_config.next_evm_env(parent_header, &attributes).map_err(BlockExecutionError::other)?;
-    let evm = evm_config.evm_with_env(&mut state, evm_env);
+    let mut evm = evm_config.evm_with_env(&mut state, evm_env);
+    configure_meter(evm.meter_mut())?;
     let execution_ctx = evm_config
         .context_for_next_block(parent_header, attributes)
         .map_err(BlockExecutionError::other)?;
     let finalized_zk_gas = execution_ctx.finalized_block_zk_gas.clone();
-    let executor = TaikoBlockExecutor::new(
+    let executor = TaikoBlockExecutor::new_with_unzen_guard(
         evm,
         execution_ctx,
         evm_config.executor_factory.spec().clone(),
         evm_config.executor_factory.receipt_builder(),
+        mode,
     );
 
     let execution_outcome = executor
@@ -98,6 +155,9 @@ where
         committed_transactions: execution_outcome.committed_transactions,
         execution_result: execution_outcome.execution_result,
         hashed_state,
+        unzen_guard_reserves: execution_outcome.unzen_guard_reserves,
+        attempted_unzen_guard_reserves: execution_outcome.attempted_unzen_guard_reserves,
+        attempted_transaction_count: execution_outcome.attempted_transaction_count,
         finalized_block_zk_gas: finalized_zk_gas.load(std::sync::atomic::Ordering::Relaxed),
     })
 }
@@ -155,7 +215,6 @@ mod tests {
         config::TaikoEvmConfig,
         testutil::{BENCH_SUCCESS_TARGET, db_with_contracts},
     };
-    use alethia_reth_chainspec::spec::TaikoChainSpec;
 
     const TEST_CALLER: Address = Address::with_last_byte(0x30);
 
@@ -179,7 +238,7 @@ mod tests {
 
     #[test]
     fn execute_derived_block_skips_invalid_nonce_transaction_and_records_committed_txs() {
-        let chain_spec = Arc::new(TaikoChainSpec::default());
+        let chain_spec = Arc::new(crate::testutil::unzen_chain_spec());
         let chain_id = chain_spec.inner.chain().id();
         let config = TaikoEvmConfig::new(chain_spec);
         let parent_header = SealedHeader::seal_slow(Header::default());
@@ -220,6 +279,34 @@ mod tests {
         .expect("derived block execution should skip invalid nonce tx");
 
         assert_eq!(outcome.committed_transactions.len(), 2);
+
+        let mut configured = false;
+        let shadow = execute_derived_block_with_unzen_guard_and_meter(
+            &config,
+            &parent_header,
+            &derived_block,
+            db_with_contracts(&[(TEST_CALLER, 0)]),
+            UnzenGuardMode::Shadow,
+            |meter| {
+                let meter = meter.expect("fixture selects Unzen");
+                assert_eq!(meter.block_zk_gas_used(), 0);
+                assert_eq!(meter.tx_zk_gas_used(), 0);
+                configured = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(configured);
+        assert!(outcome.unzen_guard_reserves.is_none());
+        assert!(outcome.attempted_unzen_guard_reserves.is_none());
+        assert_eq!(outcome.attempted_transaction_count, None);
+        assert_eq!(shadow.execution_result, outcome.execution_result);
+        assert_eq!(shadow.hashed_state, outcome.hashed_state);
+        assert_eq!(shadow.finalized_block_zk_gas, outcome.finalized_block_zk_gas);
+        assert_eq!(shadow.committed_transactions, outcome.committed_transactions);
+        assert_eq!(shadow.attempted_transaction_count, Some(3));
+        assert!(shadow.unzen_guard_reserves.unwrap().unwrap().account_journal_work_units > 0);
+        assert!(shadow.attempted_unzen_guard_reserves.unwrap().is_ok());
 
         let filtered_block = assemble_filtered_block(
             &config,

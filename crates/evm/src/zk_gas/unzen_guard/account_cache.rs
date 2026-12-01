@@ -163,4 +163,31 @@ mod tests {
             Some(AccountCacheIncompleteness::InvalidPopulation)
         );
     }
+
+    #[test]
+    fn rounded_disperse_population_and_independent_domain_are_checked_before_mutation() {
+        let mut ledger = AccountCacheLedger::default();
+        let keys: Vec<_> = (0..6)
+            .map(|n| {
+                let mut address = Address::ZERO;
+                address.0[0] = n;
+                address
+            })
+            .collect();
+        ledger.merge(Some(&keys), 0, true);
+        assert_eq!(ledger.diagnostics.comparison_equivalents, 2); // ceil((6+4)/5)
+        assert_eq!(ledger.diagnostics.work_units, 24);
+        let accounts = ledger.accounts.clone();
+        let groups = ledger.groups.clone();
+        let previous = ledger.diagnostics;
+        ledger.diagnostics.work_units = ACCOUNT_CACHE_WORK_BOUND;
+        ledger.merge(Some(&[Address::repeat_byte(0xff)]), 0, true);
+        assert_eq!(ledger.accounts, accounts);
+        assert_eq!(ledger.groups, groups);
+        assert_eq!(ledger.diagnostics.observed_accounts, previous.observed_accounts);
+        assert_eq!(
+            ledger.diagnostics.incomplete,
+            Some(AccountCacheIncompleteness::ArithmeticOverflow)
+        );
+    }
 }

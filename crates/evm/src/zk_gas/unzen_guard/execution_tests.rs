@@ -1,5 +1,5 @@
 use super::*;
-use crate::zk_gas::unzen_guard::{self, UnzenGuardMode};
+use crate::zk_gas::unzen_guard::{self, UnzenGuardMode, UnzenGuardReserves};
 use alloy_primitives::U256;
 fn ecmul_i0_order() -> U256 {
     U256::from_be_bytes(alloy_primitives::hex!(
@@ -198,7 +198,9 @@ fn nested_revert_discard_and_system_call_keep_independent_prefixes() {
             ),
             (2, 3, 1, 2, 1)
         );
-        assert!(r.account_journal_work_units > 0 && r.account_cache_work_units > 0);
+        // STATICCALL: Q=32, N=4, M=2, C=ceil((4+4*2)/5)=3.
+        assert_eq!(r.account_journal_work_units, 108);
+        assert_eq!(r.account_cache_work_units, 24);
         if let Some(other) = expected {
             assert_eq!(other, r)
         }
@@ -253,8 +255,10 @@ fn storage_receipts_measure_real_work_on_plain_and_inspected_paths() {
                 let reserves = evm.unzen_guard_reserves().unwrap().unwrap();
                 assert_eq!(reserves.storage_journal_work_units, 9);
                 assert_eq!(reserves.storage_transition_work_units, 3);
-                assert!(reserves.account_journal_work_units > 0);
-                assert!(reserves.account_cache_work_units > 0);
+                // SSTORE+SLOAD: Q=8, N=3, M=1, C=ceil((3+4)/5)=2.
+                assert_eq!(reserves.account_journal_work_units, 22);
+                // Each account budgets two queries, plus one persistent materialization.
+                assert_eq!(reserves.account_cache_work_units, 14);
                 assert_eq!(evm.attempted_unzen_guard_reserves(), Some((Ok(reserves), 1)));
             } else {
                 assert_eq!(evm.unzen_guard_reserves(), None);
@@ -268,12 +272,144 @@ fn guard_observation_error_never_halts_ordinary_execution() {
     let db = db_with_contract(Bytecode::new_raw(Bytes::from_static(&[opcode::STOP])));
     let mut evm = TaikoEvmFactory.create_evm(db, evm_env(TaikoSpecId::UNZEN));
     evm.set_unzen_guard_mode(UnzenGuardMode::Shadow);
-    // A missing receipt invalidates only the committed diagnostic prefix.
+    // A missing receipt invalidates both diagnostic prefixes, as in the frozen reference.
     assert_eq!(evm.commit_transaction_zk_gas().unwrap(), Some(0));
     let error = Err(unzen_guard::UnzenGuardError::InvalidInput("missing_transaction"));
     assert_eq!(evm.unzen_guard_reserves(), Some(error));
     assert!(evm.transact(tx_env(1_000_000)).unwrap().result.is_success());
     evm.commit_transaction_zk_gas().unwrap();
     assert_eq!(evm.unzen_guard_reserves(), Some(error));
-    assert!(evm.attempted_unzen_guard_reserves().unwrap().0.is_ok());
+    assert_eq!(evm.attempted_unzen_guard_reserves(), Some((error, 1)));
+}
+
+#[test]
+fn ecmul_delegatecall_and_callcode_use_bytecode_address_on_both_forks_and_paths() {
+    for spec in [TaikoSpecId::SHASTA, TaikoSpecId::UNZEN] {
+        for inspected in [false, true] {
+            for call_opcode in [opcode::DELEGATECALL, opcode::CALLCODE] {
+                let mut code =
+                    vec![opcode::CALLDATASIZE, opcode::PUSH0, opcode::PUSH0, opcode::CALLDATACOPY];
+                // output size/offset, input size/offset, optional value, code address, gas.
+                code.extend([
+                    opcode::PUSH1,
+                    64,
+                    opcode::PUSH1,
+                    128,
+                    opcode::CALLDATASIZE,
+                    opcode::PUSH0,
+                ]);
+                if call_opcode == opcode::CALLCODE {
+                    code.push(opcode::PUSH0);
+                }
+                code.extend([opcode::PUSH1, 7, opcode::PUSH2, 0x17, 0x70, call_opcode]);
+                code.extend([
+                    opcode::PUSH0,
+                    opcode::MSTORE,
+                    opcode::PUSH1,
+                    32,
+                    opcode::PUSH0,
+                    opcode::RETURN,
+                ]);
+                let db = db_with_contract(Bytecode::new_raw(Bytes::from(code)));
+                let mut evm = if inspected {
+                    TaikoEvmFactory.create_evm_with_inspector(db, evm_env(spec), NoOpInspector)
+                } else {
+                    TaikoEvmFactory.create_evm(db, evm_env(spec))
+                };
+                evm.set_unzen_guard_mode(UnzenGuardMode::Shadow);
+                let mut tx = tx_env(1_000_000);
+                tx.data = Bytes::from(ecmul_i0_input(U256::from(1), U256::from(2), U256::from(2)));
+                let result = evm.transact(tx).unwrap();
+                assert!(result.result.is_success());
+                assert_eq!(result.result.output().unwrap()[31], 1, "child ECMUL succeeded");
+                evm.commit_transaction_zk_gas().unwrap();
+                let reserves = evm.unzen_guard_reserves().unwrap().unwrap();
+                assert_eq!(
+                    reserves.successful_ecmul_work_units, 3,
+                    "{spec:?}, inspected={inspected}, opcode={call_opcode:#x}"
+                );
+                assert_eq!(evm.attempted_unzen_guard_reserves(), Some((Ok(reserves), 1)));
+            }
+        }
+    }
+}
+
+#[test]
+fn absent_zero_tstore_does_not_materialize_a_transient_slot() {
+    // An absent zero store and read miss do potential work but create no physical keys.
+    // The following nonzero store materializes exactly one distinct key.
+    let code = Bytecode::new_raw(Bytes::from_static(&[
+        opcode::PUSH0,
+        opcode::PUSH1,
+        7,
+        opcode::TSTORE,
+        opcode::PUSH1,
+        7,
+        opcode::TLOAD,
+        opcode::POP,
+        opcode::PUSH1,
+        1,
+        opcode::PUSH0,
+        opcode::TSTORE,
+        opcode::STOP,
+    ]));
+    for inspected in [false, true] {
+        let db = db_with_contract(code.clone());
+        let mut evm = if inspected {
+            TaikoEvmFactory.create_evm_with_inspector(
+                db,
+                evm_env(TaikoSpecId::UNZEN),
+                NoOpInspector,
+            )
+        } else {
+            TaikoEvmFactory.create_evm(db, evm_env(TaikoSpecId::UNZEN))
+        };
+        evm.set_unzen_guard_mode(UnzenGuardMode::Shadow);
+        assert!(evm.transact(tx_env(1_000_000)).unwrap().result.is_success());
+        evm.commit_transaction_zk_gas().unwrap();
+        let reserves = evm.unzen_guard_reserves().unwrap().unwrap();
+        // C=1, A=3, N=1, J=2. Counting TSTORE0 as materialization would produce 14.
+        assert_eq!(reserves.storage_journal_work_units, 6);
+        assert_eq!(reserves.storage_transition_work_units, 0);
+    }
+}
+
+#[test]
+fn raw_shadow_reserves_remain_available_without_a_fork_meter() {
+    for spec in [TaikoSpecId::PACAYA, TaikoSpecId::SHASTA] {
+        for inspected in [false, true] {
+            let mut baseline = None;
+            for mode in [UnzenGuardMode::Disabled, UnzenGuardMode::Shadow] {
+                let db = db_with_contract(Bytecode::new_raw(Bytes::from_static(&[opcode::STOP])));
+                let mut evm = if inspected {
+                    TaikoEvmFactory.create_evm_with_inspector(db, evm_env(spec), NoOpInspector)
+                } else {
+                    TaikoEvmFactory.create_evm(db, evm_env(spec))
+                };
+                evm.set_unzen_guard_mode(mode);
+                assert!(evm.meter().is_none());
+                let result = evm.transact(tx_env(1_000_000)).unwrap();
+                assert!(result.result.is_success());
+                assert_eq!(evm.commit_transaction_zk_gas().unwrap(), None);
+                if let Some(expected) = &baseline {
+                    assert_eq!(&result, expected);
+                }
+                baseline = Some(result);
+                if mode == UnzenGuardMode::Shadow {
+                    // Independent raw observations are useful even without a raw Unzen score.
+                    // Three physical addresses have distinct network prefixes: N=3, M=1, C=2.
+                    let reserves = UnzenGuardReserves {
+                        account_journal_work_units: 6,
+                        account_cache_work_units: 12,
+                        ..Default::default()
+                    };
+                    assert_eq!(evm.unzen_guard_reserves(), Some(Ok(reserves)));
+                    assert_eq!(evm.attempted_unzen_guard_reserves(), Some((Ok(reserves), 1)));
+                } else {
+                    assert_eq!(evm.unzen_guard_reserves(), None);
+                    assert_eq!(evm.attempted_unzen_guard_reserves(), None);
+                }
+            }
+        }
+    }
 }

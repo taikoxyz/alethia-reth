@@ -277,6 +277,128 @@ impl StorageJournalLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_reserve_uses_later_high_water_without_cross_owner_multiplication() {
+        let mut ledger = StorageJournalLedger::default();
+        let owner = Address::repeat_byte(1);
+        let other = Address::repeat_byte(2);
+        // An access-list-warm vacant lookup can grow the map without a cold-entry reserve.
+        ledger.observe(owner, Some(0), AccessClass::Warm, false);
+        // Occupied but cold after child rollback: occupancy is retained and entry reserve grows.
+        ledger.observe(owner, Some(1), AccessClass::Cold, false);
+        ledger.observe(owner, Some(2), AccessClass::Warm, false);
+        ledger.observe(other, Some(0), AccessClass::Cold, false);
+        ledger.finish();
+        assert_eq!(ledger.diagnostics.direct_lookup_units, 7);
+        assert_eq!(ledger.diagnostics.potential_rollback_entries, 2);
+        assert_eq!(ledger.diagnostics.rollback_lookup_units_upper, 3 + 1);
+        assert_eq!(ledger.diagnostics.high_water_upper, 3);
+    }
+
+    #[test]
+    fn every_sstore_reserves_a_potential_change_even_when_noop_or_failed() {
+        let mut ledger = StorageJournalLedger::default();
+        let owner = Address::ZERO;
+        ledger.observe(owner, Some(0), AccessClass::Cold, true);
+        ledger.observe(owner, Some(1), AccessClass::Warm, true);
+        ledger.observe(owner, Some(1), AccessClass::Warm, false);
+        ledger.finish();
+        assert_eq!(ledger.diagnostics.potential_sload_count, 1);
+        assert_eq!(ledger.diagnostics.potential_sstore_count, 2);
+        assert_eq!(ledger.diagnostics.potential_rollback_entries, 3);
+        assert_eq!(ledger.diagnostics.rollback_lookup_units_upper, 6);
+    }
+
+    #[test]
+    fn missing_metadata_and_overflow_are_explicit_and_allow_later_observations() {
+        let mut ledger = StorageJournalLedger::default();
+        let owner = Address::ZERO;
+        ledger.observe(owner, None, AccessClass::Cold, false);
+        ledger.observe(owner, Some(0), AccessClass::Cold, false);
+        assert_eq!(
+            ledger.diagnostics.incomplete,
+            Some(StorageJournalIncompleteness::MissingFootprint)
+        );
+        assert_eq!(ledger.diagnostics.potential_sload_count, 1);
+        let mut overflow = StorageJournalLedger::default();
+        overflow.diagnostics.direct_lookup_units = u64::MAX;
+        overflow.observe(owner, Some(0), AccessClass::Cold, false);
+        assert_eq!(
+            overflow.diagnostics.incomplete,
+            Some(StorageJournalIncompleteness::ArithmeticOverflow)
+        );
+        assert_eq!(overflow.diagnostics.potential_sload_count, 0);
+        assert!(overflow.owners.is_empty());
+        overflow.diagnostics.direct_lookup_units = 0;
+        overflow.observe(owner, Some(0), AccessClass::Cold, false);
+        overflow.finish();
+        assert_eq!(overflow.diagnostics.potential_sload_count, 1);
+        assert_eq!(overflow.diagnostics.rollback_lookup_units_upper, 1);
+        assert!(overflow.diagnostics.incomplete.is_some());
+    }
+
+    #[test]
+    fn checked_owner_entry_sum_and_rollback_product_cannot_silently_saturate() {
+        let owner = Address::ZERO;
+        let mut ledger = StorageJournalLedger::default();
+        ledger.owners.insert(
+            owner,
+            OwnerWork { high_water_upper: 1, potential_entries: u64::MAX, ..Default::default() },
+        );
+        ledger.observe(owner, Some(0), AccessClass::Cold, false);
+        assert_eq!(
+            ledger.diagnostics.incomplete,
+            Some(StorageJournalIncompleteness::ArithmeticOverflow)
+        );
+        let mut ledger = StorageJournalLedger::default();
+        ledger.owners.insert(
+            owner,
+            OwnerWork { high_water_upper: u64::MAX, potential_entries: 2, ..Default::default() },
+        );
+        ledger.finish();
+        assert_eq!(
+            ledger.diagnostics.incomplete,
+            Some(StorageJournalIncompleteness::ArithmeticOverflow)
+        );
+    }
+
+    #[test]
+    fn prefix_overflow_retains_partial_values_and_incompleteness() {
+        let mut summary =
+            StorageJournalDiagnostics { potential_sload_count: u64::MAX, ..Default::default() };
+        summary.merge(StorageJournalDiagnostics {
+            potential_sload_count: 1,
+            direct_lookup_units: 1,
+            ..Default::default()
+        });
+        assert_eq!(summary.potential_sload_count, u64::MAX);
+        assert_eq!(summary.direct_lookup_units, 0);
+        assert_eq!(summary.incomplete, Some(StorageJournalIncompleteness::ArithmeticOverflow));
+    }
+
+    #[test]
+    fn low32_groups_use_raw_numeric_low_bits_and_warm_reads_only_add_accesses() {
+        let owner = Address::ZERO;
+        for same_prefix in [false, true] {
+            let mut ledger = StorageJournalLedger::default();
+            for n in 0..64 {
+                let key = if same_prefix { U256::from(n) << 224 } else { U256::from(n) };
+                ledger.observe(owner, Some(n), AccessClass::Cold, false);
+                ledger.observe_materialization(owner, key);
+            }
+            for _ in 0..3 {
+                ledger.observe(owner, Some(64), AccessClass::Warm, false);
+            }
+            ledger.finish();
+            let c = if same_prefix { 64 } else { 9 };
+            assert_eq!(ledger.diagnostics.materialization_count_upper, 64);
+            assert_eq!(ledger.diagnostics.max_low32_group_upper, if same_prefix { 64 } else { 1 });
+            assert_eq!(ledger.diagnostics.comparison_equivalents_high_water_upper, c);
+            assert_eq!(ledger.diagnostics.comparison_work_units_upper, c * (67 + 64 + 64));
+        }
+    }
+
     #[test]
     fn repeated_vacant_attempts_and_clear_refill_are_conservative_without_key_dedup() {
         let owner = Address::ZERO;
@@ -292,6 +414,7 @@ mod tests {
         assert_eq!(ledger.diagnostics.comparison_equivalents_high_water_upper, 4);
         assert_eq!(ledger.diagnostics.comparison_work_units_upper, 48);
     }
+
     #[test]
     fn initial_slots_are_seeded_without_operation_or_cold_entry_counts() {
         let owner = Address::ZERO;
@@ -306,5 +429,44 @@ mod tests {
         assert_eq!(ledger.diagnostics.max_low32_group_upper, 1);
         assert_eq!(ledger.diagnostics.comparison_equivalents_high_water_upper, 2);
         assert_eq!(ledger.diagnostics.comparison_work_units_upper, 6);
+    }
+
+    #[test]
+    fn comparison_work_is_folded_per_owner_not_by_global_group_maxima() {
+        let mut ledger = StorageJournalLedger::default();
+        for (owner, count) in [(Address::ZERO, 64), (Address::repeat_byte(1), 1)] {
+            for n in 0..count {
+                ledger.observe(owner, Some(n), AccessClass::Cold, false);
+                ledger.observe_materialization(owner, U256::from(n));
+            }
+        }
+        ledger.finish();
+        assert_eq!(ledger.diagnostics.materialization_count_upper, 65);
+        assert_eq!(ledger.diagnostics.comparison_work_units_upper, 9 * 192 + 3);
+    }
+
+    #[test]
+    fn materialization_and_comparison_arithmetic_fail_explicitly_without_saturation() {
+        let owner = Address::ZERO;
+        let mut ledger = StorageJournalLedger::default();
+        ledger.diagnostics.materialization_count_upper = u64::MAX;
+        ledger.observe_materialization(owner, U256::ZERO);
+        assert!(ledger.owners.is_empty(), "failed update must not install a partial prefix");
+        assert_eq!(ledger.diagnostics.materialization_count_upper, u64::MAX);
+        assert_eq!(ledger.diagnostics.max_low32_group_upper, 0);
+        assert_eq!(
+            ledger.diagnostics.incomplete,
+            Some(StorageJournalIncompleteness::ArithmeticOverflow)
+        );
+
+        let mut ledger = StorageJournalLedger::default();
+        ledger.observe_materialization(owner, U256::ZERO);
+        ledger.owners.get_mut(&owner).unwrap().potential_lookups = u64::MAX;
+        ledger.finish();
+        assert_eq!(ledger.diagnostics.comparison_work_units_upper, 0);
+        assert_eq!(
+            ledger.diagnostics.incomplete,
+            Some(StorageJournalIncompleteness::ArithmeticOverflow)
+        );
     }
 }

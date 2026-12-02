@@ -20,17 +20,21 @@ use reth_revm::{
 };
 use tracing::debug;
 
+#[cfg(feature = "unzen-guard")]
 use crate::{
-    evm::{GuardHooks, TaikoEvm, TaikoEvmExtraExecutionCtx},
+    evm::GuardHooks,
+    zk_gas::unzen_guard::{
+        GuardCollector, GuardTransaction, UnzenGuardError, UnzenGuardMode, UnzenGuardReserves,
+        observe_step,
+    },
+};
+use crate::{
+    evm::{TaikoEvm, TaikoEvmExtraExecutionCtx},
     handler::{TaikoEvmHandler, get_treasury_address},
     spec::TaikoSpecId,
     zk_gas::{
         adapter::ZkGasInspector,
         meter::{ZkGasMeter, ZkGasOutcome},
-        unzen_guard::{
-            GuardCollector, GuardTransaction, UnzenGuardError, UnzenGuardMode, UnzenGuardReserves,
-            observe_step,
-        },
     },
 };
 
@@ -62,6 +66,7 @@ pub struct TaikoEvmWrapper<DB: Database, I, P> {
     /// gas it charges before execution.
     reset_zk_gas_per_transact: bool,
     /// Optional block prefixes, suspended while system transactions execute.
+    #[cfg(feature = "unzen-guard")]
     guard: Option<Box<GuardCollector>>,
 }
 
@@ -73,6 +78,7 @@ impl<DB: Database, I, P> TaikoEvmWrapper<DB, I, P> {
             inspect,
             derive_anchor_ctx: true,
             reset_zk_gas_per_transact: true,
+            #[cfg(feature = "unzen-guard")]
             guard: None,
         }
     }
@@ -189,6 +195,17 @@ impl<DB: Database, I, P> TaikoAnchorEvm for TaikoEvmWrapper<DB, I, P> {
 
 /// EVM extension trait for reading and mutating the zk gas meter state.
 pub trait TaikoZkGasEvm {
+    /// Prepares the EVM for a block executor that owns the per-transaction metering bracket.
+    ///
+    /// Keeps the existing fork meter totals and discards any inherited guard scope.
+    /// A diagnostic caller may start a fresh guard scope after preparation.
+    #[inline]
+    fn prepare_block_zk_gas_metering(&mut self) {
+        self.set_per_transact_zk_gas_reset_enabled(false);
+        #[cfg(feature = "unzen-guard")]
+        self.set_unzen_guard_mode(UnzenGuardMode::Disabled);
+    }
+
     /// Enables or disables the automatic in-flight zk gas reset at the start of every transact.
     ///
     /// Enabled by default: RPC-style consumers reuse one EVM across transacts
@@ -224,14 +241,17 @@ pub trait TaikoZkGasEvm {
     fn reserve_block_zk_gas(&mut self, amount: u64) -> Result<Option<u64>, ZkGasOutcome>;
 
     /// Starts a fresh diagnostic block scope, or disables guard observations.
+    #[cfg(feature = "unzen-guard")]
     fn set_unzen_guard_mode(&mut self, _mode: UnzenGuardMode) {}
 
     /// Returns the committed block receipt when the EVM implements guard observations.
+    #[cfg(feature = "unzen-guard")]
     fn unzen_guard_reserves(&self) -> Option<Result<UnzenGuardReserves, UnzenGuardError>> {
         None
     }
 
     /// Returns all attempted reserves and the number of EVM attempts in this scope.
+    #[cfg(feature = "unzen-guard")]
     fn attempted_unzen_guard_reserves(
         &self,
     ) -> Option<(Result<UnzenGuardReserves, UnzenGuardError>, u64)> {
@@ -265,6 +285,7 @@ where
             meter.reset_transaction();
         }
         self.base_evm_mut().inner.inspector.reset_transaction();
+        #[cfg(feature = "unzen-guard")]
         if let Some(guard) = self.guard.as_deref_mut() {
             guard.discard();
         }
@@ -278,6 +299,7 @@ where
         } else {
             None
         };
+        #[cfg(feature = "unzen-guard")]
         if let Some(guard) = self.guard.as_deref_mut() {
             guard.commit();
         }
@@ -309,6 +331,7 @@ where
     }
 
     /// Opens a new block scope even when the preceding block used the same mode.
+    #[cfg(feature = "unzen-guard")]
     fn set_unzen_guard_mode(&mut self, mode: UnzenGuardMode) {
         self.guard = match mode {
             UnzenGuardMode::Disabled => None,
@@ -317,11 +340,13 @@ where
     }
 
     /// Reads observations only for accepted transactions.
+    #[cfg(feature = "unzen-guard")]
     fn unzen_guard_reserves(&self) -> Option<Result<UnzenGuardReserves, UnzenGuardError>> {
         Some(self.guard.as_ref()?.committed())
     }
 
     /// Reads all attempted work, including discarded and invalid transactions.
+    #[cfg(feature = "unzen-guard")]
     fn attempted_unzen_guard_reserves(
         &self,
     ) -> Option<(Result<UnzenGuardReserves, UnzenGuardError>, u64)> {
@@ -439,6 +464,7 @@ where
             self.reset_transaction_zk_gas();
         }
         self.maybe_derive_anchor_execution_ctx(&tx)?;
+        #[cfg(feature = "unzen-guard")]
         if self.guard.is_some() {
             let mut observation = Box::new(GuardTransaction::new(&tx));
             observation.seed(self.ctx());
@@ -463,9 +489,16 @@ where
         // building and derived-block execution skip invalid transactions and keep executing on
         // this EVM, and an errored run must not leave the journal for the next transaction.
         let state = self.ctx_mut().journal_mut().finalize();
-        self.inner.guard_hooks = None;
-        if let Some(collector) = self.guard.as_mut() {
-            collector.finish(self.inner.inner.inspector.guard_tx.take(), &state, result.is_ok());
+        #[cfg(feature = "unzen-guard")]
+        {
+            self.inner.guard_hooks = None;
+            if let Some(collector) = self.guard.as_mut() {
+                collector.finish(
+                    self.inner.inner.inspector.guard_tx.take(),
+                    &state,
+                    result.is_ok(),
+                );
+            }
         }
         Ok(ResultAndState::new(result?, state))
     }
@@ -564,9 +597,13 @@ where
         // disable the nonce check
         core::mem::swap(&mut self.cfg.disable_nonce_check, &mut disable_nonce_check);
 
+        #[cfg(feature = "unzen-guard")]
         let guard = self.guard.take();
         let mut res = self.transact(tx);
-        self.guard = guard;
+        #[cfg(feature = "unzen-guard")]
+        {
+            self.guard = guard;
+        }
 
         // swap back to the previous gas limit
         core::mem::swap(&mut self.block.gas_limit, &mut gas_limit);

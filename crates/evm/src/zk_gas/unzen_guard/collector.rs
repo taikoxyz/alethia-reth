@@ -385,7 +385,50 @@ impl GuardCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::zk_gas::unzen_guard::{
+        account_journal::AccountJournalIncompleteness,
+        storage_journal::StorageJournalIncompleteness,
+    };
     use reth_revm::state::Account;
+
+    #[test]
+    fn incomplete_account_journal_invalidates_otherwise_consistent_reserves() {
+        let prefix = Prefix {
+            account_journal: AccountJournalDiagnostics {
+                physical_account_count: 1,
+                max_prefix_group: 1,
+                comparison_equivalents: 1,
+                work_units: 1,
+                completed_transactions: 1,
+                incomplete: Some(AccountJournalIncompleteness::DuplicatePopulation),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            prefix.unzen_guard_reserves(),
+            Err(UnzenGuardError::InvalidInput("incomplete_account_journal_work"))
+        );
+    }
+
+    #[test]
+    fn either_incomplete_storage_journal_invalidates_reserves() {
+        let incomplete = StorageJournalDiagnostics {
+            comparison_work_units_upper: 1,
+            incomplete: Some(StorageJournalIncompleteness::MissingFootprint),
+            ..Default::default()
+        };
+        for (storage_journal, transient_storage_journal) in
+            [(incomplete, Default::default()), (Default::default(), incomplete)]
+        {
+            let prefix =
+                Prefix { storage_journal, transient_storage_journal, ..Default::default() };
+            assert_eq!(
+                prefix.unzen_guard_reserves(),
+                Err(UnzenGuardError::InvalidInput("incomplete_storage_journal_work"))
+            );
+        }
+    }
 
     #[test]
     fn failed_attempts_and_discarded_transactions_have_independent_prefixes() {

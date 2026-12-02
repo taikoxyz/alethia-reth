@@ -1,23 +1,27 @@
 //! Taiko-specific EVM wrapper and extra execution context.
 use alloy_primitives::Address;
+#[cfg(feature = "unzen-guard")]
+use reth_revm::interpreter::Interpreter;
 use reth_revm::{
     context::{ContextError, ContextTr, Evm as RevmEvm, FrameStack},
     handler::{
         EthFrame, EvmTr, FrameInitOrResult, FrameResult, FrameTr, ItemOrResult, PrecompileProvider,
         instructions::{EthInstructions, InstructionProvider},
     },
-    interpreter::{FrameInput, Interpreter, InterpreterResult, interpreter::EthInterpreter},
+    interpreter::{FrameInput, InterpreterResult, interpreter::EthInterpreter},
 };
 use revm_database_interface::Database;
 
+#[cfg(feature = "unzen-guard")]
+use crate::zk_gas::unzen_guard::{self, GuardTransaction};
 use crate::zk_gas::{
     meter::{ZkGasMeter, ZkGasOutcome},
     runtime::{run_metered_plain, set_custom_error},
     schedule::ZkGasSchedule,
-    unzen_guard::{self, GuardTransaction},
 };
 
 /// Typed access to a guard transaction from a generic EVM during an opted-in run.
+#[cfg(feature = "unzen-guard")]
 pub(crate) struct GuardHooks<CTX, INSP> {
     /// Borrows the transaction held by the composite inspector on both execution paths.
     pub(crate) transaction: fn(&mut INSP) -> Option<&mut GuardTransaction>,
@@ -37,6 +41,7 @@ pub struct TaikoEvm<CTX, INSP, P> {
     /// Production-path zk gas meter used when execution does not need an external inspector.
     zk_gas_meter: Option<ZkGasMeter<'static>>,
     /// Present only inside an explicitly observed transaction, including nested frames.
+    #[cfg(feature = "unzen-guard")]
     pub(crate) guard_hooks: Option<GuardHooks<CTX, INSP>>,
 }
 
@@ -51,7 +56,13 @@ impl<CTX: ContextTr, INSP, P> TaikoEvm<CTX, INSP, P> {
             EthFrame<EthInterpreter>,
         >,
     ) -> Self {
-        Self { inner, extra_execution_ctx: None, zk_gas_meter: None, guard_hooks: None }
+        Self {
+            inner,
+            extra_execution_ctx: None,
+            zk_gas_meter: None,
+            #[cfg(feature = "unzen-guard")]
+            guard_hooks: None,
+        }
     }
 
     /// Installs a production-path zk gas meter for the provided schedule.
@@ -154,6 +165,7 @@ where
             FrameInput::Create(_) | FrameInput::Empty => None,
         };
 
+        #[cfg(feature = "unzen-guard")]
         let scalar_work = match (&self.guard_hooks, &frame_input.frame_input) {
             (Some(_), FrameInput::Call(call))
                 if call.bytecode_address == Address::with_last_byte(7) =>
@@ -177,6 +189,7 @@ where
             frame_input,
         )?;
 
+        #[cfg(feature = "unzen-guard")]
         if let (Some(work), Some(hooks), ItemOrResult::Result(FrameResult::Call(outcome))) =
             (scalar_work, &self.guard_hooks, &result) &&
             outcome.was_precompile_called &&
@@ -231,6 +244,11 @@ where
         FrameInitOrResult<Self::Frame>,
         ContextError<<<Self::Context as ContextTr>::Db as Database>::Error>,
     > {
+        #[cfg(not(feature = "unzen-guard"))]
+        let Some(meter) = self.zk_gas_meter.as_mut() else {
+            return self.inner.frame_run();
+        };
+        #[cfg(feature = "unzen-guard")]
         if self.zk_gas_meter.is_none() && self.guard_hooks.is_none() {
             return self.inner.frame_run();
         }
@@ -239,6 +257,15 @@ where
         let context = &mut self.inner.ctx;
         let instructions = &mut self.inner.instruction;
 
+        #[cfg(not(feature = "unzen-guard"))]
+        let action = run_metered_plain(
+            context,
+            &mut frame.interpreter,
+            instructions.instruction_table(),
+            instructions.gas_table(),
+            meter,
+        );
+        #[cfg(feature = "unzen-guard")]
         let action = if let Some(hooks) = &self.guard_hooks &&
             let Some(tx) = (hooks.transaction)(&mut self.inner.inspector)
         {

@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+
+[package]
+name = "unzen-guard-scope-test"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[dev-dependencies]
+alethia-reth-block = { path = "../../../crates/block", default-features = false, features = ["prover", "serde", "test-utils"] }
+alethia-reth-evm = { path = "../../../crates/evm", default-features = false, features = ["unzen-guard"] }
+# Supply the host implementation needed to link the guest-shaped dependency graph.
+critical-section = { version = "1.2.0", features = ["std"] }
+# Keep these dependencies on the workspace Reth source so their types match Alethia's.
+reth-evm = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.7.0-1", default-features = false }
+reth-revm = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.7.0-1", default-features = false }
+
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"

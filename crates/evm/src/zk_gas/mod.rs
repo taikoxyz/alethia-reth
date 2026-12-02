@@ -24,4 +24,5 @@ mod tests;
 mod vectors;
 
 /// Optional non-enforcing Unzen reserve observations and frozen block quotes.
+#[cfg(feature = "unzen-guard")]
 pub mod unzen_guard;

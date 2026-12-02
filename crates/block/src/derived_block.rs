@@ -1,5 +1,6 @@
 //! Prover helpers for executing derived candidate blocks.
 
+#[cfg(feature = "unzen-guard")]
 use alethia_reth_evm::zk_gas::{
     meter::ZkGasMeter,
     unzen_guard::{UnzenGuardError, UnzenGuardMode, UnzenGuardReserves},
@@ -42,13 +43,15 @@ pub struct DerivedBlockExecutionOutcome {
     /// limits SELFDESTRUCT to accounts created in the same transaction.
     pub hashed_state: HashedPostState,
     /// Finalized zk gas accumulated by committed transactions, or legacy zero without a meter.
-    /// Shadow receipts explicitly fail when that meter is unavailable.
     pub finalized_block_zk_gas: u64,
-    /// Raw observations for accepted transactions when shadow collection was requested.
+    /// Raw observations for accepted transactions, paired with the finalized fork meter total.
+    #[cfg(feature = "unzen-guard")]
     pub unzen_guard_reserves: Option<Result<UnzenGuardReserves, UnzenGuardError>>,
-    /// Raw observations for all EVM attempts, including rejected transactions.
+    /// Separate diagnostics for all EVM attempts, including rejected transactions.
+    #[cfg(feature = "unzen-guard")]
     pub attempted_unzen_guard_reserves: Option<Result<UnzenGuardReserves, UnzenGuardError>>,
     /// Number of transactions entering the EVM scope before validation.
+    #[cfg(feature = "unzen-guard")]
     pub attempted_transaction_count: Option<u64>,
 }
 
@@ -82,17 +85,21 @@ pub fn execute_derived_block<DB>(
 where
     DB: Database + std::fmt::Debug,
 {
-    execute_derived_block_with_unzen_guard(
+    execute_derived_block_inner(
         evm_config,
         parent_header,
         derived_block,
         db,
+        #[cfg(feature = "unzen-guard")]
         UnzenGuardMode::Disabled,
+        #[cfg(feature = "unzen-guard")]
+        |_| Ok(()),
     )
 }
 
 /// Executes the ordinary derived block pipeline while optionally collecting guard receipts.
 /// Shadow receipts fail explicitly without a fork meter, while execution remains unchanged.
+#[cfg(feature = "unzen-guard")]
 pub fn execute_derived_block_with_unzen_guard<DB>(
     evm_config: &TaikoEvmConfig,
     parent_header: &SealedHeader,
@@ -117,6 +124,7 @@ where
 ///
 /// The callback runs once before system calls or transactions. A custom schedule can change
 /// candidate selection; callers using one must identify that execution profile in their reports.
+#[cfg(feature = "unzen-guard")]
 pub fn execute_derived_block_with_unzen_guard_and_meter<DB>(
     evm_config: &TaikoEvmConfig,
     parent_header: &SealedHeader,
@@ -128,33 +136,48 @@ pub fn execute_derived_block_with_unzen_guard_and_meter<DB>(
 where
     DB: Database + std::fmt::Debug,
 {
+    execute_derived_block_inner(evm_config, parent_header, derived_block, db, mode, configure_meter)
+}
+
+/// Runs the shared derived-block execution and constructs its post-state artifacts.
+fn execute_derived_block_inner<DB>(
+    evm_config: &TaikoEvmConfig,
+    parent_header: &SealedHeader,
+    derived_block: &RecoveredBlock<Block>,
+    db: DB,
+    #[cfg(feature = "unzen-guard")] mode: UnzenGuardMode,
+    #[cfg(feature = "unzen-guard")] configure_meter: impl FnOnce(
+        Option<&mut ZkGasMeter<'static>>,
+    ) -> Result<(), BlockExecutionError>,
+) -> Result<DerivedBlockExecutionOutcome, BlockExecutionError>
+where
+    DB: Database + std::fmt::Debug,
+{
     let mut state = State::builder().with_database(db).with_bundle_update().build();
     let attributes = attributes_from_derived_block(derived_block)?;
     let evm_env =
         evm_config.next_evm_env(parent_header, &attributes).map_err(BlockExecutionError::other)?;
-    let mut evm = evm_config.evm_with_env(&mut state, evm_env);
-    configure_meter(evm.meter_mut())?;
-    let has_meter = evm.meter().is_some();
+    let evm = evm_config.evm_with_env(&mut state, evm_env);
+    #[cfg(feature = "unzen-guard")]
+    let evm = {
+        let mut evm = evm;
+        configure_meter(evm.meter_mut())?;
+        evm
+    };
     let execution_ctx = evm_config
         .context_for_next_block(parent_header, attributes)
         .map_err(BlockExecutionError::other)?;
     let finalized_zk_gas = execution_ctx.finalized_block_zk_gas.clone();
-    let executor = TaikoBlockExecutor::new_with_unzen_guard(
-        evm,
-        execution_ctx,
-        evm_config.executor_factory.spec().clone(),
-        evm_config.executor_factory.receipt_builder(),
-        mode,
-    );
+    let spec = evm_config.executor_factory.spec().clone();
+    let receipt_builder = evm_config.executor_factory.receipt_builder();
+    #[cfg(not(feature = "unzen-guard"))]
+    let executor = TaikoBlockExecutor::new(evm, execution_ctx, spec, receipt_builder);
+    #[cfg(feature = "unzen-guard")]
+    let executor =
+        TaikoBlockExecutor::new_with_unzen_guard(evm, execution_ctx, spec, receipt_builder, mode);
 
-    let mut execution_outcome = executor
+    let execution_outcome = executor
         .execute_block_with_committed_transactions(derived_block.transactions_recovered())?;
-    if mode == UnzenGuardMode::Shadow && !has_meter {
-        // This paired quote API must not expose legacy zero as an observed raw Unzen score.
-        let unavailable = Some(Err(UnzenGuardError::InvalidInput("missing_zk_gas_meter")));
-        execution_outcome.unzen_guard_reserves = unavailable;
-        execution_outcome.attempted_unzen_guard_reserves = unavailable;
-    }
     state.merge_transitions(BundleRetention::Reverts);
 
     let bundle_state = state.take_bundle();
@@ -164,8 +187,11 @@ where
         committed_transactions: execution_outcome.committed_transactions,
         execution_result: execution_outcome.execution_result,
         hashed_state,
+        #[cfg(feature = "unzen-guard")]
         unzen_guard_reserves: execution_outcome.unzen_guard_reserves,
+        #[cfg(feature = "unzen-guard")]
         attempted_unzen_guard_reserves: execution_outcome.attempted_unzen_guard_reserves,
+        #[cfg(feature = "unzen-guard")]
         attempted_transaction_count: execution_outcome.attempted_transaction_count,
         finalized_block_zk_gas: finalized_zk_gas.load(std::sync::atomic::Ordering::Relaxed),
     })
@@ -252,11 +278,12 @@ mod tests {
     }
 
     #[test]
-    fn unzen_shadow_preserves_derived_block_and_receives_a_fresh_meter() {
+    fn execute_unzen_derived_block_uses_the_fork_meter() {
         assert_invalid_nonce_filtered(crate::testutil::unzen_chain_spec(), true);
     }
 
     #[test]
+    #[cfg(feature = "unzen-guard")]
     fn empty_shadow_block_distinguishes_missing_meter_from_known_zero() {
         for (chain_spec, expect_meter) in
             [(TaikoChainSpec::default(), false), (crate::testutil::unzen_chain_spec(), true)]
@@ -339,55 +366,59 @@ mod tests {
         .expect("derived block execution should skip invalid nonce tx");
 
         assert_eq!(outcome.committed_transactions.len(), 2);
+        assert_eq!(outcome.finalized_block_zk_gas > 0, expect_meter);
 
-        let mut configured = false;
-        let shadow = execute_derived_block_with_unzen_guard_and_meter(
-            &config,
-            &parent_header,
-            &derived_block,
-            db_with_contracts(&[(TEST_CALLER, 0)]),
-            UnzenGuardMode::Shadow,
-            |meter| {
-                assert_eq!(meter.is_some(), expect_meter);
-                if let Some(meter) = meter {
-                    assert_eq!(meter.block_zk_gas_used(), 0);
-                    assert_eq!(meter.tx_zk_gas_used(), 0);
-                }
-                configured = true;
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert!(configured);
-        assert!(outcome.unzen_guard_reserves.is_none());
-        assert!(outcome.attempted_unzen_guard_reserves.is_none());
-        assert_eq!(outcome.attempted_transaction_count, None);
-        assert_eq!(shadow.execution_result, outcome.execution_result);
-        assert_eq!(shadow.hashed_state, outcome.hashed_state);
-        assert_eq!(shadow.finalized_block_zk_gas, outcome.finalized_block_zk_gas);
-        assert_eq!(shadow.committed_transactions, outcome.committed_transactions);
-        assert_eq!(shadow.attempted_transaction_count, Some(3));
-        if expect_meter {
-            // The anchor attempt retains five accounts, then the ordinary call has four.
-            // N=5/4, M=3, C=4: journal=4*5+4*4, progressive cache=4*(10+8).
-            let committed = UnzenGuardReserves {
-                account_journal_work_units: 36,
-                account_cache_work_units: 72,
-                ..Default::default()
-            };
-            // Nonce validation loads only the sender before rejecting the third attempt.
-            // Its journal C(1)*N(1)=1 and progressive cache C(5,3)*(2*N(1))=8.
-            let attempted = UnzenGuardReserves {
-                account_journal_work_units: 37,
-                account_cache_work_units: 80,
-                ..Default::default()
-            };
-            assert_eq!(shadow.unzen_guard_reserves, Some(Ok(committed)));
-            assert_eq!(shadow.attempted_unzen_guard_reserves, Some(Ok(attempted)));
-        } else {
-            let missing = Err(UnzenGuardError::InvalidInput("missing_zk_gas_meter"));
-            assert_eq!(shadow.unzen_guard_reserves, Some(missing));
-            assert_eq!(shadow.attempted_unzen_guard_reserves, Some(missing));
+        #[cfg(feature = "unzen-guard")]
+        {
+            let mut configured = false;
+            let shadow = execute_derived_block_with_unzen_guard_and_meter(
+                &config,
+                &parent_header,
+                &derived_block,
+                db_with_contracts(&[(TEST_CALLER, 0)]),
+                UnzenGuardMode::Shadow,
+                |meter| {
+                    assert_eq!(meter.is_some(), expect_meter);
+                    if let Some(meter) = meter {
+                        assert_eq!(meter.block_zk_gas_used(), 0);
+                        assert_eq!(meter.tx_zk_gas_used(), 0);
+                    }
+                    configured = true;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(configured);
+            assert!(outcome.unzen_guard_reserves.is_none());
+            assert!(outcome.attempted_unzen_guard_reserves.is_none());
+            assert_eq!(outcome.attempted_transaction_count, None);
+            assert_eq!(shadow.execution_result, outcome.execution_result);
+            assert_eq!(shadow.hashed_state, outcome.hashed_state);
+            assert_eq!(shadow.finalized_block_zk_gas, outcome.finalized_block_zk_gas);
+            assert_eq!(shadow.committed_transactions, outcome.committed_transactions);
+            assert_eq!(shadow.attempted_transaction_count, Some(3));
+            if expect_meter {
+                // The anchor attempt retains five accounts, then the ordinary call has four.
+                // N=5/4, M=3, C=4: journal=4*5+4*4, progressive cache=4*(10+8).
+                let committed = UnzenGuardReserves {
+                    account_journal_work_units: 36,
+                    account_cache_work_units: 72,
+                    ..Default::default()
+                };
+                // Nonce validation loads only the sender before rejecting the third attempt.
+                // Its journal C(1)*N(1)=1 and progressive cache C(5,3)*(2*N(1))=8.
+                let attempted = UnzenGuardReserves {
+                    account_journal_work_units: 37,
+                    account_cache_work_units: 80,
+                    ..Default::default()
+                };
+                assert_eq!(shadow.unzen_guard_reserves, Some(Ok(committed)));
+                assert_eq!(shadow.attempted_unzen_guard_reserves, Some(Ok(attempted)));
+            } else {
+                let missing = Err(UnzenGuardError::InvalidInput("missing_zk_gas_meter"));
+                assert_eq!(shadow.unzen_guard_reserves, Some(missing));
+                assert_eq!(shadow.attempted_unzen_guard_reserves, Some(missing));
+            }
         }
 
         let filtered_block = assemble_filtered_block(

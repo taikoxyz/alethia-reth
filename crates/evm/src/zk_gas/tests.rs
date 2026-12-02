@@ -963,13 +963,13 @@ fn inspected_transact_meters_each_run_from_zero_on_a_reused_evm() {
 }
 
 #[test]
-fn disabled_per_transact_reset_preserves_executor_accumulation_semantics() {
-    // The block executor calls `set_per_transact_zk_gas_reset_enabled(false)` and brackets
+fn block_meter_preparation_preserves_executor_accumulation_semantics() {
+    // The block executor prepares the meter and brackets
     // each transaction itself (reset, intrinsic charge, commit); with the entry reset
     // disabled, in-flight usage must keep accumulating across transact calls.
     let mut evm = TaikoEvmFactory
         .create_evm(db_with_contract(simple_arithmetic_bytecode()), evm_env(TaikoSpecId::UNZEN));
-    evm.set_per_transact_zk_gas_reset_enabled(false);
+    evm.prepare_block_zk_gas_metering();
 
     evm.transact(tx_env(100_000)).expect("first run should execute");
     let first_run = evm.meter().expect("Unzen should install a meter").tx_zk_gas_used();
@@ -1572,3 +1572,7 @@ fn metered_paths_agree_on_wide_memory_length_charges() {
         }
     }
 }
+
+#[cfg(feature = "unzen-guard")]
+#[path = "unzen_guard/execution_tests.rs"]
+mod guard_tests;

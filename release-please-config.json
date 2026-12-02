@@ -126,6 +126,26 @@
           "type": "toml",
           "path": "Cargo.lock",
           "jsonpath": "$.package[?(@.name.value == \"alethia-reth-rpc-types\" && !@.source)].version"
+        },
+        {
+          "type": "toml",
+          "path": ".github/tests/unzen-guard-scope/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value == \"alethia-reth-block\" && !@.source)].version"
+        },
+        {
+          "type": "toml",
+          "path": ".github/tests/unzen-guard-scope/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value == \"alethia-reth-chainspec\" && !@.source)].version"
+        },
+        {
+          "type": "toml",
+          "path": ".github/tests/unzen-guard-scope/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value == \"alethia-reth-evm\" && !@.source)].version"
+        },
+        {
+          "type": "toml",
+          "path": ".github/tests/unzen-guard-scope/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value == \"alethia-reth-primitives\" && !@.source)].version"
         }
       ]
     }

@@ -23,6 +23,10 @@ use revm_database_interface::{Database, DatabaseCommit};
 
 use crate::factory::TaikoBlockExecutionCtx;
 use alethia_reth_chainspec::spec::TaikoExecutorSpec;
+#[cfg(feature = "unzen-guard")]
+use alethia_reth_evm::zk_gas::unzen_guard::UnzenGuardMode;
+#[cfg(all(feature = "prover", feature = "unzen-guard"))]
+use alethia_reth_evm::zk_gas::unzen_guard::{UnzenGuardError, UnzenGuardReserves};
 use alethia_reth_evm::{
     alloy::{TAIKO_GOLDEN_TOUCH_ADDRESS, TaikoAnchorEvm, TaikoZkGasEvm},
     handler::get_treasury_address,
@@ -38,6 +42,15 @@ pub struct CommittedBlockExecutionOutcome<T, R> {
     pub execution_result: BlockExecutionResult<R>,
     /// Transactions that were accepted by the executor and included in execution.
     pub committed_transactions: Vec<Recovered<T>>,
+    /// Raw observations for accepted transactions, paired with the finalized fork meter total.
+    #[cfg(feature = "unzen-guard")]
+    pub unzen_guard_reserves: Option<Result<UnzenGuardReserves, UnzenGuardError>>,
+    /// Separate diagnostics for all EVM attempts, including rejected transactions.
+    #[cfg(feature = "unzen-guard")]
+    pub attempted_unzen_guard_reserves: Option<Result<UnzenGuardReserves, UnzenGuardError>>,
+    /// Number of transactions entering the EVM scope before validation.
+    #[cfg(feature = "unzen-guard")]
+    pub attempted_transaction_count: Option<u64>,
 }
 
 /// Dedicated block-execution error raised when a block hits the zk gas limit.
@@ -125,6 +138,9 @@ pub struct TaikoBlockExecutor<'a, Evm, Spec, R: ReceiptBuilder> {
     receipts: Vec<R::Receipt>,
     /// Total gas used by transactions in this block.
     gas_used: u64,
+    /// Whether the caller requested optional guard receipts for this block.
+    #[cfg(all(feature = "prover", feature = "unzen-guard"))]
+    guard_mode: UnzenGuardMode,
     /// Flag indicating that zk gas exhausted the block and later transactions must not run.
     zk_gas_exhausted: bool,
     /// Flag indicating whether the executor has been initialized with the anchor transaction info
@@ -138,11 +154,42 @@ where
     R: ReceiptBuilder,
 {
     /// Creates a new [`TaikoBlockExecutor`]
-    pub fn new(
+    pub fn new(evm: Evm, ctx: TaikoBlockExecutionCtx<'a>, spec: Spec, receipt_builder: R) -> Self
+    where
+        Evm: TaikoAnchorEvm + TaikoZkGasEvm,
+    {
+        Self::new_inner(
+            evm,
+            ctx,
+            spec,
+            receipt_builder,
+            #[cfg(feature = "unzen-guard")]
+            UnzenGuardMode::Disabled,
+        )
+    }
+
+    /// Creates a fresh block-local guard scope without changing transaction selection.
+    #[cfg(feature = "unzen-guard")]
+    pub fn new_with_unzen_guard(
+        evm: Evm,
+        ctx: TaikoBlockExecutionCtx<'a>,
+        spec: Spec,
+        receipt_builder: R,
+        mode: UnzenGuardMode,
+    ) -> Self
+    where
+        Evm: TaikoAnchorEvm + TaikoZkGasEvm,
+    {
+        Self::new_inner(evm, ctx, spec, receipt_builder, mode)
+    }
+
+    /// Installs the execution configuration shared by ordinary and diagnostic block scopes.
+    fn new_inner(
         mut evm: Evm,
         ctx: TaikoBlockExecutionCtx<'a>,
         spec: Spec,
         receipt_builder: R,
+        #[cfg(feature = "unzen-guard")] mode: UnzenGuardMode,
     ) -> Self
     where
         Evm: TaikoAnchorEvm + TaikoZkGasEvm,
@@ -152,13 +199,19 @@ where
         // missing initialization keeps failing loudly.
         evm.set_anchor_ctx_derivation_enabled(false);
         // The executor owns the per-transaction zk gas bracket (reset, intrinsic charge,
-        // commit) in `execute_transaction_without_commit`; the wrapper's per-transact entry
-        // reset must stay off or it would wipe the intrinsic charged before `transact` runs.
-        evm.set_per_transact_zk_gas_reset_enabled(false);
+        // commit). The EVM clears any inherited guard scope even when only its own crate
+        // has the observation feature enabled.
+        evm.prepare_block_zk_gas_metering();
+        #[cfg(feature = "unzen-guard")]
+        if mode == UnzenGuardMode::Shadow {
+            evm.set_unzen_guard_mode(mode);
+        }
         Self {
             evm,
             ctx,
             receipts: Vec::new(),
+            #[cfg(all(feature = "prover", feature = "unzen-guard"))]
+            guard_mode: mode,
             gas_used: 0,
             zk_gas_exhausted: false,
             system_caller: SystemCaller::new(spec.clone()),
@@ -318,8 +371,40 @@ where
             }
         }
 
+        #[cfg(feature = "unzen-guard")]
+        let (unzen_guard_reserves, attempted_unzen_guard_reserves, attempted_transaction_count) =
+            match self.guard_mode {
+                UnzenGuardMode::Disabled => (None, None, None),
+                UnzenGuardMode::Shadow => {
+                    let attempted = self.evm.attempted_unzen_guard_reserves();
+                    let attempted_count = attempted.map(|(_, n)| n);
+                    if self.evm.block_zk_gas_used().is_none() {
+                        // A missing fork score cannot be represented by the legacy zero.
+                        let missing =
+                            Some(Err(UnzenGuardError::InvalidInput("missing_zk_gas_meter")));
+                        (missing, missing, attempted_count)
+                    } else {
+                        let missing = UnzenGuardError::InvalidInput("missing_guard_collector");
+                        let committed = self.evm.unzen_guard_reserves().unwrap_or(Err(missing));
+                        (
+                            Some(committed),
+                            Some(attempted.map_or(Err(missing), |(r, _)| r)),
+                            attempted_count,
+                        )
+                    }
+                }
+            };
         let execution_result = self.apply_post_execution_changes()?;
-        Ok(CommittedBlockExecutionOutcome { execution_result, committed_transactions })
+        Ok(CommittedBlockExecutionOutcome {
+            execution_result,
+            committed_transactions,
+            #[cfg(feature = "unzen-guard")]
+            unzen_guard_reserves,
+            #[cfg(feature = "unzen-guard")]
+            attempted_unzen_guard_reserves,
+            #[cfg(feature = "unzen-guard")]
+            attempted_transaction_count,
+        })
     }
 }
 
@@ -711,6 +796,34 @@ mod test {
         executor.reserve_block_zk_gas(2_000_000).expect("pre-Unzen reserve should be a no-op");
 
         assert_eq!(ctx.finalized_block_zk_gas(), 0);
+    }
+
+    #[cfg(all(feature = "prover", feature = "unzen-guard"))]
+    #[test]
+    fn pre_unzen_block_receipts_require_a_fork_meter_in_shadow_mode() {
+        for mode in [UnzenGuardMode::Disabled, UnzenGuardMode::Shadow] {
+            let spec = Arc::new(unzen_chain_spec());
+            let mut state =
+                State::builder().with_database(db_with_contracts(&[])).with_bundle_update().build();
+            let mut env = unzen_evm_env();
+            env.cfg_env.spec = TaikoSpecId::SHASTA;
+            let evm = TaikoEvmFactory.create_evm(&mut state, env);
+            let ctx = unzen_execution_ctx();
+            let builder = RethReceiptBuilder::default();
+            let executor = match mode {
+                UnzenGuardMode::Disabled => TaikoBlockExecutor::new(evm, ctx, spec, builder),
+                UnzenGuardMode::Shadow => {
+                    TaikoBlockExecutor::new_with_unzen_guard(evm, ctx, spec, builder, mode)
+                }
+            };
+            let outcome = executor.execute_block_with_committed_transactions([]).unwrap();
+            assert!(outcome.committed_transactions.is_empty());
+            let expected = (mode == UnzenGuardMode::Shadow)
+                .then_some(Err(UnzenGuardError::InvalidInput("missing_zk_gas_meter")));
+            assert_eq!(outcome.unzen_guard_reserves, expected);
+            assert_eq!(outcome.attempted_unzen_guard_reserves, expected);
+            assert_eq!(outcome.attempted_transaction_count, expected.map(|_| 0));
+        }
     }
 
     #[test]

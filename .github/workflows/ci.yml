@@ -33,6 +33,23 @@ jobs:
       - uses: extractions/setup-just@v2
         with:
           just-version: 1.5.0
+      - name: Check the prover guard feature boundary
+        shell: bash
+        run: |
+          evm_features() {
+            cargo tree --locked -p alethia-reth-block --no-default-features --features "$1" \
+              --edges normal --invert alethia-reth-evm --depth 0 --prefix none --format '{f}'
+          }
+          off=$(evm_features prover,serde)
+          on=$(evm_features prover,serde,unzen-guard)
+          [[ ",$off," != *,unzen-guard,* ]]
+          [[ ",$on," == *,unzen-guard,* ]]
+      - name: Test prover execution without the guard feature
+        run: cargo test --locked -p alethia-reth-block --no-default-features --features prover,serde --lib
+      - name: Test ordinary block entry with the EVM-only guard feature
+        run: >-
+          cargo test --locked --target-dir target
+          --manifest-path .github/tests/unzen-guard-scope/Cargo.toml
       - name: Run tests
         run: just test
 
@@ -55,6 +72,8 @@ jobs:
           shared-key: evm-i686
       - name: Test EVM
         run: cargo test --locked -p alethia-reth-evm --lib --target i686-unknown-linux-gnu
+      - name: Test the Unzen guard
+        run: cargo test --locked -p alethia-reth-evm --lib --target i686-unknown-linux-gnu --features unzen-guard guard
       - name: Lint EVM
         run: cargo clippy --locked -p alethia-reth-evm --lib --target i686-unknown-linux-gnu --no-deps -- -D warnings -D missing_docs -D clippy::missing_docs_in_private_items
 

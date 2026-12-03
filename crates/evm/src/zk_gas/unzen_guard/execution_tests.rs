@@ -413,3 +413,6 @@ fn raw_shadow_reserves_remain_available_without_a_fork_meter() {
         }
     }
 }
+
+#[path = "ethereum_observer_tests.rs"]
+mod ethereum_observer_tests;

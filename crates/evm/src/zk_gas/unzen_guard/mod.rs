@@ -8,6 +8,8 @@ mod account_cache;
 mod account_journal;
 /// Independent block prefixes and transaction scopes.
 mod collector;
+/// Observations for the ordinary Ethereum EVM.
+mod ethereum;
 /// Frozen checked profile arithmetic and public types.
 mod quote;
 /// Owner-qualified persistent storage observations.
@@ -17,10 +19,10 @@ mod storage_transition;
 /// Transaction-local transient storage observations.
 mod transient_journal;
 
-use crate::alloy::TaikoEvmContext;
 use alloy_primitives::U256;
 use reth_revm::{
     Database,
+    context::{BlockEnv, Context, TxEnv},
     interpreter::{
         Interpreter,
         interpreter::EthInterpreter,
@@ -29,6 +31,7 @@ use reth_revm::{
 };
 
 pub(crate) use collector::{GuardCollector, GuardTransaction};
+pub use ethereum::{EthereumUnzenObserver, PreparedEthereumUnzenTransaction};
 pub use quote::{
     UnzenGuardBreakdown, UnzenGuardError, UnzenGuardInput, UnzenGuardProfile, UnzenGuardReserves,
 };
@@ -89,10 +92,10 @@ const fn opcode_budget(opcode: u8) -> u64 {
 }
 
 /// Observes valid storage operands and the physical pre-step map without a database lookup.
-pub(crate) fn observe_step<DB: Database>(
+pub(crate) fn observe_step<DB: Database, CFG>(
     tx: &mut GuardTransaction,
     interpreter: &Interpreter<EthInterpreter>,
-    context: &TaikoEvmContext<DB>,
+    context: &Context<BlockEnv, TxEnv, CFG, DB>,
 ) {
     let opcode = interpreter.bytecode.opcode();
     if opcode_budget(opcode) != 0 {
@@ -137,7 +140,7 @@ pub(crate) fn observe_step<DB: Database>(
 
 impl GuardTransaction {
     /// Seeds only physically present persistent and transient keys from the initial journal.
-    pub(crate) fn seed<DB: Database>(&mut self, context: &TaikoEvmContext<DB>) {
+    pub(crate) fn seed<DB: Database, CFG>(&mut self, context: &Context<BlockEnv, TxEnv, CFG, DB>) {
         let journal = &context.journaled_state.inner;
         for (owner, account) in &journal.state {
             for key in account.storage.keys() {

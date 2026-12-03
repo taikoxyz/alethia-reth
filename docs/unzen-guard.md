@@ -88,3 +88,31 @@ so it is usable for a quote only alongside a valid
 receipt from the requested execution profile. Never replace missing or failed
 receipts with `UnzenGuardReserves::default()`; that value represents a known
 empty observation, not unavailable data.
+
+## Ethereum workload benchmarks
+
+With the EVM crate's `unzen-guard` feature, install a fresh
+`zk_gas::unzen_guard::EthereumUnzenObserver` as the sole inspector in the stock Alloy
+`EthEvmFactory::create_evm_with_inspector` for each block. The observer
+measures the work of the Ethereum handler with the frozen Unzen tariffs.
+The intended benchmark covers Cancun through Osaka. Prices are
+counterfactual on Ethereum, and total work depends on the active Ethereum fork.
+
+Bracket each included signed transaction, including transactions that revert or halt.
+
+1. Call `EthereumUnzenObserver::prepare(&tx_env, evm.ctx())` with the exact
+   decoded transaction environment before executing it. Pass the returned value
+   to `evm.inspector_mut().start(prepared)` to charge the fixed Unzen intrinsic.
+2. Execute the transaction using the normal Ethereum block executor. Call
+   `evm.inspector_mut().finish(&result.state)` with the canonical finalized
+   state before the executor consumes it.
+3. After the executor commits that transaction, call `evm.inspector_mut().commit()`.
+   Run pre-block and post-block system transitions outside this bracket.
+4. Once canonical block verification succeeds, use `observer.report()?` as
+   the common input to `UnzenGuardProfile::LinearKey.quote_block(input)` and
+   `UnzenGuardProfile::PairAware.quote_block(input)`. Preserve failures as
+   unavailable observations. Discard the observer when block execution aborts.
+
+Raw accumulation uses checked `u64` arithmetic across the block. Crossing
+100 million raw units is observable. A diagnostic overflow leaves the Ethereum
+transaction outcome, logs, gas, and changeset intact.

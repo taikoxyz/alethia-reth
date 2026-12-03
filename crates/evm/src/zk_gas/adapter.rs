@@ -154,9 +154,7 @@ where
         };
         let depth = context.journal().depth();
         // Pair the pre-step snapshot captured in `step` with the post-step gas remaining.
-        let mut step = metering.finish_step(depth, interp.gas.remaining());
-        step.spawned = is_spawn_opcode(step.opcode) &&
-            matches!(interp.bytecode.action(), Some(InterpreterAction::NewFrame(_)));
+        let step = metering.finish_step(depth, interp);
 
         // Test-only trace hook: the pending step and the in-flight zk gas before its charge.
         #[cfg(any(test, feature = "zk-gas-trace"))]
@@ -228,9 +226,7 @@ where
     ) {
         // Snapshot completed precompile work before the wrapped inspector can rewrite the outcome
         // (for example, a tracer callback failure can replace it with a zero-gas revert).
-        let precompile_gas_used = outcome
-            .was_precompile_called
-            .then(|| inputs.gas_limit.saturating_sub(outcome.result.gas.remaining()));
+        let precompile_gas_used = precompile_gas_used(inputs, outcome);
         // Test-only trace hook: the gas left and whether the precompile returned without halting.
         #[cfg(any(test, feature = "zk-gas-trace"))]
         let precompile_end = (outcome.result.gas.remaining(), !outcome.result.result.is_halt());
@@ -297,10 +293,17 @@ where
     }
 }
 
+/// Returns the gas consumed by an actual precompile provider call, including failed calls.
+pub(super) fn precompile_gas_used(inputs: &CallInputs, outcome: &CallOutcome) -> Option<u64> {
+    outcome
+        .was_precompile_called
+        .then(|| inputs.gas_limit.saturating_sub(outcome.result.gas.remaining()))
+}
+
 /// Per-inspector metering state carried across opcode callbacks.
-struct ZkGasMeteringState {
+pub(super) struct ZkGasMeteringState {
     /// Owned checked meter that holds the schedule and accumulated usage.
-    meter: ZkGasMeter<'static>,
+    pub(super) meter: ZkGasMeter<'static>,
     /// Per-frame in-flight opcode step state keyed by journal depth.
     pending_steps: [PendingStep; MAX_CALL_DEPTH],
     /// Highest journal depth ever observed in this state's lifetime.
@@ -310,7 +313,7 @@ struct ZkGasMeteringState {
 
 impl ZkGasMeteringState {
     /// Creates new per-inspector state for the provided schedule.
-    fn new(schedule: &'static ZkGasSchedule) -> Self {
+    pub(super) fn new(schedule: &'static ZkGasSchedule) -> Self {
         Self {
             meter: ZkGasMeter::new(schedule),
             pending_steps: [PendingStep::EMPTY; MAX_CALL_DEPTH],
@@ -322,7 +325,7 @@ impl ZkGasMeteringState {
     ///
     /// Resetting the per-depth snapshots here keeps aborted execution from leaking into the next
     /// transaction regardless of how REVM unwound its frames.
-    fn reset_transaction(&mut self) {
+    pub(super) fn reset_transaction(&mut self) {
         self.meter.reset_transaction();
         for index in 0..=self.max_active_depth {
             self.pending_steps[index] = PendingStep::EMPTY;
@@ -332,7 +335,7 @@ impl ZkGasMeteringState {
 
     /// Records the opcode and gas snapshot for the current frame depth.
     #[inline(always)]
-    fn begin_step(&mut self, depth: usize, opcode: u8, gas_remaining: u64) {
+    pub(super) fn begin_step(&mut self, depth: usize, opcode: u8, gas_remaining: u64) {
         // Any previous pending step at this depth must already have been consumed by `step_end`.
         self.pending_steps[depth] = PendingStep {
             opcode,
@@ -348,18 +351,23 @@ impl ZkGasMeteringState {
 
     /// Finalizes the current step state and returns the completed metering record.
     #[inline(always)]
-    fn finish_step(&mut self, depth: usize, gas_remaining: u64) -> FinishedStep {
+    pub(super) fn finish_step(
+        &self,
+        depth: usize,
+        interp: &mut Interpreter<EthInterpreter>,
+    ) -> FinishedStep {
         let pending = self.pending_steps[depth];
         FinishedStep {
             opcode: pending.opcode,
-            step_gas: pending.gas_remaining.saturating_sub(gas_remaining),
-            spawned: false,
+            step_gas: pending.gas_remaining.saturating_sub(interp.gas.remaining()),
+            spawned: is_spawn_opcode(pending.opcode) &&
+                matches!(interp.bytecode.action(), Some(InterpreterAction::NewFrame(_))),
         }
     }
 
     /// Charges a completed opcode step against the active meter.
     #[inline(always)]
-    fn charge_finished_step(&mut self, step: FinishedStep) -> Result<(), ZkGasOutcome> {
+    pub(super) fn charge_finished_step(&mut self, step: FinishedStep) -> Result<(), ZkGasOutcome> {
         // Spawn opcodes use the fixed consensus estimate only when they selected a child frame.
         // Otherwise we charge the measured interpreter gas delta from this opcode step.
         if step.spawned {
@@ -400,7 +408,7 @@ impl PendingStep {
 
 /// Completed metering record for a single opcode step.
 #[derive(Clone, Copy)]
-struct FinishedStep {
+pub(super) struct FinishedStep {
     /// Opcode byte that was just executed.
     opcode: u8,
     /// Raw EVM gas spent by the opcode step on the interpreter path.

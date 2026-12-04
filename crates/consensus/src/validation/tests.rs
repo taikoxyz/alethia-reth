@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use super::{anchor::validate_input_selector, *};
 use alethia_reth_chainspec::{
-    TAIKO_DEVNET, TAIKO_HOODI, TAIKO_MAINNET, hardfork::TaikoHardfork, spec::TaikoChainSpec,
+    TAIKO_DEVNET, TAIKO_HOODI, TAIKO_MAINNET,
+    hardfork::TaikoHardfork,
+    spec::{TaikoChainSpec, TaikoDevnetConfigExt},
 };
 use alloy_consensus::{
     BlockBody, EMPTY_OMMER_ROOT_HASH, Header, Signed, TxEip4844, TxLegacy,
@@ -173,14 +175,7 @@ fn pre_unzen_header_still_rejects_nonzero_difficulty() {
 #[test]
 fn unzen_header_allows_nonzero_difficulty() {
     let consensus = test_consensus(unzen_chain_spec());
-    let header = Header {
-        timestamp: 1,
-        difficulty: U256::from(7_u64),
-        base_fee_per_gas: Some(1),
-        gas_limit: 30_000_000,
-        extra_data: shasta_extra_data(),
-        ..Default::default()
-    };
+    let header = Header { difficulty: U256::from(7_u64), ..canonical_unzen_header() };
 
     consensus
         .validate_header(&SealedHeader::new_unhashed(header))
@@ -188,20 +183,65 @@ fn unzen_header_allows_nonzero_difficulty() {
 }
 
 #[test]
+fn unzen_headers_require_canonical_fork_fields() {
+    let consensus = test_consensus(unzen_chain_spec());
+    let header = canonical_unzen_header();
+    for noncanonical in [
+        Header { parent_beacon_block_root: None, ..header.clone() },
+        Header { blob_gas_used: Some(1), ..header.clone() },
+        Header { excess_blob_gas: None, ..header.clone() },
+        Header { requests_hash: Some(B256::ZERO), ..header.clone() },
+    ] {
+        assert!(consensus.validate_header(&SealedHeader::new_unhashed(noncanonical)).is_err());
+    }
+
+    let pre_unzen = test_consensus(pre_unzen_chain_spec());
+    pre_unzen.validate_header(&SealedHeader::new_unhashed(header)).unwrap();
+}
+
+#[test]
+fn osaka_rejects_blocks_above_the_encoded_size_limit() {
+    let mut spec = unzen_chain_spec();
+    spec.inner.hardforks.insert(EthereumHardfork::Osaka, ForkCondition::Timestamp(2));
+    let consensus = test_consensus(spec);
+    let make_block = |timestamp, input_len| {
+        let tx = Signed::new_unhashed(
+            TxLegacy { input: Bytes::from(vec![0; input_len]), ..Default::default() },
+            Signature::new(U256::from(1), U256::from(2), false),
+        );
+        let body = BlockBody {
+            transactions: vec![tx.into()],
+            withdrawals: Some(Default::default()),
+            ..Default::default()
+        };
+        let header = Header {
+            timestamp,
+            transactions_root: proofs::calculate_transaction_root(&body.transactions),
+            ..canonical_unzen_header()
+        };
+        SealedBlock::seal_slow(Block { header, body })
+    };
+    let oversized = make_block(2, MAX_RLP_BLOCK_SIZE);
+    let exact_input_len = 2 * MAX_RLP_BLOCK_SIZE - oversized.rlp_length();
+    let at_limit = make_block(2, exact_input_len);
+    assert_eq!(at_limit.rlp_length(), MAX_RLP_BLOCK_SIZE);
+    consensus.validate_block_pre_execution(&at_limit).unwrap();
+
+    let error = consensus.validate_block_pre_execution(&oversized).unwrap_err();
+    assert!(matches!(error, ConsensusError::BlockTooLarge { .. }));
+
+    let pre_osaka = make_block(1, exact_input_len + 1);
+    assert_eq!(pre_osaka.rlp_length(), MAX_RLP_BLOCK_SIZE + 1);
+    consensus.validate_block_pre_execution(&pre_osaka).unwrap();
+}
+
+#[test]
 fn shasta_header_requires_exact_extra_data_len() {
     let consensus = test_consensus(devnet_chain_spec());
-    let base = Header {
-        timestamp: 1,
-        base_fee_per_gas: Some(1),
-        gas_limit: 30_000_000,
-        ..Default::default()
-    };
+    let base = canonical_unzen_header();
 
     consensus
-        .validate_header(&SealedHeader::new_unhashed(Header {
-            extra_data: shasta_extra_data(),
-            ..base.clone()
-        }))
+        .validate_header(&SealedHeader::new_unhashed(base.clone()))
         .expect("the 7-byte extraData layout should validate");
 
     for (name, extra) in [
@@ -226,12 +266,7 @@ fn pre_shasta_header_has_no_extra_data_len_rule() {
     let mut chain_spec = devnet_chain_spec();
     chain_spec.inner.hardforks.insert(TaikoHardfork::Shasta, ForkCondition::Never);
     let consensus = test_consensus(chain_spec);
-    let header = Header {
-        timestamp: 1,
-        base_fee_per_gas: Some(1),
-        gas_limit: 30_000_000,
-        ..Default::default()
-    };
+    let header = Header { extra_data: Bytes::new(), ..canonical_unzen_header() };
 
     consensus
         .validate_header(&SealedHeader::new_unhashed(header))
@@ -243,13 +278,7 @@ fn amsterdam_active_header_is_rejected_at_import() {
     let mut chain_spec = devnet_chain_spec();
     chain_spec.inner.hardforks.insert(EthereumHardfork::Amsterdam, ForkCondition::Timestamp(100));
     let consensus = test_consensus(chain_spec);
-    let base = Header {
-        timestamp: 99,
-        base_fee_per_gas: Some(1),
-        gas_limit: 30_000_000,
-        extra_data: shasta_extra_data(),
-        ..Default::default()
-    };
+    let base = Header { timestamp: 99, ..canonical_unzen_header() };
 
     consensus
         .validate_header(&SealedHeader::new_unhashed(base.clone()))
@@ -264,14 +293,7 @@ fn amsterdam_active_header_is_rejected_at_import() {
 #[test]
 fn pre_amsterdam_header_rejects_block_access_list_hash() {
     let consensus = test_consensus(devnet_chain_spec());
-    let header = Header {
-        timestamp: 1,
-        base_fee_per_gas: Some(1),
-        gas_limit: 30_000_000,
-        extra_data: shasta_extra_data(),
-        block_access_list_hash: Some(B256::ZERO),
-        ..Default::default()
-    };
+    let header = Header { block_access_list_hash: Some(B256::ZERO), ..canonical_unzen_header() };
 
     let err = consensus
         .validate_header(&SealedHeader::new_unhashed(header))
@@ -282,14 +304,7 @@ fn pre_amsterdam_header_rejects_block_access_list_hash() {
 #[test]
 fn pre_amsterdam_header_rejects_slot_number() {
     let consensus = test_consensus(devnet_chain_spec());
-    let header = Header {
-        timestamp: 1,
-        base_fee_per_gas: Some(1),
-        gas_limit: 30_000_000,
-        extra_data: shasta_extra_data(),
-        slot_number: Some(1),
-        ..Default::default()
-    };
+    let header = Header { slot_number: Some(1), ..canonical_unzen_header() };
 
     let err = consensus
         .validate_header(&SealedHeader::new_unhashed(header))
@@ -404,6 +419,22 @@ fn test_consensus(chain_spec: TaikoChainSpec) -> TaikoBeaconConsensus {
     TaikoBeaconConsensus::new(Arc::new(chain_spec), Arc::new(NullBlockReader))
 }
 
+fn canonical_unzen_header() -> Header {
+    Header {
+        number: 1,
+        timestamp: 1,
+        gas_limit: 30_000_000,
+        base_fee_per_gas: Some(1),
+        extra_data: shasta_extra_data(),
+        withdrawals_root: Some(EMPTY_ROOT_HASH),
+        parent_beacon_block_root: Some(B256::ZERO),
+        blob_gas_used: Some(0),
+        excess_blob_gas: Some(0),
+        requests_hash: Some(EMPTY_REQUESTS_HASH),
+        ..Default::default()
+    }
+}
+
 fn shasta_extra_data() -> Bytes {
     Bytes::from_static(&[75, 0, 0, 0, 0, 0x4c, 0x81])
 }
@@ -449,6 +480,7 @@ fn etna_header() -> Header {
         withdrawals_root: Some(EMPTY_WITHDRAWALS),
         blob_gas_used: Some(0),
         excess_blob_gas: Some(0),
+        requests_hash: Some(EMPTY_REQUESTS_HASH),
         ..Default::default()
     }
 }
@@ -485,7 +517,7 @@ fn etna_header_requires_nonzero_root_and_ordinary_first_transaction() {
 }
 
 #[test]
-fn etna_header_requires_empty_withdrawals_and_zero_blob_gas() {
+fn etna_header_requires_empty_withdrawals_and_requests_and_zero_blob_gas() {
     let consensus = test_consensus(etna_chain_spec());
     consensus
         .validate_header(&SealedHeader::seal_slow(etna_header()))
@@ -501,21 +533,18 @@ fn etna_header_requires_empty_withdrawals_and_zero_blob_gas() {
         ("nonzero blob gas used", Header { blob_gas_used: Some(131_072), ..etna_header() }),
         ("missing excess blob gas", Header { excess_blob_gas: None, ..etna_header() }),
         ("nonzero excess blob gas", Header { excess_blob_gas: Some(1), ..etna_header() }),
+        ("missing requests hash", Header { requests_hash: None, ..etna_header() }),
+        (
+            "nonempty requests hash",
+            Header { requests_hash: Some(B256::with_last_byte(1)), ..etna_header() },
+        ),
     ] {
         let err = consensus.validate_header(&SealedHeader::seal_slow(header)).expect_err(name);
         assert!(matches!(err, ConsensusError::Other(_)), "{name}: unexpected error {err:?}");
     }
 
-    // Genesis keeps its genesis-file header fields: no root, body commitments or extraData layout.
-    let genesis = Header {
-        number: 0,
-        extra_data: Bytes::new(),
-        parent_beacon_block_root: Some(B256::ZERO),
-        withdrawals_root: None,
-        blob_gas_used: None,
-        excess_blob_gas: None,
-        ..etna_header()
-    };
+    let spec = TAIKO_DEVNET.clone_with_devnet_etna_timestamp(0).unwrap();
+    let genesis = reth_chainspec::EthChainSpec::genesis_header(&spec).clone();
     consensus
         .validate_header(&SealedHeader::seal_slow(genesis))
         .expect("the Etna genesis header is exempt from the non-genesis header rules");

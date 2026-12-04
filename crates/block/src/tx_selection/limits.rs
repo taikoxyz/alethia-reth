@@ -160,8 +160,8 @@ fn adjusted_estimate(estimated_after: u64, state: &DaRatioState) -> u64 {
 /// Returns the zlib-compressed byte length of `rlp_bytes` using the protocol's compression
 /// settings, or `u64::MAX` if compression fails.
 ///
-/// This is the single definition of "compressed tx-list size" shared by transaction selection
-/// (DA limiting) and the debug witness RPC, so the two cannot drift apart.
+/// This is the single definition of "compressed tx-list size" used for transaction selection
+/// (DA limiting), so every selection path measures the same way.
 pub fn zlib_compressed_len(rlp_bytes: &[u8]) -> u64 {
     let mut encoder = ZlibEncoder::new(Vec::new(), zlib_compression());
     if encoder.write_all(rlp_bytes).is_err() {

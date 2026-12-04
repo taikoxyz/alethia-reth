@@ -5,12 +5,13 @@ use alloy_consensus::{
     BlockHeader as AlloyBlockHeader, EMPTY_OMMER_ROOT_HASH,
     constants::{EMPTY_WITHDRAWALS, MAXIMUM_EXTRA_DATA_SIZE},
 };
+use alloy_eips::eip7685::EMPTY_REQUESTS_HASH;
 use alloy_hardforks::EthereumHardforks;
 use alloy_primitives::B256;
 use reth_consensus::{Consensus, ConsensusError, FullConsensus, HeaderValidator, ReceiptRootBloom};
 use reth_consensus_common::validation::{
-    validate_against_parent_hash_number, validate_body_against_header, validate_header_base_fee,
-    validate_header_extra_data, validate_header_gas,
+    MAX_RLP_BLOCK_SIZE, validate_against_parent_hash_number, validate_body_against_header,
+    validate_header_base_fee, validate_header_extra_data, validate_header_gas,
 };
 use reth_ethereum_consensus::validate_block_post_execution;
 use reth_execution_types::BlockExecutionResult;
@@ -116,6 +117,7 @@ impl<B: Block> Consensus<B> for TaikoBeaconConsensus {
     /// - Compares the ommer hash in the block header to the block body
     /// - Compares the transactions root in the block header to the block body
     /// - Rejects blob transactions, and withdrawals in Etna block bodies
+    /// - Enforces the Osaka encoded block size limit
     fn validate_block_pre_execution(&self, block: &SealedBlock<B>) -> Result<(), ConsensusError> {
         let ommers_hash = block.ommers_hash();
 
@@ -132,6 +134,16 @@ impl<B: Block> Consensus<B> for TaikoBeaconConsensus {
             return Err(ConsensusError::BodyOmmersHashDiff(
                 GotExpected { got: body_ommers_hash, expected: EMPTY_OMMER_ROOT_HASH }.into(),
             ));
+        }
+
+        if self.chain_spec.is_osaka_active_at_timestamp(block.timestamp()) {
+            let rlp_length = block.rlp_length();
+            if rlp_length > MAX_RLP_BLOCK_SIZE {
+                return Err(ConsensusError::BlockTooLarge {
+                    rlp_length,
+                    max_rlp_length: MAX_RLP_BLOCK_SIZE,
+                });
+            }
         }
 
         if let Err(error) = block.ensure_transaction_root_valid() {
@@ -164,10 +176,11 @@ where
         validate_etna_root(is_etna_active, header.number(), header.parent_beacon_block_root())
             .map_err(ConsensusError::msg)?;
         if is_etna_active && header.number() != 0 {
-            validate_etna_body_commitments(header)?;
+            validate_etna_withdrawals_root(header)?;
         }
 
-        if !self.chain_spec.is_unzen_active(header.timestamp()) && !header.difficulty().is_zero() {
+        let is_unzen = self.chain_spec.is_unzen_active(header.timestamp());
+        if !is_unzen && !header.difficulty().is_zero() {
             return Err(ConsensusError::TheMergeDifficultyIsNotZero);
         }
 
@@ -220,6 +233,9 @@ where
             return Err(ConsensusError::SlotNumberUnexpected);
         }
 
+        if is_unzen || is_etna_active {
+            validate_unzen_header_fields(header, is_etna_active)?;
+        }
         validate_header_gas(header)?;
         validate_header_base_fee(header, &self.chain_spec)
     }
@@ -295,6 +311,27 @@ where
     }
 }
 
+/// Requires zero blob gas and empty requests from Unzen onward. Before Etna, the beacon
+/// root must also be zero. Etna's beacon root is checked separately by [`validate_etna_root`].
+fn validate_unzen_header_fields(
+    header: &impl BlockHeader,
+    is_etna_active: bool,
+) -> Result<(), ConsensusError> {
+    if !is_etna_active && header.parent_beacon_block_root() != Some(B256::ZERO) {
+        return Err(ConsensusError::msg("Noncanonical Taiko parent beacon block root"));
+    }
+    if header.blob_gas_used() != Some(0) {
+        return Err(ConsensusError::msg("Noncanonical Taiko blob gas used"));
+    }
+    if header.excess_blob_gas() != Some(0) {
+        return Err(ConsensusError::msg("Noncanonical Taiko excess blob gas"));
+    }
+    if header.requests_hash() != Some(EMPTY_REQUESTS_HASH) {
+        return Err(ConsensusError::msg("Noncanonical Taiko requests hash"));
+    }
+    Ok(())
+}
+
 /// Validates zk-gas-specific post-execution rules that depend on both the canonical body and the
 /// committed execution result.
 fn validate_zk_gas_post_execution<B, R>(
@@ -323,22 +360,15 @@ where
     )))
 }
 
-/// Requires a non-genesis Etna header to commit to empty withdrawals and zero blob gas.
+/// Requires a non-genesis Etna header to commit to empty withdrawals.
 ///
-/// Execution ignores both, so this applies `engine_newPayloadV4`'s rejection to P2P, backfill and
-/// staged-sync imports, which skip that conversion.
-fn validate_etna_body_commitments<H: BlockHeader>(header: &H) -> Result<(), ConsensusError> {
+/// Execution ignores withdrawals, so this applies `engine_newPayloadV4`'s rejection to P2P,
+/// backfill and staged-sync imports, which skip that conversion.
+fn validate_etna_withdrawals_root(header: &impl BlockHeader) -> Result<(), ConsensusError> {
     if header.withdrawals_root() != Some(EMPTY_WITHDRAWALS) {
         return Err(ConsensusError::msg(format!(
             "Etna block must commit to empty withdrawals: have withdrawals root {:?}",
             header.withdrawals_root()
-        )));
-    }
-    if header.blob_gas_used() != Some(0) || header.excess_blob_gas() != Some(0) {
-        return Err(ConsensusError::msg(format!(
-            "Etna block blob gas fields must be zero: have blob gas used {:?}, excess blob gas {:?}",
-            header.blob_gas_used(),
-            header.excess_blob_gas()
         )));
     }
     Ok(())
@@ -369,7 +399,8 @@ where
         .block_timestamp_by_hash(grandparent_hash)
         .ok_or(ConsensusError::ParentUnknown { hash: grandparent_hash })?;
 
-    Ok(parent.header().timestamp() - grandparent_timestamp)
+    // Match taiko-geth's uint64 subtraction.
+    Ok(parent.header().timestamp().wrapping_sub(grandparent_timestamp))
 }
 
 #[inline]

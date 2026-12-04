@@ -1,8 +1,8 @@
 //! State-root strategy for Taiko engine-tree validation.
 //!
-//! reth v2.6 has no storage wipe marker: [`HashedPostState::from_bundle_state`] carries only the
-//! slots a block wrote, and the state providers' [`HashedPostStateProvider::hashed_post_state`]
-//! writes explicit zeroes for a destroyed account's parent slots instead. reth's synchronous
+//! The pinned reth version has no storage wipe marker. [`HashedPostState::from_bundle_state`]
+//! carries only the slots a block wrote. [`HashedPostStateProvider::hashed_post_state`] writes
+//! explicit zeroes for a destroyed account's parent slots. reth's synchronous
 //! state-root job still roots the engine validator's lazy hashed state, which is the raw bundle
 //! conversion whenever no job supplies one. That job runs under `--engine.state-root-fallback` or
 //! on hosts with fewer than five threads.
@@ -23,19 +23,19 @@
 //! persisted. If every slot was zeroed before the destroy, the leaf is deleted correctly and the
 //! zero writes are persisted as well.
 //!
-//! [`TaikoStateRootStrategy`] does not rely on that quirk: it roots every pre-Unzen block, and
-//! every block when the tree runs reth's synchronous mode, with a provider-backed synchronous job
-//! whose outcome carries the provider's hashed state, explicit zeroes included, for validation and
-//! persistence. Post-Unzen blocks keep reth's default machinery: EIP-6780 destroys only accounts
-//! created in the same transaction, which have no parent storage.
+//! [`TaikoStateRootStrategy`] uses a provider-backed synchronous job for pre-Unzen blocks,
+//! the first Etna block and reth's synchronous mode. The outcome carries the provider's hashed
+//! state, explicit zeroes included, for validation and persistence. From Unzen, EIP-6780 limits
+//! SELFDESTRUCT to accounts created within a transaction. The first Etna block's staking call can
+//! still touch and delete an empty staking account that has storage left from genesis (EIP-161).
+//! This also applies at block 1 when Etna is active at genesis.
 //!
 //! Payload building has no header to check against: with
 //! `--engine.share-sparse-trie-with-payload-builder`, the builder takes the sparse trie's root as
-//! is, and that trie keeps a destroyed account's old storage root. Before Unzen the strategy
-//! therefore hands the builder no sparse trie, so it computes the root through the provider. A
-//! sparse trie carried across the Unzen boundary may still hold the storage trie of a contract a
-//! pre-Unzen block destroyed, so a network that crosses Unzen with that flag on should leave it off
-//! until the boundary is a few blocks behind.
+//! is, and that trie keeps a destroyed account's old storage root. The builder therefore roots
+//! blocks with a pre-Unzen parent and the first Etna block through the provider. A sparse trie
+//! carried across the Unzen boundary may still hold the storage trie of a contract destroyed
+//! before Unzen. Keep the flag off until that boundary is a few blocks behind.
 //!
 //! Re-check both on every reth bump. The validation override can go once every reth state-root
 //! path persists the provider's zeroes for a destroyed account (its synchronous job, the lazy
@@ -58,7 +58,7 @@ use reth_engine_tree::tree::{
     },
 };
 use reth_evm::ConfigureEvm;
-use reth_primitives_traits::{AlloyBlockHeader as _, NodePrimitives, RecoveredBlock};
+use reth_primitives_traits::{AlloyBlockHeader, NodePrimitives, RecoveredBlock};
 use reth_provider::{
     BlockExecutionOutput, DatabaseProviderFactory, DatabaseProviderROFactory,
     HashedPostStateProvider, ProviderResult, StateRootProvider,
@@ -66,13 +66,8 @@ use reth_provider::{
 use reth_revm::{context::Block as _, db::BundleState};
 use reth_storage_overlay::{OverlayManager, OverlayStateProviderFactory};
 
-/// Engine-tree state-root strategy that keeps pre-Unzen destroyed-account storage deletions in the
-/// computed root and the persisted hashed state.
-///
-/// It holds reth's [`DefaultStateRootStrategy`] and forwards every block to it, except pre-Unzen
-/// blocks and blocks the tree config sends to reth's synchronous job: those get
-/// `SynchronousStateRootJob`. Payload builds before Unzen get no shared sparse trie, so they root
-/// through the provider.
+/// Engine-tree state-root strategy that preserves storage deletions on pre-Unzen blocks and the
+/// first Etna block. It also uses provider-backed rooting when reth is in synchronous mode.
 #[derive(Debug)]
 pub struct TaikoStateRootStrategy<P, N: NodePrimitives> {
     /// reth's strategy, used for every block the synchronous override does not cover.
@@ -81,7 +76,7 @@ pub struct TaikoStateRootStrategy<P, N: NodePrimitives> {
     skip_state_root: bool,
     /// Whether the tree config routes blocks to the synchronous state-root job.
     synchronous: bool,
-    /// Chain spec, used to keep the payload builder off the shared sparse trie before Unzen.
+    /// Fork schedule that determines when a block can delete pre-existing storage.
     chain_spec: Arc<TaikoChainSpec>,
     /// Database provider factory the synchronous job reads the parent state from.
     provider: P,
@@ -112,22 +107,30 @@ impl<P, N: NodePrimitives> TaikoStateRootStrategy<P, N> {
         }
     }
 
-    /// Returns whether a block at `timestamp` is rooted by `SynchronousStateRootJob`: when the
-    /// tree runs reth's synchronous mode, and for every pre-Unzen block unless state roots are
-    /// skipped.
-    fn roots_through_provider(&self, timestamp: u64) -> bool {
-        !self.skip_state_root && (self.synchronous || !self.chain_spec.is_unzen_active(timestamp))
+    /// Checks whether the block runs Etna's staking call for the first time on its branch,
+    /// including block 1 when Etna is active at genesis.
+    fn is_first_etna_block(&self, timestamp: u64, parent: &impl AlloyBlockHeader) -> bool {
+        self.chain_spec.is_etna_active(timestamp) &&
+            (parent.number() == 0 || !self.chain_spec.is_etna_active(parent.timestamp()))
     }
 
-    /// Returns whether a payload on a parent with timestamp `parent_timestamp` may take its state
-    /// root from the shared sparse trie: only once Unzen's EIP-6780 semantics leave no pre-existing
-    /// storage to delete.
-    ///
-    /// It keys on the parent rather than the payload attributes: the block is executed and sealed
-    /// with its block-metadata timestamp, which nothing forces to equal the attributes' one, but is
-    /// never below its parent's, so a pre-Unzen block always has a pre-Unzen parent.
-    fn payload_builder_may_share_sparse_trie(&self, parent_timestamp: u64) -> bool {
-        self.chain_spec.is_unzen_active(parent_timestamp)
+    /// Selects provider-backed validation when roots are enabled and the block can delete
+    /// pre-existing storage, or when the tree is in synchronous mode.
+    fn roots_through_provider(&self, timestamp: u64, parent: &impl AlloyBlockHeader) -> bool {
+        !self.skip_state_root &&
+            (self.synchronous ||
+                !self.chain_spec.is_unzen_active(timestamp) ||
+                self.is_first_etna_block(timestamp, parent))
+    }
+
+    /// Allows sharing only from an Unzen-or-later parent and outside the first Etna build.
+    fn payload_builder_may_share_sparse_trie(
+        &self,
+        timestamp: u64,
+        parent: &impl AlloyBlockHeader,
+    ) -> bool {
+        self.chain_spec.is_unzen_active(parent.timestamp()) &&
+            !self.is_first_etna_block(timestamp, parent)
     }
 }
 
@@ -140,11 +143,9 @@ where
     Evm: ConfigureEvm<Primitives = N>,
     DefaultStateRootStrategy: StateRootStrategy<N, P, Evm>,
 {
-    /// Prepares `SynchronousStateRootJob` for pre-Unzen blocks and where reth would prepare its
-    /// synchronous job, and defers to [`DefaultStateRootStrategy`] otherwise.
+    /// Prepares `SynchronousStateRootJob` for pre-Unzen blocks, the first Etna block and reth's
+    /// synchronous mode. Other jobs use [`DefaultStateRootStrategy`].
     ///
-    /// This mirrors the mode selection in `DefaultStateRootStrategy::prepare` at the pinned reth
-    /// rev: skipped, then synchronous when the state-root task is off, then the sparse-trie task.
     /// The job reads the parent state the way the validator does, through an
     /// [`OverlayStateProviderFactory`] over the parent's in-memory ancestors. Re-check both on
     /// every reth bump.
@@ -153,7 +154,7 @@ where
         ctx: StateRootJobContext<'_, N, P, Evm>,
     ) -> ProviderResult<PreparedStateRootJob<N>> {
         let timestamp = ctx.env().evm_env.block_env.timestamp().saturating_to();
-        if !self.roots_through_provider(timestamp) {
+        if !self.roots_through_provider(timestamp, ctx.parent_header().header()) {
             return self.default.prepare(ctx);
         }
         let state_provider_factory = OverlayStateProviderFactory::new(
@@ -164,14 +165,13 @@ where
         Ok(PreparedStateRootJob::new(Box::new(job), None))
     }
 
-    /// Defers to [`DefaultStateRootStrategy`] once Unzen is active at the parent's timestamp.
-    /// Before that it returns `None`, so the builder roots the block through the provider instead
-    /// of accepting a sparse-trie root that keeps a destroyed account's old storage.
+    /// Returns `None` for a pre-Unzen parent or the first Etna block so the builder roots
+    /// through the provider. Otherwise defers to [`DefaultStateRootStrategy`].
     fn prepare_payload_builder(
         &self,
         ctx: PayloadStateRootJobContext<'_, N, P>,
     ) -> ProviderResult<Option<PayloadStateRootHandle>> {
-        if !self.payload_builder_may_share_sparse_trie(ctx.parent_header().timestamp()) {
+        if !self.payload_builder_may_share_sparse_trie(ctx.timestamp(), ctx.parent_header()) {
             return Ok(None);
         }
         self.default.prepare_payload_builder(ctx)
@@ -511,18 +511,21 @@ mod tests {
     fn roots_pre_unzen_blocks_through_the_provider() {
         let task = TreeConfig::default().with_has_enough_parallelism(true);
         let sparse = strategy(&task, unzen_at_10());
-        assert!(sparse.roots_through_provider(9));
-        assert!(!sparse.roots_through_provider(10));
+        let parent = Header { timestamp: 8, ..Default::default() };
+        assert!(sparse.roots_through_provider(9, &parent));
+        assert!(!sparse.roots_through_provider(10, &parent));
         let fallback = strategy(&task.clone().with_state_root_fallback(true), unzen_at_10());
-        assert!(fallback.roots_through_provider(10));
+        assert!(fallback.roots_through_provider(10, &parent));
         let skipped = strategy(&task.with_skip_state_root(true), unzen_at_10());
-        assert!(!skipped.roots_through_provider(9));
+        assert!(!skipped.roots_through_provider(9, &parent));
     }
 
     #[test]
     fn payload_builder_shares_the_sparse_trie_only_from_unzen() {
         let strategy = strategy(&TreeConfig::default(), unzen_at_10());
-        assert!(!strategy.payload_builder_may_share_sparse_trie(9));
-        assert!(strategy.payload_builder_may_share_sparse_trie(10));
+        let pre_unzen = Header { timestamp: 9, ..Default::default() };
+        let unzen = Header { timestamp: 10, ..Default::default() };
+        assert!(!strategy.payload_builder_may_share_sparse_trie(10, &pre_unzen));
+        assert!(strategy.payload_builder_may_share_sparse_trie(11, &unzen));
     }
 }

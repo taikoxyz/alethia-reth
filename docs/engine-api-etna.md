@@ -7,16 +7,15 @@ The Engine API method change is not gated on Etna: it applies to Unzen traffic a
 runs this version (see [Breaking at deploy](#breaking-at-deploy)).
 
 Etna block production and validation follow taiko-mono's
-[`SPEC.md` section 3](https://github.com/taikoxyz/taiko-mono/blob/797a708e57badb02dc4e974dcaf9167232aa2969/packages/protocol/docs/etna/SPEC.md#3-consensus-and-blocks),
-its [section 4](https://github.com/taikoxyz/taiko-mono/blob/797a708e57badb02dc4e974dcaf9167232aa2969/packages/protocol/docs/etna/SPEC.md#4-staking-and-committees)
+[`SPEC.md` section 3](https://github.com/taikoxyz/taiko-mono/blob/e740a4f64ca7d30d7119142cc520184440537470/packages/protocol/docs/etna/SPEC.md#3-consensus-and-blocks),
+its [section 4](https://github.com/taikoxyz/taiko-mono/blob/e740a4f64ca7d30d7119142cc520184440537470/packages/protocol/docs/etna/SPEC.md#4-staking-and-committees)
 on the staking contract that every Etna block calls, its
-[section 11](https://github.com/taikoxyz/taiko-mono/blob/797a708e57badb02dc4e974dcaf9167232aa2969/packages/protocol/docs/etna/SPEC.md#11-parameters)
+[section 11](https://github.com/taikoxyz/taiko-mono/blob/e740a4f64ca7d30d7119142cc520184440537470/packages/protocol/docs/etna/SPEC.md#11-parameters)
 on parameters, its
-[appendix A](https://github.com/taikoxyz/taiko-mono/blob/797a708e57badb02dc4e974dcaf9167232aa2969/packages/protocol/docs/etna/SPEC.md#appendix-a-encodings)
-and its [anchorless design](https://github.com/taikoxyz/taiko-mono/blob/797a708e57badb02dc4e974dcaf9167232aa2969/packages/protocol/docs/etna/ANCHORLESS.md),
-as of `797a708e57badb02dc4e974dcaf9167232aa2969`, the head of docs PR
-[taikoxyz/taiko-mono#22425](https://github.com/taikoxyz/taiko-mono/pull/22425), which is not merged
-yet.
+[appendix A](https://github.com/taikoxyz/taiko-mono/blob/e740a4f64ca7d30d7119142cc520184440537470/packages/protocol/docs/etna/SPEC.md#appendix-a-encodings)
+and its [anchorless design](https://github.com/taikoxyz/taiko-mono/blob/e740a4f64ca7d30d7119142cc520184440537470/packages/protocol/docs/etna/ANCHORLESS.md),
+pinned to `e740a4f64ca7d30d7119142cc520184440537470`, the squash commit for
+[taikoxyz/taiko-mono#22425](https://github.com/taikoxyz/taiko-mono/pull/22425).
 The older proposal-based `Derivation.md` describes the pre-Etna flow. Activation
 prerequisites and open work are listed in the description of
 [taikoxyz/alethia-reth#248](https://github.com/taikoxyz/alethia-reth/pull/248).
@@ -57,8 +56,8 @@ validates their values. It does not fetch L1 data, decode the anchor number, com
 the parent's, check the generation, or recompute `missBitmap`. The Etna client (the taiko-client-rs
 ABCI application) computes `missBitmap` and derives and checks every field under SPEC.md sections
 3.2–3.4, and prover guests authenticate the anchor against L1 headers. The root is the L1 anchor's
-execution state root, not its block hash. `l1Origin` is driver bookkeeping; the Etna client records
-the anchor's number and hash there.
+execution state root, not its block hash. The Etna driver includes the anchor's number and hash in
+the request's `l1Origin` field.
 
 Offsets are zero-based and inclusive: `basefeeSharingPctg` is byte 0, `generation` bytes 1 through
 6, `anchorBlockNumber` bytes 7 through 12, and `missBitmap` bytes 13 through 28 (the Rust range
@@ -68,8 +67,9 @@ in Etna FCUv3 attributes. Both `uint48` fields are big-endian and must fit witho
 `anchorBlockNumber` is the final value after validation and inheritance. `missBitmap` is a
 big-endian `uint128` in which seat s is bit s: seat 0 is the low bit of byte 28, the last byte, and
 seat 127 the high bit of byte 13. Shasta and Unzen headers keep the 7-byte
-`[basefeeSharingPctg | proposalId]` layout. The L2 genesis header keeps a zero root, is exempt from
-the `extraData` and body rules, and performs no EIP-4788 call and no block-start staking call.
+`[basefeeSharingPctg | proposalId]` layout. An Etna-at-genesis chain uses the chain spec's Osaka
+genesis fields with a zero root. The Etna `extraData` layout and block-start processing begin at
+block 1.
 
 ### Block-start staking call
 
@@ -78,8 +78,8 @@ on the chain's `EtnaStaking` proxy once, after the EIP-2935 and then the EIP-478
 the first transaction. The call counts the missed signatures that `missBitmap` reports, applies
 the penalties they reach, releases the seats of bonds that have missed too many blocks in a row,
 and stores the candidate snapshot
-([SPEC.md section 3.2](https://github.com/taikoxyz/taiko-mono/blob/797a708e57badb02dc4e974dcaf9167232aa2969/packages/protocol/docs/etna/SPEC.md#32-block-header)
-and [section 4](https://github.com/taikoxyz/taiko-mono/blob/797a708e57badb02dc4e974dcaf9167232aa2969/packages/protocol/docs/etna/SPEC.md#4-staking-and-committees)).
+([SPEC.md section 3.2](https://github.com/taikoxyz/taiko-mono/blob/e740a4f64ca7d30d7119142cc520184440537470/packages/protocol/docs/etna/SPEC.md#32-block-header)
+and [section 4](https://github.com/taikoxyz/taiko-mono/blob/e740a4f64ca7d30d7119142cc520184440537470/packages/protocol/docs/etna/SPEC.md#4-staking-and-committees)).
 
 - **Caller and calldata.** The caller is the system address
   `0xfffffffffffffffffffffffffffffffffffffffe`. The calldata is 68 bytes: the selector `0xea987592`,
@@ -100,7 +100,7 @@ and [section 4](https://github.com/taikoxyz/taiko-mono/blob/797a708e57badb02dc4e
   touches that address, and SPEC.md's CONS-3.2-13 requires what follows: an empty account there
   (zero nonce and balance, no code), which only a genesis can hold, is removed with its storage
   (EIP-161), and the call changes no other state
-  ([vectors 3.2 13.aa and 13.ab](https://github.com/taikoxyz/taiko-mono/blob/797a708e57badb02dc4e974dcaf9167232aa2969/packages/protocol/docs/etna/rules/vectors/3.2.md#cons-32-13)).
+  ([vectors 3.2 13.aa and 13.ab](https://github.com/taikoxyz/taiko-mono/blob/e740a4f64ca7d30d7119142cc520184440537470/packages/protocol/docs/etna/rules/vectors/3.2.md#cons-32-13)).
 - **Node faults.** A fault of the node's own storage or environment during the call, such as a
   failed database read, is not a failure of the call. Execution stops with an internal error, and
   the node answers neither `VALID` nor `INVALID` on that basis ([error contract](#error-contract)).
@@ -111,7 +111,7 @@ and [section 4](https://github.com/taikoxyz/taiko-mono/blob/797a708e57badb02dc4e
   block executor's pre-execution step, which makes it once even when that step runs twice.
   Pre-Etna blocks and the L2 genesis make no call.
 
-[SPEC.md section 11](https://github.com/taikoxyz/taiko-mono/blob/797a708e57badb02dc4e974dcaf9167232aa2969/packages/protocol/docs/etna/SPEC.md#11-parameters)
+[SPEC.md section 11](https://github.com/taikoxyz/taiko-mono/blob/e740a4f64ca7d30d7119142cc520184440537470/packages/protocol/docs/etna/SPEC.md#11-parameters)
 requires the proxy address to be built in for the L2 chain id and to equal the `staking` address
 that the config hash commits. The EL reads it from neither L1 nor the genesis. The spec gives no
 formula: the `getConstantAddress` rule below is this version's, and follows the convention
@@ -133,7 +133,7 @@ release that schedules Etna on either builds that chain's address in. Drivers re
 
 This version makes the call and requires the 29-byte layout in every Etna block, which is ruleset 0
 of
-[SPEC.md section 10.1](https://github.com/taikoxyz/taiko-mono/blob/797a708e57badb02dc4e974dcaf9167232aa2969/packages/protocol/docs/etna/SPEC.md#101-protocol-upgrades).
+[SPEC.md section 10.1](https://github.com/taikoxyz/taiko-mono/blob/e740a4f64ca7d30d7119142cc520184440537470/packages/protocol/docs/etna/SPEC.md#101-protocol-upgrades).
 The EL does not read the rules schedule, so a later ruleset that changes the call or the layout
 needs its own way for the EL to select its blocks.
 
@@ -183,12 +183,12 @@ settles that a spawn opcode that hands its call or create to frame dispatch is c
 estimate even when the dispatch then fails (call depth, balance, nonce or address collision);
 alethia-reth meters it that way.
 
-Standalone Etna simulations (`eth_call`, `eth_estimateGas`, `debug_traceCall` and similar calls, and
-the replays behind transaction and block traces) charge each transaction's intrinsic zk gas, and
-every run or replayed transaction starts from the full block zk-gas budget. `eth_simulateV1` runs
-through the block executor instead, with one cumulative budget per simulated block. An over-limit
-run answers JSON-RPC `-32603` with the message `Revm error: zk gas limit exceeded`. System calls
-have no transaction intrinsic charge, and pre-Etna RPC accounting stays unchanged.
+Standalone Etna simulations such as `eth_call`, `eth_estimateGas` and `debug_traceCall` charge
+intrinsic zk gas and start each run with the full block budget. An over-limit standalone run
+answers JSON-RPC `-32603` with the message `Revm error: zk gas limit exceeded`. Transaction and block
+trace replay and `eth_simulateV1` run through the block executor, with one cumulative zk-gas budget
+per block that includes the intrinsic charge for each transaction. System calls have no
+transaction intrinsic charge. Pre-Etna RPC accounting stays unchanged.
 
 ## Engine API methods
 
@@ -208,10 +208,10 @@ only while the unchanged upstream payload store retains it. That store caches on
 resolved successful payload, so once another build succeeds, an earlier ID answers `-38001`.
 
 A `null`-attribute FCU performs normal forkchoice validation and returns no payload ID. Non-`VALID`
-FCU results are returned as statuses without publishing L1-origin or proposal metadata, so drivers
-must distinguish payload statuses from JSON-RPC errors; the [error contract](#error-contract) lists
-each code. All three methods use the JWT-authenticated endpoint, and the advertised capabilities are
-exactly these three.
+FCU results return their payload status. The [error contract](#error-contract) lists the JSON-RPC
+errors. Successful Unzen builds publish L1-origin and proposal metadata. Etna builds, including
+forced-inclusion singleton trials, leave those tables untouched. All three methods use the
+JWT-authenticated endpoint, and the advertised capabilities are exactly these three.
 
 ### Breaking at deploy
 
@@ -326,8 +326,9 @@ The existing `blockMetadata.txList` selects the build mode: present (including a
 means a given-list build; absent means a pool build. A given list uses Ethereum's block-body
 encoding: an RLP list whose items are a legacy transaction's bare RLP list or a typed transaction's
 EIP-2718 bytes as an RLP byte string. This differs from the byte-string form the
-[byte limit](#byte-limit) counts. An Etna `txList` that does not decode answers `-32602`; before
-Etna it builds an empty block.
+[byte limit](#byte-limit) counts. Etna requires exactly one complete RLP list. Malformed lists and
+trailing bytes return `-32602`. Before Etna, undecodable lists build an empty block and bytes after
+the decoded list are ignored.
 
 ### Build modes
 
@@ -346,11 +347,14 @@ receipt, or fee behind. An ordinary EVM revert or out-of-gas is included and cha
   A given-list build of `[tx]` therefore returns either a block holding `tx` or an empty block,
   never an error for a transaction-level reason; only failures unrelated to the transactions, such
   as a state read error, fail the build. The prover's candidate helper (`execute_derived_block`)
-  applies the same rules.
+  applies the transaction execution filters. Only the Engine API build tracks the
+  `maxBlockBytes` budget.
 - **Pool.** The builder selects from its own transaction pool by effective tip, within the gas,
   zk-gas, and byte budgets left. As build policy, not a consensus rule, a pool transaction that
   exceeds the zk-gas limit is discarded together with its sender's later nonces and selection
-  continues with other senders.
+  continues with other senders. Once the canonical head reaches Etna, the pool removes transactions
+  that exceed the single-transaction byte budget under the 124,000-byte block limit and refuses
+  further admissions above that budget without a peer reputation penalty.
 
 #### Driver-owned forced inclusion
 
@@ -389,6 +393,13 @@ enforces the actual gas and zk-gas limits. Etna builds also enforce `maxBlockByt
 proxy address ([address table](#block-start-staking-call)), or `null` on a chain without one. It
 reads the block executor's chain spec, so it names the address that every block-start call
 targets. The driver compares it with the `staking` address that its config hash commits.
+
+## Geth port checklist
+
+- Use the 4-second EIP-4396 target from the first Etna block, with the target selected by the
+  child header's timestamp.
+- Apply the Etna pool admission and fork-transition eviction rules without penalizing peers for
+  transactions that exceed the Etna byte budget.
 
 ## Devnet activation override
 

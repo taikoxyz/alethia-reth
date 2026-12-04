@@ -1,5 +1,7 @@
 //! Transaction pool that refuses transactions no Etna block can carry.
 use std::{
+    error::Error,
+    fmt::{self, Display},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -17,8 +19,9 @@ use reth::{
     transaction_pool::{
         CoinbaseTipOrdering, EthPooledTransaction, EthTransactionValidator, Pool, PoolTransaction,
         TransactionOrigin, TransactionPool, TransactionValidationOutcome,
-        TransactionValidationTaskExecutor, TransactionValidator, blobstore::DiskFileBlobStore,
-        error::InvalidPoolTransactionError,
+        TransactionValidationTaskExecutor, TransactionValidator,
+        blobstore::DiskFileBlobStore,
+        error::{InvalidPoolTransactionError, PoolTransactionError},
     },
 };
 use reth_ethereum::EthPrimitives;
@@ -152,6 +155,36 @@ async fn remove_oversized_at_etna<Pool: TransactionPool>(
     }
 }
 
+/// An otherwise valid transaction can exceed the byte budget available in an Etna block.
+#[derive(Debug)]
+struct EtnaTxSizeExceeded {
+    /// Transaction length in bytes, including its RLP byte-string framing.
+    size: u64,
+    /// Maximum framed transaction length the Etna pool accepts, in bytes.
+    limit: u64,
+}
+
+impl Display for EtnaTxSizeExceeded {
+    /// Reports the framed transaction size and the Etna pool limit in bytes.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "oversized data: transaction size {}, limit {}", self.size, self.limit)
+    }
+}
+
+impl Error for EtnaTxSizeExceeded {}
+
+impl PoolTransactionError for EtnaTxSizeExceeded {
+    /// Keeps the rejection local so peers with different pool rules are not penalized.
+    fn is_bad_transaction(&self) -> bool {
+        false
+    }
+
+    /// Exposes the concrete error for downcasting.
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 /// Pool validator that, once the head block is an Etna block, refuses every transaction whose
 /// [`etna_tx_length`](alethia_reth_primitives::etna::etna_tx_length) exceeds
 /// [`etna_max_tx_length`], which no Etna block can carry, and otherwise defers to `inner`.
@@ -187,10 +220,12 @@ impl<V> EtnaTxSizeValidator<V> {
         if !self.chain_spec.is_etna_active(self.head_timestamp.load(Ordering::Relaxed)) {
             return None;
         }
-        let size = etna_tx_length_of_encoding(transaction.encoded_length());
-        (size as u64 > self.max_tx_length).then(|| InvalidPoolTransactionError::OversizedData {
-            size,
-            limit: self.max_tx_length as usize,
+        let size = etna_tx_length_of_encoding(transaction.encoded_length()) as u64;
+        (size > self.max_tx_length).then(|| {
+            InvalidPoolTransactionError::Other(Box::new(EtnaTxSizeExceeded {
+                size,
+                limit: self.max_tx_length,
+            }))
         })
     }
 }

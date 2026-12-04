@@ -206,6 +206,69 @@ fn devnet_etna_genesis_serves_preselection_and_pending_simulation() -> eyre::Res
 }
 
 #[test]
+fn first_etna_build_clears_empty_staking_account_with_sparse_trie_enabled() -> eyre::Result<()> {
+    run_live_test(async {
+        use alethia_reth_chainspec::spec::TaikoExecutorSpec;
+        use alloy_genesis::GenesisAccount;
+        use alloy_primitives::U256;
+        use reth_chainspec::ChainSpec;
+        use reth_node_api::TreeConfig;
+        use reth_storage_api::{AccountReader, StateProvider, StateProviderFactory};
+
+        let mut spec = fixture_chain_spec();
+        let staking = spec.etna_staking_address().unwrap();
+        let inner = &mut std::sync::Arc::get_mut(&mut spec).unwrap().inner;
+        let mut genesis = inner.genesis.clone();
+        let slot = B256::with_last_byte(1);
+        genesis.alloc.insert(
+            staking,
+            GenesisAccount {
+                storage: Some([(slot, B256::with_last_byte(7))].into()),
+                ..Default::default()
+            },
+        );
+        let paris = inner.paris_block_and_final_difficulty;
+        *inner = ChainSpec::builder()
+            .chain(inner.chain)
+            .genesis(genesis)
+            .with_forks(inner.hardforks.clone())
+            .build();
+        inner.paris_block_and_final_difficulty = paris;
+
+        let tree = TreeConfig::default().with_has_enough_parallelism(true);
+        let shared = launch_test_node_with(
+            spec.clone(),
+            tree.clone().with_share_sparse_trie_with_payload_builder(true),
+        )
+        .await?;
+        let serial = launch_test_node_with(spec.clone(), tree).await?;
+        let shared_rpc = shared.auth_server_handle().http_client();
+        let serial_rpc = serial.auth_server_handle().http_client();
+        let genesis = spec.genesis_hash();
+        let initial = serial.provider.latest()?;
+        assert_eq!(initial.storage(staking, slot)?, Some(U256::from(7)));
+
+        // Prime the sparse trie with an Unzen parent that still holds the genesis storage.
+        let parent =
+            build(&serial_rpc, spec.clone(), spec.genesis_header(), fixture_attributes(99)).await?;
+        for rpc in [&shared_rpc, &serial_rpc] {
+            canonicalize(rpc, genesis, &parent).await?;
+        }
+        let attrs = fixture_attributes(100);
+        let expected =
+            build(&serial_rpc, spec.clone(), parent.block.header(), attrs.clone()).await?;
+        let actual = build(&shared_rpc, spec, parent.block.header(), attrs).await?;
+        assert_eq!(actual.block.state_root, expected.block.state_root);
+
+        canonicalize(&shared_rpc, genesis, &actual).await?;
+        let state = shared.provider.latest()?;
+        assert!(state.basic_account(&staking)?.is_none());
+        assert!(state.storage(staking, slot)?.is_none_or(|value| value.is_zero()));
+        Ok(())
+    })
+}
+
+#[test]
 fn etna_given_list_preserves_driver_order_and_obeys_the_byte_limit() -> eyre::Result<()> {
     run_live_test(async {
         use alethia_reth_primitives::etna::execution_block_length;
@@ -296,8 +359,8 @@ fn etna_pool_refuses_and_drops_transactions_no_etna_block_can_carry() -> eyre::R
             .to_vec();
         let results = node.pool.add_transactions(TransactionOrigin::External, batch).await;
         assert_eq!(results[0].as_ref().unwrap().hash, *fitting.tx_hash());
-        let refused = results[1].as_ref().unwrap_err().to_string();
-        assert!(refused.contains("oversized data"), "{refused}");
+        let refused = results[1].as_ref().unwrap_err();
+        assert!(!refused.is_bad_transaction(), "must not penalize the sending peer: {refused}");
         assert_eq!(results[2].as_ref().unwrap().hash, *small.tx_hash());
         assert!(!node.pool.contains(oversized.tx_hash()));
         Ok(())

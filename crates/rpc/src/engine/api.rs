@@ -222,9 +222,11 @@ where
     Validator: EngineApiValidator<EngineT>,
     ChainSpec: EthereumHardforks + Send + Sync + 'static,
 {
-    /// Updates fork choice and, when attributes start a build, atomically persists its L1
-    /// origin. Null attributes still reach normal forkchoice validation, and non-VALID outcomes
-    /// return their status without publishing origin or proposal metadata.
+    /// Updates fork choice and waits for a successful build when attributes are present. Unzen
+    /// builds persist their L1 origin atomically. Etna builds are candidates, including singleton
+    /// trials, and leave the origin and proposal tables untouched.
+    ///
+    /// Null attributes and non-VALID outcomes return the upstream forkchoice status.
     ///
     /// A failed Etna build is answered `-38100 "cannot build on parent"` when the head's state,
     /// the build's parent, is pruned; every other failed build keeps reth's error.
@@ -291,10 +293,12 @@ where
                 Err(error) => return Err(error.into()),
             };
 
-            stored_l1_origin.l2_block_hash = built_payload.block().hash_slow();
+            if !is_etna_build {
+                stored_l1_origin.l2_block_hash = built_payload.block().hash_slow();
 
-            self.persist_l1_origin(stored_l1_origin, is_preconf_block, batch_id)
-                .map_err(|e: EngineApiError| ErrorObjectOwned::from(e))?;
+                self.persist_l1_origin(stored_l1_origin, is_preconf_block, batch_id)
+                    .map_err(|e: EngineApiError| ErrorObjectOwned::from(e))?;
+            }
         }
 
         Ok(status)
@@ -655,7 +659,8 @@ mod tests {
         for timestamp in [49, 99, 100] {
             for preconf in [false, true] {
                 let (module, provider, jobs) = rpc_fixture();
-                let attrs = fcu_attributes(timestamp, preconf);
+                let mut attrs = fcu_attributes(timestamp, preconf);
+                attrs.l1_origin.is_forced_inclusion = timestamp == 100 && !preconf;
                 let response = rpc_call(
                     &module,
                     "engine_forkchoiceUpdatedV3",
@@ -672,14 +677,15 @@ mod tests {
                 assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), usize::from(valid));
                 let db = provider.provider().unwrap();
                 let origin = db.tx_ref().get::<StoredL1OriginTable>(timestamp).unwrap();
-                assert_eq!(origin.is_some(), valid);
+                let legacy_build = valid && timestamp < 100;
+                assert_eq!(origin.is_some(), legacy_build);
                 if let Some(origin) = origin {
                     assert_eq!(origin.block_id, U256::from(timestamp));
                     assert!(!origin.l2_block_hash.is_zero());
                 }
                 assert_eq!(
                     db.tx_ref().get::<StoredL1HeadOriginTable>(STORED_L1_HEAD_ORIGIN_KEY).unwrap(),
-                    (valid && !preconf).then_some(timestamp)
+                    (legacy_build && !preconf).then_some(timestamp)
                 );
                 let proposal_id = decode_shasta_proposal_id(
                     fcu_attributes(timestamp, preconf).block_metadata.extra_data.as_ref(),
@@ -688,7 +694,7 @@ mod tests {
                 // Etna (100) bytes 1..6 are the generation, which never indexes a proposal.
                 assert_eq!(
                     db.tx_ref().get::<BatchToLastBlock>(proposal_id).unwrap(),
-                    (valid && !preconf && timestamp < 100).then_some(timestamp)
+                    (legacy_build && !preconf).then_some(timestamp)
                 );
             }
         }

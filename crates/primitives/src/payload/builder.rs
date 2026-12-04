@@ -117,7 +117,7 @@ impl TaikoPayloadBuilderAttributes {
     /// Every job requires `blockMetadata.timestamp` to equal the attributes' timestamp. Etna jobs
     /// also require a non-zero beacon root, 29-byte extraData with a base-fee share of
     /// [`ETNA_BASEFEE_SHARING_PCTG`], empty withdrawals, no anchor transaction, a `maxBlockBytes`
-    /// of at least [`ETNA_MIN_MAX_BLOCK_BYTES`] and a given `txList`, if any, that decodes;
+    /// of at least [`ETNA_MIN_MAX_BLOCK_BYTES`] and a given `txList`, if any, that decodes in full;
     /// pre-Etna jobs reject `maxBlockBytes` and a non-zero root, and build an empty block from a
     /// `txList` that does not decode.
     pub fn try_new_for_fork(
@@ -208,7 +208,12 @@ impl TaikoPayloadBuilderAttributes {
                 // consensus app, and an empty Etna build is the evidence that lets a
                 // forced-inclusion transaction be skipped, so a list that cannot be decoded is an
                 // invalid parameter there instead.
-                let txs = match decode_recovered_transactions(tx_list_bytes) {
+                let decoded = if is_etna_active {
+                    alloy_rlp::decode_exact(tx_list_bytes)
+                } else {
+                    decode_transactions(tx_list_bytes)
+                };
+                let txs = match decoded.map(recover_transactions) {
                     Ok(txs) => txs,
                     Err(_) if is_etna_active => {
                         return Err(alloy_rlp::Error::Custom(
@@ -370,8 +375,12 @@ fn decode_transactions(bytes: &[u8]) -> Result<Vec<TransactionSigned>, alloy_rlp
 pub fn decode_recovered_transactions(
     bytes: &[u8],
 ) -> Result<Vec<Recovered<TransactionSigned>>, alloy_rlp::Error> {
-    Ok(decode_transactions(bytes)?
-        .into_iter()
+    decode_transactions(bytes).map(recover_transactions)
+}
+
+/// Recovers signers from a decoded transaction list, dropping transactions with invalid signatures.
+fn recover_transactions(txs: Vec<TransactionSigned>) -> Vec<Recovered<TransactionSigned>> {
+    txs.into_iter()
         .filter_map(|tx| match tx.try_into_recovered() {
             Ok(recovered) => Some(recovered),
             Err(e) => {
@@ -379,7 +388,7 @@ pub fn decode_recovered_transactions(
                 None
             }
         })
-        .collect())
+        .collect()
 }
 
 #[cfg(all(test, feature = "net"))]
@@ -554,6 +563,21 @@ mod test {
         // Pinned against an independent sha256 computation of the preimage and the
         // `0x01 ‖ u64_be(maxBlockBytes)` term.
         assert_eq!(max, PayloadId::new([0x02, 0x55, 0xec, 0x00, 0x30, 0x16, 0xd0, 0xe4]));
+    }
+
+    #[test]
+    fn etna_tx_list_rejects_trailing_bytes() {
+        let trailing = Bytes::from_static(&[0xc0, 0x80]);
+        let mut etna = etna_attrs(Some(124_000));
+        etna.block_metadata.tx_list = Some(trailing.clone());
+        let err = TaikoPayloadBuilderAttributes::try_new_for_fork(B256::ZERO, etna, true)
+            .expect_err("Etna requires exactly one complete RLP list");
+        assert!(err.to_string().contains("txList"), "{err}");
+
+        let legacy = create_payload_attrs(1000, Some(trailing), 1);
+        let attrs = TaikoPayloadBuilderAttributes::try_new_for_fork(B256::ZERO, legacy, false)
+            .expect("the legacy decoder accepts trailing bytes");
+        assert_eq!(attrs.transactions.as_deref(), Some([].as_slice()));
     }
 
     #[test]

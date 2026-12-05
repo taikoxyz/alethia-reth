@@ -4,7 +4,6 @@ use alethia_reth_chainspec::{
 };
 use alethia_reth_node::TaikoNode;
 use alethia_reth_primitives::{
-    EtnaExtraData,
     addresses::etna_staking_address,
     etna::ETNA_SYSTEM_CALLER,
     payload::attributes::{RpcL1Origin, TaikoBlockMetadata, TaikoPayloadAttributes},
@@ -205,7 +204,7 @@ pub fn fixture_attributes(timestamp: u64) -> TaikoPayloadAttributes {
             // Etna targets carry the full base-fee share, generation 0, L1 anchor block 1 and an
             // empty miss bitmap.
             extra_data: if timestamp >= 100 {
-                Bytes::copy_from_slice(&EtnaExtraData::new(0, 1, 0).unwrap().encode())
+                etna_extra_data(0, 0)
             } else {
                 Bytes::from_static(&[0; 7])
             },
@@ -232,10 +231,20 @@ pub fn with_extra(
     generation: u64,
     miss_bitmap: u128,
 ) -> TaikoPayloadAttributes {
-    let extra_data =
-        EtnaExtraData::new(generation, 1, miss_bitmap).expect("generation fits 48 bits");
-    attrs.block_metadata.extra_data = Bytes::copy_from_slice(&extra_data.encode());
+    attrs.block_metadata.extra_data = etna_extra_data(generation, miss_bitmap);
     attrs
+}
+
+/// Returns the 29-byte Etna `extraData` with byte 0 = 100, `generation`, L1 anchor block 1 and
+/// `miss_bitmap`, all big-endian.
+fn etna_extra_data(generation: u64, miss_bitmap: u128) -> Bytes {
+    assert!(generation < 1 << 48, "generation {generation} does not fit 48 bits");
+    let mut extra_data = [0u8; 29];
+    extra_data[0] = 100;
+    extra_data[1..7].copy_from_slice(&generation.to_be_bytes()[2..]);
+    extra_data[12] = 1;
+    extra_data[13..].copy_from_slice(&miss_bitmap.to_be_bytes());
+    Bytes::copy_from_slice(&extra_data)
 }
 
 /// What the staking mock of [`fixture_staking_alloc`] has recorded at the node's latest block:

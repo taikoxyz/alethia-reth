@@ -147,8 +147,8 @@ pub fn validate_etna_extra_data(
 ///
 /// Nothing else is checked: `generation`, `anchorBlockNumber` and `missBitmap` may hold any value.
 /// `block_number` only labels the returned error. Header validation and
-/// [`crate::extra_data::EtnaExtraData::decode`] share this check, so they accept the same bytes.
-pub(crate) fn check_etna_extra_data_layout(
+/// [`etna_block_start_calldata`] share this check, so they accept the same bytes.
+fn check_etna_extra_data_layout(
     block_number: u64,
     extra_data: &[u8],
 ) -> Result<(), InvalidEtnaExtraData> {
@@ -160,6 +160,24 @@ pub(crate) fn check_etna_extra_data_layout(
         return Err(InvalidEtnaExtraData::BasefeeSharingPctg { block_number, pctg });
     }
     Ok(())
+}
+
+/// Returns the calldata of a non-genesis Etna block's
+/// `onBlockStart(uint48 generation, uint128 missBitmap)` call, built from the block's own
+/// `extraData`: [`ETNA_BLOCK_START_SELECTOR`], then `generation` (bytes 1..7) and `missBitmap`
+/// (bytes 13..29), each as one 32-byte big-endian ABI word with zero high bits.
+/// `anchorBlockNumber` (bytes 7..13) is not an argument.
+///
+/// Returns `None` unless `extra_data` passes the layout check header validation applies. The
+/// field values are passed on unchecked.
+pub fn etna_block_start_calldata(extra_data: &[u8]) -> Option<[u8; ETNA_BLOCK_START_CALLDATA_LEN]> {
+    // The block number only labels the error, which is discarded.
+    check_etna_extra_data_layout(0, extra_data).ok()?;
+    let mut calldata = [0u8; ETNA_BLOCK_START_CALLDATA_LEN];
+    calldata[..4].copy_from_slice(&ETNA_BLOCK_START_SELECTOR);
+    calldata[30..36].copy_from_slice(&extra_data[1..7]);
+    calldata[52..].copy_from_slice(&extra_data[13..]);
+    Some(calldata)
 }
 
 /// Returns the executionBlock length, `rlp([header, [tx…]])` including its outer list header, or
@@ -242,12 +260,13 @@ pub fn execution_block_length(header: &Header, transactions: &[TransactionSigned
 #[cfg(test)]
 mod tests {
     use super::{
-        ETNA_MIN_MAX_BLOCK_BYTES, InvalidEtnaExtraData, checked_execution_block_len,
-        etna_tx_length, execution_block_len, execution_block_length, max_txs_payload_len,
-        validate_etna_extra_data, validate_etna_root,
+        ETNA_BLOCK_START_SELECTOR, ETNA_MIN_MAX_BLOCK_BYTES, InvalidEtnaExtraData,
+        checked_execution_block_len, etna_block_start_calldata, etna_tx_length,
+        execution_block_len, execution_block_length, max_txs_payload_len, validate_etna_extra_data,
+        validate_etna_root,
     };
     use alloy_consensus::{Header, Signed, TxEip1559, TxLegacy};
-    use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256};
+    use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, hex, keccak256};
     use alloy_rlp::Encodable;
     use reth_ethereum_primitives::TransactionSigned;
     use reth_primitives_traits::SignedTransaction;
@@ -455,5 +474,60 @@ mod tests {
                 Err(InvalidEtnaExtraData::BasefeeSharingPctg { block_number: 1, pctg })
             );
         }
+    }
+
+    #[test]
+    fn block_start_calldata_is_the_abi_encoding_of_generation_and_miss_bitmap() {
+        // `cast calldata "onBlockStart(uint48,uint128)" 1 5`.
+        let extra_data = hex!(
+            "64" "000000000001" "000000000000" "00000000000000000000000000000005"
+        );
+        let calldata = etna_block_start_calldata(&extra_data).unwrap();
+        assert_eq!(
+            calldata,
+            hex!(
+                "ea987592"
+                "0000000000000000000000000000000000000000000000000000000000000001"
+                "0000000000000000000000000000000000000000000000000000000000000005"
+            )
+        );
+        assert_eq!(calldata.len(), 68);
+        assert_eq!(ETNA_BLOCK_START_SELECTOR, keccak256("onBlockStart(uint48,uint128)")[..4]);
+        // No byte reordering of the bitmap: byte 28 (seats 0 and 2) is the last calldata byte.
+        assert_eq!(calldata[67], 0x05);
+
+        // The generation word comes first, then the missBitmap word, each with zero high bits.
+        let widest = hex!(
+            "64" "ffffffffffff" "000000000007" "ffffffffffffffffffffffffffffffff"
+        );
+        let calldata = etna_block_start_calldata(&widest).unwrap();
+        assert!(calldata[4..30].iter().all(|byte| *byte == 0));
+        assert!(calldata[30..36].iter().all(|byte| *byte == 0xff));
+        assert!(calldata[36..52].iter().all(|byte| *byte == 0));
+        assert!(calldata[52..68].iter().all(|byte| *byte == 0xff));
+
+        // Seat 127, the high bit of byte 13, is the high bit of the bitmap word's first byte.
+        let mut seat_127 = [0u8; 29];
+        seat_127[0] = 100;
+        seat_127[13] = 0x80;
+        let calldata = etna_block_start_calldata(&seat_127).unwrap();
+        assert_eq!(calldata[52], 0x80);
+        assert!(calldata[53..].iter().all(|byte| *byte == 0));
+
+        // The anchor number (bytes 7..13) is not an argument of the call.
+        let mut other_anchor = extra_data;
+        other_anchor[7..13].copy_from_slice(&[0xff; 6]);
+        assert_eq!(
+            etna_block_start_calldata(&other_anchor),
+            etna_block_start_calldata(&extra_data)
+        );
+
+        // Only the layout header validation accepts gives calldata.
+        for len in [28, 30] {
+            assert_eq!(etna_block_start_calldata(&vec![100; len]), None, "{len} bytes");
+        }
+        let mut wrong_pctg = extra_data;
+        wrong_pctg[0] = 99;
+        assert_eq!(etna_block_start_calldata(&wrong_pctg), None);
     }
 }

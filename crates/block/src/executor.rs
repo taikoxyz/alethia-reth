@@ -33,9 +33,10 @@ use alethia_reth_evm::{
     zk_gas::{adapter::ZK_GAS_LIMIT_ERR, meter::ZkGasOutcome},
 };
 use alethia_reth_primitives::{
-    EtnaExtraData, decode_shasta_basefee_sharing_pctg,
+    decode_shasta_basefee_sharing_pctg,
     etna::{
-        ETNA_BLOCK_START_CALL_GAS, ETNA_SYSTEM_CALLER, validate_etna_extra_data, validate_etna_root,
+        ETNA_BLOCK_START_CALL_GAS, ETNA_SYSTEM_CALLER, etna_block_start_calldata,
+        validate_etna_extra_data, validate_etna_root,
     },
 };
 
@@ -441,7 +442,7 @@ where
     /// pre-execution validation rules out before this call.
     fn apply_etna_block_start_call(&mut self) -> Result<(), BlockExecutionError> {
         let block_number: u64 = self.evm.block().number().to();
-        let Some(extra_data) = EtnaExtraData::decode(&self.ctx.extra_data) else {
+        let Some(calldata) = etna_block_start_calldata(&self.ctx.extra_data) else {
             return Err(BlockExecutionError::msg(format!(
                 "Etna block {block_number} reached the block-start call with undecodable extraData"
             )));
@@ -458,7 +459,7 @@ where
             .transact_unmetered_system_call(
                 ETNA_SYSTEM_CALLER,
                 staking,
-                Bytes::copy_from_slice(&extra_data.on_block_start_calldata()),
+                Bytes::copy_from_slice(&calldata),
                 ETNA_BLOCK_START_CALL_GAS,
             )
             .map_err(|e| {
@@ -815,7 +816,7 @@ mod test {
     use alloy_consensus::{Signed, TxLegacy, transaction::Recovered};
     use alloy_eips::{eip2935::HISTORY_STORAGE_ADDRESS, eip4788::BEACON_ROOTS_ADDRESS};
     use alloy_evm::{EvmEnv, EvmFactory};
-    use alloy_primitives::{Address, B256, Bytes, ChainId, Signature, TxKind, U64, U256};
+    use alloy_primitives::{Address, B256, Bytes, ChainId, Signature, TxKind, U64, U256, hex};
     use reth_ethereum_primitives::{Receipt, TransactionSigned};
     use reth_evm::{ConfigureEvm, block::BlockExecutor};
     use reth_evm_ethereum::RethReceiptBuilder;
@@ -1006,8 +1007,10 @@ mod test {
         );
         let mut ctx = etna_execution_ctx(BLOCK_START_ROOT);
         ctx.parent_hash = parent_hash;
-        ctx.extra_data =
-            Bytes::copy_from_slice(&EtnaExtraData::new(1, 258, 5).expect("fields fit").encode());
+        // generation 1, anchorBlockNumber 258, missBitmap 5.
+        ctx.extra_data = Bytes::copy_from_slice(&hex!(
+            "64" "000000000001" "000000000102" "00000000000000000000000000000005"
+        ));
 
         let (mut state, _, _) = run_etna_block(db, ctx, &[]);
 

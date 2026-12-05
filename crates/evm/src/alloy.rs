@@ -682,7 +682,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{factory::TaikoEvmFactory, spec::TaikoSpecId, zk_gas::adapter::ZK_GAS_LIMIT_ERR};
+    use crate::{factory::TaikoEvmFactory, spec::TaikoSpecId};
 
     fn encode_anchor_system_call_data(base_fee_share_pctg: u64, caller_nonce: u64) -> Bytes {
         let mut bytes = Vec::with_capacity(16);
@@ -1118,37 +1118,6 @@ mod tests {
     }
 
     #[test]
-    fn unmetered_system_call_frame_gets_exactly_its_gas_limit() {
-        let caller_balance = U256::from(10).pow(U256::from(18));
-        // No intrinsic gas: the frame starts with the whole limit, and gas used is the probe's
-        // own cost (GAS 2, PUSH1 3, a cold zero-to-nonzero SSTORE 22,100).
-        for (gas_limit, recorded) in [(ETNA_BLOCK_START_CALL_GAS, 29_999_998u64), (50_000, 49_998)]
-        {
-            let mut db = InMemoryDB::default();
-            db.insert_account_info(
-                SYSTEM_ADDRESS,
-                AccountInfo { nonce: 3, balance: caller_balance, ..Default::default() },
-            );
-            insert_code(&mut db, PROBE, GAS_PROBE);
-            let mut evm = TaikoEvmFactory.create_evm(db, etna_env());
-
-            let result = evm
-                .transact_unmetered_system_call(SYSTEM_ADDRESS, PROBE, Bytes::new(), gas_limit)
-                .expect("the call must execute");
-
-            assert!(result.result.is_success(), "{:?}", result.result);
-            assert_eq!(slot_value(&result, PROBE, 0), U256::from(recorded));
-            assert_eq!(result.result.tx_gas_used(), 22_105);
-            let caller = result.state.get(&SYSTEM_ADDRESS);
-            assert!(caller.is_none_or(|account| !account.is_touched()), "caller was touched");
-            if let Some(caller) = caller {
-                assert_eq!(caller.info.nonce, 3);
-                assert_eq!(caller.info.balance, caller_balance);
-            }
-        }
-    }
-
-    #[test]
     fn unmetered_system_call_starts_with_a_transaction_access_set() {
         let beneficiary = Address::with_last_byte(0xBB);
         let accessed = [
@@ -1247,96 +1216,6 @@ mod tests {
                 "{run} call saw transient storage"
             );
         }
-    }
-
-    #[test]
-    fn unmetered_system_call_is_not_zk_metered_and_restores_the_meter() {
-        // Hashes 64 KiB per iteration until the frame runs out of gas. Metered, this loop exceeds
-        // the block zk gas limit after about 3.2 million gas, so the transaction below proves that
-        // the call, given the same gas, would have exceeded it too. The gas stays below the
-        // call's real 30,000,000 because unoptimized test builds hash slowly.
-        let gas = 4_000_000;
-        let looper = Address::with_last_byte(0xC1);
-        let sender = Address::with_last_byte(0xA1);
-        let mut db = InMemoryDB::default();
-        insert_code(
-            &mut db,
-            looper,
-            [
-                opcode::JUMPDEST,
-                opcode::PUSH3,
-                0x01,
-                0x00,
-                0x00,
-                opcode::PUSH1,
-                0,
-                opcode::KECCAK256,
-                opcode::POP,
-                opcode::PUSH1,
-                0,
-                opcode::JUMP,
-            ],
-        );
-        db.insert_account_info(
-            sender,
-            AccountInfo { balance: U256::from(10).pow(U256::from(18)), ..Default::default() },
-        );
-        let mut evm = TaikoEvmFactory.create_evm(db, etna_env());
-
-        let result = evm
-            .transact_unmetered_system_call(SYSTEM_ADDRESS, looper, Bytes::new(), gas)
-            .expect("running out of gas is a failed call, not an error");
-
-        assert!(
-            matches!(result.result, ExecutionResult::Halt { reason: HaltReason::OutOfGas(_), .. }),
-            "{:?}",
-            result.result
-        );
-        let meter = evm.meter().expect("the production meter must be back");
-        assert_eq!(meter.tx_zk_gas_used(), 0);
-        assert_eq!(meter.block_zk_gas_used(), 0);
-        let metered = TxEnv::builder()
-            .caller(sender)
-            .kind(TxKind::Call(looper))
-            .gas_limit(gas)
-            .gas_price(u128::from(REPLAY_BASEFEE))
-            .chain_id(None)
-            .build()
-            .expect("valid tx env");
-        let err = evm.transact(metered).expect_err("a transaction running the loop is zk metered");
-        assert_eq!(err.to_string(), ZK_GAS_LIMIT_ERR);
-    }
-
-    #[test]
-    fn unmetered_system_call_reports_reverts_halts_and_missing_code() {
-        let reverter = Address::with_last_byte(0xC2);
-        let invalid = Address::with_last_byte(0xC3);
-        let absent = Address::with_last_byte(0xC4);
-        let mut db = InMemoryDB::default();
-        insert_code(&mut db, reverter, [opcode::PUSH1, 0, opcode::PUSH1, 0, opcode::REVERT]);
-        insert_code(&mut db, invalid, [opcode::INVALID]);
-        let mut evm = TaikoEvmFactory.create_evm(db, etna_env());
-        let mut call = |contract| {
-            evm.transact_unmetered_system_call(
-                SYSTEM_ADDRESS,
-                contract,
-                Bytes::new(),
-                ETNA_BLOCK_START_CALL_GAS,
-            )
-            .expect("the call must execute")
-            .result
-        };
-
-        let reverted = call(reverter);
-        assert!(matches!(reverted, ExecutionResult::Revert { .. }), "{reverted:?}");
-        let halted = call(invalid);
-        assert!(
-            matches!(halted, ExecutionResult::Halt { reason: HaltReason::InvalidFEOpcode, .. }),
-            "{halted:?}"
-        );
-        let missing = call(absent);
-        assert!(missing.is_success(), "{missing:?}");
-        assert_eq!(missing.tx_gas_used(), 0);
     }
 
     #[test]

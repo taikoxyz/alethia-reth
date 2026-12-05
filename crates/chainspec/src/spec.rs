@@ -384,54 +384,6 @@ mod test {
     use alloy_consensus::BlockHeader;
 
     #[test]
-    fn test_clone_with_devnet_unzen_timestamp() {
-        let devnet_spec = (*TAIKO_DEVNET).clone();
-        let overridden = devnet_spec
-            .as_ref()
-            .clone_with_devnet_unzen_timestamp(42)
-            .expect("devnet override should succeed");
-        assert_eq!(
-            overridden.taiko_fork_activation(TaikoHardfork::Unzen),
-            ForkCondition::Timestamp(42)
-        );
-        assert_eq!(
-            overridden.ethereum_fork_activation(EthereumHardfork::Cancun),
-            ForkCondition::Timestamp(42)
-        );
-        assert_eq!(
-            overridden.ethereum_fork_activation(EthereumHardfork::Prague),
-            ForkCondition::Timestamp(42)
-        );
-        assert_eq!(
-            overridden.ethereum_fork_activation(EthereumHardfork::Osaka),
-            ForkCondition::Timestamp(42)
-        );
-        assert_eq!(
-            overridden.genesis_hash(),
-            alloy_primitives::b256!(
-                "c417ef878f13238b8c19696b2ef043149b423f8450cab1e0dd3ca845ee16688d"
-            )
-        );
-        assert_eq!(
-            overridden.genesis_header().withdrawals_root,
-            Some(alloy_consensus::EMPTY_ROOT_HASH)
-        );
-        assert_eq!(overridden.genesis_header().blob_gas_used, None);
-        assert_eq!(overridden.genesis_header().requests_hash, None);
-
-        assert!(
-            devnet_spec.as_ref().clone_with_devnet_unzen_timestamp(0).is_none(),
-            "zero timestamp should skip the override"
-        );
-
-        let mainnet_spec = (*TAIKO_MAINNET).clone();
-        assert!(
-            mainnet_spec.as_ref().clone_with_devnet_unzen_timestamp(1).is_none(),
-            "non-devnet overrides should be ignored"
-        );
-    }
-
-    #[test]
     fn devnet_unzen_override_refuses_a_spec_from_the_etna_override() {
         for etna in [0, 100] {
             let spec = TAIKO_DEVNET.clone_with_devnet_etna_timestamp(etna).unwrap();
@@ -489,6 +441,49 @@ mod test {
         assert_eq!(
             header.maybe_next_block_blob_fee(spec.blob_params_at_timestamp(header.timestamp())),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn test_clone_with_devnet_unzen_timestamp() {
+        let devnet_spec = (*TAIKO_DEVNET).clone();
+        let overridden = devnet_spec
+            .as_ref()
+            .clone_with_devnet_unzen_timestamp(42)
+            .expect("devnet override should succeed");
+        assert_eq!(
+            overridden.taiko_fork_activation(TaikoHardfork::Unzen),
+            ForkCondition::Timestamp(42)
+        );
+        assert_eq!(
+            overridden.ethereum_fork_activation(EthereumHardfork::Cancun),
+            ForkCondition::Timestamp(42)
+        );
+        assert_eq!(
+            overridden.ethereum_fork_activation(EthereumHardfork::Prague),
+            ForkCondition::Timestamp(42)
+        );
+        assert_eq!(
+            overridden.ethereum_fork_activation(EthereumHardfork::Osaka),
+            ForkCondition::Timestamp(42)
+        );
+        assert_eq!(overridden.genesis_hash(), crate::TAIKO_DEVNET_GENESIS_HASH_SHANGHAI);
+        assert_eq!(
+            overridden.genesis_header().withdrawals_root,
+            Some(alloy_consensus::EMPTY_ROOT_HASH)
+        );
+        assert_eq!(overridden.genesis_header().blob_gas_used, None);
+        assert_eq!(overridden.genesis_header().requests_hash, None);
+
+        assert!(
+            devnet_spec.as_ref().clone_with_devnet_unzen_timestamp(0).is_none(),
+            "zero timestamp should skip the override"
+        );
+
+        let mainnet_spec = (*TAIKO_MAINNET).clone();
+        assert!(
+            mainnet_spec.as_ref().clone_with_devnet_unzen_timestamp(1).is_none(),
+            "non-devnet overrides should be ignored"
         );
     }
 

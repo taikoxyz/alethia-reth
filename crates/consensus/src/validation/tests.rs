@@ -721,7 +721,7 @@ fn assert_base_fee_is(
     }
 }
 
-/// The EIP-4396 formula vectors in taiko-mono's `rules/vectors/A.md` at `178d7a7a6`, through
+/// The EIP-4396 formula vectors in taiko-mono's `rules/vectors/A.md` at `e740a4f64`, through
 /// header validation of an Etna block: the parent's gasLimit is 30,000,000 and the chain id 167000
 /// unless a row says otherwise.
 #[test]
@@ -818,7 +818,7 @@ fn eip4396_formula_vectors_hold_at_header_validation() {
     );
 }
 
-/// The `baseFeePerGas` header vectors in taiko-mono's `rules/vectors/3.2.md` at `178d7a7a6`
+/// The `baseFeePerGas` header vectors in taiko-mono's `rules/vectors/3.2.md` at `e740a4f64`
 /// (chain id 167000). Their row that accepts a later block whose base fee follows the EIP-4396
 /// adjustment within the chain's bounds is covered by the formula vectors' accept rows above.
 #[test]

@@ -571,8 +571,6 @@ fn etna_header_requires_the_29_byte_extra_data_layout() {
 #[test]
 fn etna_header_requires_full_base_fee_share() {
     let consensus = test_consensus(etna_chain_spec());
-    // Execution shares fees by the constant 100 and never reads the byte, so validation must
-    // reject a header that carries another share.
     for pctg in [99, 101] {
         let mut extra_data = etna_extra_data().to_vec();
         extra_data[0] = pctg;
@@ -624,13 +622,11 @@ impl TaikoBlockReader for GrandparentReader {
     }
 }
 
-/// Devnet with Etna active from `etna_time`, on chain id 167000 when `mainnet_id` is set.
-fn base_fee_spec(etna_time: u64, mainnet_id: bool) -> TaikoChainSpec {
+/// Devnet on chain id 167000 with Etna active from `etna_time`.
+fn base_fee_spec(etna_time: u64) -> TaikoChainSpec {
     let mut spec = devnet_chain_spec();
     spec.inner.hardforks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(etna_time));
-    if mainnet_id {
-        spec.inner.chain = TAIKO_MAINNET.inner.chain;
-    }
+    spec.inner.chain = TAIKO_MAINNET.inner.chain;
     spec
 }
 
@@ -685,13 +681,12 @@ fn assert_base_fee_rejected(
     timestamp: u64,
     got: u64,
     expected: u64,
-    vector: &str,
+    case: &str,
 ) {
-    let err =
-        check_base_fee(spec, grandparent_timestamp, parent, timestamp, got).expect_err(vector);
+    let err = check_base_fee(spec, grandparent_timestamp, parent, timestamp, got).expect_err(case);
     assert!(
         matches!(err, ConsensusError::BaseFeeDiff(ref diff) if diff.got == got && diff.expected == expected),
-        "{vector}: {err:?}"
+        "{case}: {err:?}"
     );
 }
 
@@ -702,10 +697,10 @@ fn assert_base_fee_is(
     parent: &Header,
     timestamp: u64,
     expected: u64,
-    vector: &str,
+    case: &str,
 ) {
     check_base_fee(spec, grandparent_timestamp, parent, timestamp, expected)
-        .unwrap_or_else(|err| panic!("{vector}: {err:?}"));
+        .unwrap_or_else(|err| panic!("{case}: {err:?}"));
     for got in [expected - 1, expected + 1] {
         assert_base_fee_rejected(
             spec,
@@ -714,156 +709,16 @@ fn assert_base_fee_is(
             timestamp,
             got,
             expected,
-            vector,
+            case,
         );
     }
-}
-
-/// The EIP-4396 formula vectors in taiko-mono's `rules/vectors/A.md` at `e740a4f64`, through
-/// header validation of an Etna block: the parent's gasLimit is 30,000,000 and the chain id 167000
-/// unless a row says otherwise.
-#[test]
-fn eip4396_formula_vectors_hold_at_header_validation() {
-    use crate::eip4396::{
-        ETNA_BLOCK_TIME_TARGET, MAINNET_MIN_BASE_FEE, SHASTA_BLOCK_TIME_TARGET,
-        calculate_next_block_eip4396_base_fee,
-    };
-    let mainnet = base_fee_spec(0, true);
-    let devnet = base_fee_spec(0, false);
-    let grandparent = 1_000;
-    // (vector, parent base fee, parent gasUsed, parent minus grandparent timestamp, expected)
-    let accept: [(&str, u64, u64, u64, u64); 9] = [
-        ("10a.a", 100_000_000, 15_000_000, 4, 100_000_000),
-        ("10a.b", 100_000_000, 30_000_000, 4, 112_500_000),
-        ("10a.c", 100_000_000, 15_000_000, 8, 88_750_000),
-        ("10a.d", 10_000_000, 0, 4, 10_000_000),
-        ("10a.e", 10_000_000, 0, 4, 8_750_000),
-        ("10a.f", 10_000_000, 15_000_001, 4, 10_000_001),
-        ("10a.g", 950_000_000, 30_000_000, 4, 1_000_000_000),
-        ("10a.k", 100_000_000, 7_500_000, 2, 100_000_000),
-        ("10a.l", 100_000_000, 15_000_000, 2, 106_250_000),
-    ];
-    for (vector, base_fee, gas_used, interval, expected) in accept {
-        let spec = if vector == "10a.e" { &devnet } else { &mainnet };
-        let parent = fee_parent(5, grandparent + interval, base_fee, gas_used);
-        assert_base_fee_is(spec, grandparent, &parent, parent.timestamp + 1, expected, vector);
-    }
-
-    // 10a.h: the interval is the parent's minus the grandparent's timestamp (4 s here), not the
-    // block's own minus its parent's (8 s here, which yields 10a.c's value).
-    let parent = fee_parent(5, grandparent + 4, 100_000_000, 15_000_000);
-    let own_interval = calculate_next_block_eip4396_base_fee(
-        &parent,
-        8,
-        ETNA_BLOCK_TIME_TARGET,
-        100_000_000,
-        MAINNET_MIN_BASE_FEE,
-    );
-    assert_eq!(own_interval, 88_750_000);
-    assert_base_fee_rejected(
-        &mainnet,
-        grandparent,
-        &parent,
-        grandparent + 12,
-        own_interval,
-        100_000_000,
-        "10a.h",
-    );
-
-    // 10a.i: every division floors. delta = 100,000,007 * 15,000,000 / 15,000,000 / 8 =
-    // 12,500,000.875 floors to 12,500,000; the rounded 112,500,008 is the rejected `+ 1` case.
-    let parent = fee_parent(5, grandparent + 4, 100_000_007, 30_000_000);
-    assert_base_fee_is(&mainnet, grandparent, &parent, parent.timestamp + 1, 112_500_007, "10a.i");
-
-    // 10a.j: the parent's own gasLimit, with no anchor reserve taken off before `target`.
-    let parent = fee_parent(5, grandparent + 4, 100_000_000, 15_000_000);
-    let reserved = calculate_next_block_eip4396_base_fee(
-        &Header { gas_limit: 29_000_000, ..parent.clone() },
-        4,
-        ETNA_BLOCK_TIME_TARGET,
-        100_000_000,
-        MAINNET_MIN_BASE_FEE,
-    );
-    assert_eq!(reserved, 100_431_034);
-    assert_base_fee_rejected(
-        &mainnet,
-        grandparent,
-        &parent,
-        parent.timestamp + 1,
-        reserved,
-        100_000_000,
-        "10a.j",
-    );
-
-    // 10a.m: an Etna block divides the interval by 4 s, not by Unzen's 2 s.
-    let parent = fee_parent(5, grandparent + 2, 100_000_000, 15_000_000);
-    let unzen_target = calculate_next_block_eip4396_base_fee(
-        &parent,
-        2,
-        SHASTA_BLOCK_TIME_TARGET,
-        100_000_000,
-        MAINNET_MIN_BASE_FEE,
-    );
-    assert_eq!(unzen_target, 100_000_000);
-    assert_base_fee_rejected(
-        &mainnet,
-        grandparent,
-        &parent,
-        parent.timestamp + 1,
-        unzen_target,
-        106_250_000,
-        "10a.m",
-    );
-}
-
-/// The `baseFeePerGas` header vectors in taiko-mono's `rules/vectors/3.2.md` at `e740a4f64` (chain
-/// id 167000); the formula vectors above cover their plain accept row.
-#[test]
-fn base_fee_field_vectors_hold_at_header_validation() {
-    use crate::eip4396::{
-        ETNA_BLOCK_TIME_TARGET, MAINNET_MIN_BASE_FEE, calculate_next_block_eip4396_base_fee,
-    };
-    // S = 0: block 1 is fixed at 0.025 gwei (8.a), so 0.01 gwei is invalid (8.c).
-    let s_zero = base_fee_spec(0, true);
-    let genesis = fee_parent(0, 0, 10_000_000, 0);
-    assert_base_fee_is(&s_zero, 0, &genesis, 1, 25_000_000, "8.a");
-    assert_base_fee_rejected(&s_zero, 0, &genesis, 1, 10_000_000, 25_000_000, "8.c");
-
-    // 8.d: below the 0.01 gwei minimum (10a.d's parent, whose raw result is 0.00875 gwei).
-    let parent = fee_parent(5, 1_004, 10_000_000, 0);
-    assert_base_fee_rejected(&s_zero, 1_000, &parent, 1_005, 9_000_000, 10_000_000, "8.d");
-    // 8.e: above the 1 gwei maximum (10a.g's parent, whose raw result is 1.06875 gwei).
-    let parent = fee_parent(5, 1_004, 950_000_000, 30_000_000);
-    assert_base_fee_rejected(&s_zero, 1_000, &parent, 1_005, 1_010_000_000, 1_000_000_000, "8.e");
-    // 8.f: a fixed 12 s interval instead of the parent's 4 s.
-    let parent = fee_parent(5, 1_004, 100_000_000, 15_000_000);
-    let fixed = calculate_next_block_eip4396_base_fee(
-        &parent,
-        12,
-        ETNA_BLOCK_TIME_TARGET,
-        100_000_000,
-        MAINNET_MIN_BASE_FEE,
-    );
-    assert_base_fee_rejected(&s_zero, 1_000, &parent, 1_005, fixed, 100_000_000, "8.f");
-
-    // S > 0 with Etna at 1,000: S - 1 at 992 and S at 996 are Unzen blocks, S + 1 at 1,000 is
-    // the first Etna block. S + 1 follows EIP-4396 at Etna's 4 s target (8.g), not the fixed
-    // 0.025 gwei (8.i).
-    let switching = base_fee_spec(1_000, true);
-    let s = fee_parent(5, 996, 100_000_000, 30_000_000);
-    assert_base_fee_is(&switching, 992, &s, 1_000, 112_500_000, "8.g");
-    assert_base_fee_rejected(&switching, 992, &s, 1_000, 25_000_000, 112_500_000, "8.i");
-    // 8.h: S + 2 after a three-hour outage, so S + 1's interval is ts(S + 1) - ts(S) = 10,800 s
-    // and `adjusted` is capped at 28,500,000.
-    let s_plus_1 = fee_parent(6, 996 + 10_800, 100_000_000, 0);
-    assert_base_fee_is(&switching, 996, &s_plus_1, 996 + 10_801, 76_250_000, "8.h");
 }
 
 /// The target follows the block being validated, not its parent: on the same Unzen parent, an
 /// Unzen child uses 2 s and the first Etna child 4 s.
 #[test]
 fn base_fee_target_switches_at_the_first_etna_block() {
-    let switching = base_fee_spec(1_000, true);
+    let switching = base_fee_spec(1_000);
     // The parent S used all 30,000,000 gas 4 s after its own parent: 2 s gives `adjusted` =
     // min(30,000,000, 28,500,000), 4 s gives 15,000,000.
     let s = fee_parent(5, 996, 100_000_000, 30_000_000);

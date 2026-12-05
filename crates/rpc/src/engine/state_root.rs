@@ -134,7 +134,9 @@ impl<P, N: NodePrimitives> TaikoStateRootStrategy<P, N> {
                 self.is_first_etna_block(timestamp, parent))
     }
 
-    /// Allows sharing only from an Unzen-or-later parent and outside the first Etna build.
+    /// Returns whether a payload on `parent` may take its state root from the shared sparse trie:
+    /// only once Unzen's EIP-6780 semantics leave no pre-existing storage to delete, and never for
+    /// the first Etna block.
     fn payload_builder_may_share_sparse_trie(
         &self,
         timestamp: u64,

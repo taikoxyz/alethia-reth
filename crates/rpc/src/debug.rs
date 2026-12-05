@@ -330,9 +330,7 @@ where
 }
 
 /// Replays a candidate tx list into `state` and merges its transitions for the witness record. The
-/// replay stops at the first zk gas overflow on every fork, but an Etna given-list build leaves
-/// that transaction out and runs the rest: to witness an Etna block, pass its committed
-/// transactions, not the proposer's original list.
+/// replay stops at the first zk gas overflow, so an Etna witness needs the committed transactions.
 fn record_tx_list_witness<E, DB>(
     evm_config: &E,
     state: &mut State<DB>,

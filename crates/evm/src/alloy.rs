@@ -285,17 +285,9 @@ where
 /// EVM extension trait for a system call that runs with a transaction's frame semantics but none
 /// of a transaction's charges.
 pub trait TaikoSystemCallEvm: Evm {
-    /// Executes one message call from `caller` to `contract` and returns its result and state
-    /// without committing anything.
-    ///
-    /// The frame gets exactly `gas_limit` gas: no intrinsic gas, no EIP-7825 cap, no fee and no
-    /// value, and the caller's nonce and balance do not change. It starts as a transaction from
-    /// `caller` to `contract` would, with that transaction's warm addresses (EIP-2929, EIP-3651)
-    /// and empty transient storage, and with nothing that earlier executions on this EVM accessed.
-    /// No inspector hook runs and no zk gas is metered.
-    ///
-    /// A revert or halt is reported in the returned [`ExecutionResult`]. `Err` is a database or
-    /// environment fault and carries no state.
+    /// Executes one uncommitted message call from `caller` to `contract` with exactly `gas_limit`
+    /// gas and a transaction's warm set, but no intrinsic gas, EIP-7825 cap, fee, nonce or balance
+    /// change, inspector hook or zk gas metering. `Err` is a database or environment fault.
     fn transact_unmetered_system_call(
         &mut self,
         caller: Address,

@@ -211,7 +211,6 @@ pub fn validate_etna_staking_address<S: TaikoExecutorSpec + EthChainSpec>(
 pub trait TaikoDevnetConfigExt {
     /// Returns a cloned [`TaikoChainSpec`] with the Unzen hardfork activation timestamp updated
     /// when the chainspec targets the Taiko devnet. Returns `None` for other networks.
-    /// Also `None` when the spec schedules Etna, since the override could move Unzen past it.
     fn clone_with_devnet_unzen_timestamp(&self, timestamp: u64) -> Option<Self>
     where
         Self: Sized;
@@ -342,8 +341,7 @@ pub trait TaikoExecutorSpec: EthExecutorSpec {
     }
 
     /// Returns the `EtnaStaking` proxy address that every Etna block's start call targets, or
-    /// `None` when the chain has none. There is no default: a spec that schedules Etna and returns
-    /// `None` fails [`validate_etna_staking_address`].
+    /// `None` when the chain has none.
     fn etna_staking_address(&self) -> Option<Address>;
 }
 

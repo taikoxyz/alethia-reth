@@ -279,14 +279,10 @@ where
 
 /// Executor hooks that let transaction selection keep filling a block after one candidate
 /// overflows the zk gas budget.
-///
-/// Block import, sealing and committed-block execution never use these hooks, so they keep stopping
-/// at the first zk gas overflow; an Etna prover candidate list does.
 pub trait TxSelectionExecutor {
     /// Clears the zk gas exhaustion an overflowed transaction left, so the next candidate can run.
-    /// Only transaction selection may call this; block execution must keep stopping at the first
-    /// overflow. Call it only between transactions, after an overflow error: it discards the
-    /// in-flight zk gas.
+    /// Call it only between transactions, after an overflow error: it discards the in-flight zk
+    /// gas.
     fn clear_zk_gas_exhaustion(&mut self);
 
     /// Returns whether the block zk gas budget can still pay another transaction's intrinsic
@@ -326,10 +322,6 @@ where
     <R::Transaction as TransactionEnvelope>::TxType: Send + 'static,
 {
     /// Executes a prover candidate block and returns the transactions that were actually committed.
-    ///
-    /// Before Etna, zk gas exhaustion ends the list. At Etna the overflowing transaction is left
-    /// out and the rest still runs, as in a given-list build. This filters a candidate list; it
-    /// does not validate a committed block.
     pub fn execute_block_with_committed_transactions<'tx>(
         mut self,
         transactions: impl IntoIterator<Item = Recovered<&'tx R::Transaction>>,
@@ -415,16 +407,9 @@ where
     R: ReceiptBuilder<Transaction: Transaction + Encodable2718, Receipt: TxReceipt<Log = Log>>,
     <R::Transaction as TransactionEnvelope>::TxType: Send + 'static,
 {
-    /// Makes the Etna block-start call: `onBlockStart(generation, missBitmap)` on the spec's
-    /// `EtnaStaking` proxy from [`ETNA_SYSTEM_CALLER`], with exactly [`ETNA_BLOCK_START_CALL_GAS`]
-    /// gas and both arguments from this block's `extraData`.
-    ///
-    /// The call is outside the block's gas used, receipts and zk gas. Its state is committed only
-    /// when it succeeds: a revert or halt drops it and the block stays valid. A target without code
-    /// succeeds, and an empty account there is removed with its storage (EIP-161).
-    ///
-    /// A missing `EtnaStaking` address ([`MissingEtnaStakingAddress`]) or a database fault is an
-    /// internal error, never a validation error.
+    /// Makes the Etna block-start call `onBlockStart(generation, missBitmap)` on the spec's
+    /// `EtnaStaking` proxy. A revert or halt drops its state and keeps the block valid; a missing
+    /// address or a database fault is an internal error.
     fn apply_etna_block_start_call(&mut self) -> Result<(), BlockExecutionError> {
         let block_number: u64 = self.evm.block().number().to();
         let Some(calldata) = etna_block_start_calldata(&self.ctx.extra_data) else {
@@ -451,8 +436,7 @@ where
                 BlockExecutionError::Internal(InternalBlockExecutionError::Other(e.into()))
             })?;
 
-        // Log the failure's kind and data length, never the data: a revert can return megabytes, on
-        // every node and for every block.
+        // Never log the revert data, which can be megabytes per block.
         match &result {
             ExecutionResult::Success { .. } => self.evm.db_mut().commit(state),
             ExecutionResult::Revert { gas, output, .. } => tracing::warn!(
@@ -728,8 +712,6 @@ where
 
     /// Executes all transactions in a block, applying pre and post execution changes.
     /// NOTE: For proving system, we skip the invalid transactions directly inside this function.
-    /// From Etna a block is a committed list: every transaction executes as on node import and any
-    /// failure fails the block.
     #[cfg(feature = "prover")]
     fn execute_block(
         mut self,

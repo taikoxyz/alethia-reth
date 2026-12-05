@@ -222,8 +222,6 @@ where
     /// block-start call reads, or `None` when that chain has none.
     pub(super) fn read_etna_staking_address(&self) -> Option<Address> {
         let spec: &TaikoChainSpec = self.evm_config.block_executor_factory().spec();
-        // Called by path: importing `TaikoExecutorSpec` here would clash with the
-        // `TaikoHardforks::is_etna_active` call this module already makes.
         alethia_reth_chainspec::spec::TaikoExecutorSpec::etna_staking_address(spec)
     }
 }

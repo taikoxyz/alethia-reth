@@ -105,9 +105,6 @@ impl core::error::Error for InvalidEtnaExtraData {}
 
 /// Requires the 29-byte Etna extra data layout `[basefeeSharingPctg | generation |
 /// anchorBlockNumber | missBitmap]` after Etna, except for the genesis block.
-///
-/// Only the length and byte 0, fixed at [`ETNA_BASEFEE_SHARING_PCTG`], are checked. Execution
-/// shares fees by that constant and never reads the byte.
 pub fn validate_etna_extra_data(
     is_etna_active: bool,
     block_number: u64,
@@ -119,8 +116,7 @@ pub fn validate_etna_extra_data(
     check_etna_extra_data_layout(block_number, extra_data)
 }
 
-/// Checks the length and byte 0; `block_number` only labels the error. Header validation and
-/// [`etna_block_start_calldata`] share this check, so they accept the same bytes.
+/// Checks the length and byte 0; `block_number` only labels the error.
 fn check_etna_extra_data_layout(
     block_number: u64,
     extra_data: &[u8],
@@ -140,7 +136,6 @@ fn check_etna_extra_data_layout(
 /// (bytes 13..29), each as one 32-byte big-endian ABI word. Returns `None` unless `extra_data`
 /// passes the header layout check; the field values are not checked.
 pub fn etna_block_start_calldata(extra_data: &[u8]) -> Option<[u8; ETNA_BLOCK_START_CALLDATA_LEN]> {
-    // The block number only labels the error, which is discarded.
     check_etna_extra_data_layout(0, extra_data).ok()?;
     let mut calldata = [0u8; ETNA_BLOCK_START_CALLDATA_LEN];
     calldata[..4].copy_from_slice(&ETNA_BLOCK_START_SELECTOR);

@@ -112,7 +112,6 @@ pub(super) fn execute_provided_transactions(
                     );
                     break;
                 }
-                // Clear the exhaustion this transaction left so the next one can run.
                 builder.executor_mut().clear_zk_gas_exhaustion();
                 trace!(target: "payload_builder", ?tx, "leaving out a transaction that overflowed the Etna zk gas budget");
                 continue;
@@ -163,7 +162,6 @@ where
 {
     let chain_spec = client.chain_spec();
     let state_seed = if chain_spec.is_etna_active(ctx.block_timestamp) {
-        // Etna attribute normalization already rejects an anchor, so selection starts directly.
         debug!(target: "payload_builder", id=%ctx.payload_id, "selecting anchorless Etna transactions");
         ctx.block_state_seed
     } else {

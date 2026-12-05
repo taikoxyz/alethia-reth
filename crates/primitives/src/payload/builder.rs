@@ -298,8 +298,9 @@ impl TaikoPayloadBuilderAttributes {
 /// Generates the payload id for the configured payload from the [`TaikoPayloadAttributes`].
 ///
 /// Returns an 8-byte identifier by hashing the payload components with sha256 hash.
-/// A zero parent beacon block root is hashed like an absent one, and a job with `maxBlockBytes`
-/// appends `0x01 ‖ u64_be(maxBlockBytes)`.
+/// A zero parent beacon block root is hashed like an absent one, so pre-Etna IDs match the
+/// drivers' stored fingerprints over V2 and FCUv3. A job with `maxBlockBytes` appends
+/// `0x01 ‖ u64_be(maxBlockBytes)`.
 pub fn payload_id_taiko(
     parent: &B256,
     attributes: &TaikoPayloadAttributes,
@@ -316,8 +317,6 @@ pub fn payload_id_taiko(
         hasher.update(buf);
     }
 
-    // A zero root builds the same pre-Etna block as an absent one. Hashing neither keeps FCUv3 IDs
-    // equal to V2-era IDs and to the drivers' stored fingerprints.
     if let Some(root) =
         attributes.payload_attributes.parent_beacon_block_root.filter(|root| !root.is_zero())
     {
@@ -611,7 +610,7 @@ mod test {
 
     #[test]
     fn v2_payload_id_bytes_remain_stable() {
-        // V2-era drivers sent no root; FCUv3 sends a zero root. Both must keep the V2-era ID.
+        // V2 sends no root and FCUv3 a zero root; both get the same pre-Etna ID.
         let mut attributes = create_payload_attrs(1000, None, 100_000_000);
         attributes.payload_attributes.parent_beacon_block_root = None;
         let expected = PayloadId::new([0x02, 0x84, 0xe3, 0x12, 0x99, 0xa2, 0xad, 0x9e]);

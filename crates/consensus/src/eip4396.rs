@@ -12,8 +12,10 @@ pub const BASE_FEE_MAX_CHANGE_DENOMINATOR: u128 = 8;
 pub const MAX_GAS_TARGET_PERCENT: u64 = 95;
 /// Elasticity multiplier used to derive base gas target from gas limit.
 pub const ELASTICITY_MULTIPLIER: u64 = 2;
-/// Target block time in seconds for fee-adjustment calculations.
-pub const BLOCK_TIME_TARGET: u64 = 2;
+/// EIP-4396 block-time target of Shasta and Unzen blocks, in seconds.
+pub const SHASTA_BLOCK_TIME_TARGET: u64 = 2;
+/// EIP-4396 block-time target of Etna blocks, in seconds (SPEC ENC-A-10a).
+pub const ETNA_BLOCK_TIME_TARGET: u64 = 4;
 
 /// The minimum base fee (inclusive) after the Shasta fork.
 pub const MIN_BASE_FEE: u64 = 5_000_000; // 0.005 Gwei
@@ -21,6 +23,13 @@ pub const MIN_BASE_FEE: u64 = 5_000_000; // 0.005 Gwei
 pub const MAINNET_MIN_BASE_FEE: u64 = 10_000_000; // 0.01 Gwei
 /// The maximum base fee (inclusive) after the Shasta fork.
 pub const MAX_BASE_FEE: u64 = 1_000_000_000; // 1 Gwei
+
+/// Returns the EIP-4396 block-time target, in seconds, of the block whose base fee is computed. It
+/// follows that block, not its parent, so the first Etna block already uses
+/// [`ETNA_BLOCK_TIME_TARGET`].
+pub const fn block_time_target(is_etna_block: bool) -> u64 {
+    if is_etna_block { ETNA_BLOCK_TIME_TARGET } else { SHASTA_BLOCK_TIME_TARGET }
+}
 
 /// Calculate the base fee for the next block based on the EIP-4396 specification.
 /// https://github.com/ethereum/EIPs/blob/master/EIPS/eip-4396.md
@@ -31,6 +40,7 @@ pub const MAX_BASE_FEE: u64 = 1_000_000_000; // 1 Gwei
 /// # Arguments
 /// * `parent` - The parent block header
 /// * `parent_block_time` - The time between the parent block and its parent (in seconds)
+/// * `block_time_target` - The next block's target block time (in seconds)
 /// * `parent_base_fee_per_gas` - The parent block base fee per gas (validated by caller)
 /// * `min_base_fee_to_clamp` - Lower bound used when clamping the computed base fee
 ///
@@ -39,6 +49,7 @@ pub const MAX_BASE_FEE: u64 = 1_000_000_000; // 1 Gwei
 pub fn calculate_next_block_eip4396_base_fee<H: BlockHeader>(
     parent: &H,
     parent_block_time: u64,
+    block_time_target: u64,
     parent_base_fee_per_gas: u64,
     min_base_fee_to_clamp: u64,
 ) -> u64 {
@@ -51,7 +62,7 @@ pub fn calculate_next_block_eip4396_base_fee<H: BlockHeader>(
     let parent_base_gas_target = parent_gas_limit / ELASTICITY_MULTIPLIER;
     // Match taiko-geth's uint64 multiplication before division.
     let parent_adjusted_gas_target = min(
-        parent_base_gas_target.wrapping_mul(parent_block_time) / BLOCK_TIME_TARGET,
+        parent_base_gas_target.wrapping_mul(parent_block_time) / block_time_target,
         parent_gas_limit.wrapping_mul(MAX_GAS_TARGET_PERCENT) / 100,
     );
     let parent_gas_used = parent.gas_used();
@@ -106,6 +117,7 @@ mod tests {
             calculate_next_block_eip4396_base_fee(
                 &parent,
                 1 << 63,
+                SHASTA_BLOCK_TIME_TARGET,
                 SHASTA_INITIAL_BASE_FEE,
                 MIN_BASE_FEE,
             ),
@@ -127,7 +139,8 @@ mod tests {
         parent.gas_used = 15_000_000;
         let base_fee = calculate_next_block_eip4396_base_fee(
             &parent,
-            BLOCK_TIME_TARGET,
+            SHASTA_BLOCK_TIME_TARGET,
+            SHASTA_BLOCK_TIME_TARGET,
             parent.base_fee_per_gas.expect("parent base fee set"),
             MIN_BASE_FEE,
         );
@@ -140,7 +153,8 @@ mod tests {
         parent.gas_used = 20_000_000;
         let base_fee = calculate_next_block_eip4396_base_fee(
             &parent,
-            BLOCK_TIME_TARGET,
+            SHASTA_BLOCK_TIME_TARGET,
+            SHASTA_BLOCK_TIME_TARGET,
             parent.base_fee_per_gas.expect("parent base fee set"),
             MIN_BASE_FEE,
         );
@@ -150,7 +164,8 @@ mod tests {
         parent.gas_used = 10_000_000;
         let base_fee = calculate_next_block_eip4396_base_fee(
             &parent,
-            BLOCK_TIME_TARGET,
+            SHASTA_BLOCK_TIME_TARGET,
+            SHASTA_BLOCK_TIME_TARGET,
             parent.base_fee_per_gas.expect("parent base fee set"),
             MIN_BASE_FEE,
         );
@@ -160,7 +175,8 @@ mod tests {
         parent.gas_used = 0;
         let base_fee = calculate_next_block_eip4396_base_fee(
             &parent,
-            BLOCK_TIME_TARGET,
+            SHASTA_BLOCK_TIME_TARGET,
+            SHASTA_BLOCK_TIME_TARGET,
             parent.base_fee_per_gas.expect("parent base fee set"),
             MIN_BASE_FEE,
         );
@@ -174,6 +190,7 @@ mod tests {
         let base_fee_1s = calculate_next_block_eip4396_base_fee(
             &parent,
             1,
+            SHASTA_BLOCK_TIME_TARGET,
             parent.base_fee_per_gas.expect("parent base fee set"),
             MIN_BASE_FEE,
         );
@@ -185,6 +202,7 @@ mod tests {
         let base_fee_4s = calculate_next_block_eip4396_base_fee(
             &parent,
             4,
+            SHASTA_BLOCK_TIME_TARGET,
             parent.base_fee_per_gas.expect("parent base fee set"),
             MIN_BASE_FEE,
         );
@@ -196,6 +214,7 @@ mod tests {
         let base_fee = calculate_next_block_eip4396_base_fee(
             &parent,
             2,
+            SHASTA_BLOCK_TIME_TARGET,
             parent.base_fee_per_gas.expect("parent base fee set"),
             MIN_BASE_FEE,
         );
@@ -218,7 +237,8 @@ mod tests {
         parent.gas_used = 16_000_000;
         let base_fee = calculate_next_block_eip4396_base_fee(
             &parent,
-            BLOCK_TIME_TARGET,
+            SHASTA_BLOCK_TIME_TARGET,
+            SHASTA_BLOCK_TIME_TARGET,
             parent.base_fee_per_gas.expect("parent base fee set"),
             MIN_BASE_FEE,
         );
@@ -228,7 +248,8 @@ mod tests {
         parent.gas_used = 14_000_000;
         let base_fee = calculate_next_block_eip4396_base_fee(
             &parent,
-            BLOCK_TIME_TARGET,
+            SHASTA_BLOCK_TIME_TARGET,
+            SHASTA_BLOCK_TIME_TARGET,
             parent.base_fee_per_gas.expect("parent base fee set"),
             MIN_BASE_FEE,
         );
@@ -245,7 +266,8 @@ mod tests {
 
         let base_fee = calculate_next_block_eip4396_base_fee(
             &parent,
-            BLOCK_TIME_TARGET,
+            SHASTA_BLOCK_TIME_TARGET,
+            SHASTA_BLOCK_TIME_TARGET,
             parent.base_fee_per_gas.expect("parent base fee set"),
             MIN_BASE_FEE,
         );
@@ -267,7 +289,8 @@ mod tests {
 
         let base_fee = calculate_next_block_eip4396_base_fee(
             &parent,
-            BLOCK_TIME_TARGET,
+            SHASTA_BLOCK_TIME_TARGET,
+            SHASTA_BLOCK_TIME_TARGET,
             parent.base_fee_per_gas.expect("parent base fee set"),
             MAINNET_MIN_BASE_FEE,
         );

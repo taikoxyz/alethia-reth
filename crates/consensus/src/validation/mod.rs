@@ -2,7 +2,8 @@
 use std::{fmt::Debug, sync::Arc};
 
 use alloy_consensus::{
-    BlockHeader as AlloyBlockHeader, EMPTY_OMMER_ROOT_HASH, constants::MAXIMUM_EXTRA_DATA_SIZE,
+    BlockHeader as AlloyBlockHeader, EMPTY_OMMER_ROOT_HASH,
+    constants::{EMPTY_WITHDRAWALS, MAXIMUM_EXTRA_DATA_SIZE},
 };
 use alloy_eips::eip7685::EMPTY_REQUESTS_HASH;
 use alloy_hardforks::EthereumHardforks;
@@ -20,11 +21,15 @@ use reth_primitives_traits::{
 };
 
 use crate::eip4396::{
-    MAINNET_MIN_BASE_FEE, MIN_BASE_FEE, SHASTA_INITIAL_BASE_FEE,
+    MAINNET_MIN_BASE_FEE, MIN_BASE_FEE, SHASTA_INITIAL_BASE_FEE, block_time_target,
     calculate_next_block_eip4396_base_fee,
 };
 use alethia_reth_chainspec::{TAIKO_MAINNET, hardfork::TaikoHardforks, spec::TaikoChainSpec};
-use alethia_reth_primitives::{SHASTA_EXTRA_DATA_LEN, transaction::is_allowed_tx_type};
+use alethia_reth_primitives::{
+    SHASTA_EXTRA_DATA_LEN,
+    etna::{validate_etna_extra_data, validate_etna_root},
+    transaction::is_allowed_tx_type,
+};
 
 /// Anchor transaction selectors, gas rules, and validation functions.
 mod anchor;
@@ -111,6 +116,7 @@ impl<B: Block> Consensus<B> for TaikoBeaconConsensus {
     ///
     /// - Compares the ommer hash in the block header to the block body
     /// - Compares the transactions root in the block header to the block body
+    /// - Rejects blob transactions, and withdrawals in Etna block bodies
     /// - Enforces the Osaka encoded block size limit
     fn validate_block_pre_execution(&self, block: &SealedBlock<B>) -> Result<(), ConsensusError> {
         let ommers_hash = block.ommers_hash();
@@ -145,6 +151,14 @@ impl<B: Block> Consensus<B> for TaikoBeaconConsensus {
         }
         validate_no_blob_transactions(block.body().transactions())?;
 
+        // Etna execution never applies body withdrawals, so a body carrying them would otherwise
+        // import unchanged on paths that skip `newPayloadV4` conversion.
+        if self.chain_spec.is_etna_active(block.header().timestamp()) &&
+            block.body().withdrawals().is_some_and(|withdrawals| !withdrawals.is_empty())
+        {
+            return Err(ConsensusError::msg("Etna block body must not contain withdrawals"));
+        }
+
         Ok(())
     }
 }
@@ -158,6 +172,12 @@ where
     /// This is called on standalone header to check if all hashes are correct.
     fn validate_header(&self, header: &SealedHeader<H>) -> Result<(), ConsensusError> {
         let header = header.header();
+        let is_etna_active = self.chain_spec.is_etna_active(header.timestamp());
+        validate_etna_root(is_etna_active, header.number(), header.parent_beacon_block_root())
+            .map_err(ConsensusError::msg)?;
+        if is_etna_active && header.number() != 0 {
+            validate_etna_withdrawals_root(header)?;
+        }
 
         let is_unzen = self.chain_spec.is_unzen_active(header.timestamp());
         if !is_unzen && !header.difficulty().is_zero() {
@@ -178,7 +198,10 @@ where
         // drivers produce and the live chains carry. Reject anything else at import so a
         // misbehaving block producer fails loudly here instead of minting headers whose embedded
         // proposalId consumers cannot decode.
-        if self.chain_spec.is_shasta_active(header.timestamp()) &&
+        if is_etna_active {
+            validate_etna_extra_data(true, header.number(), header.extra_data())
+                .map_err(ConsensusError::msg)?;
+        } else if self.chain_spec.is_shasta_active(header.timestamp()) &&
             header.extra_data().len() != SHASTA_EXTRA_DATA_LEN
         {
             return Err(ConsensusError::msg(format!(
@@ -209,8 +232,8 @@ where
             return Err(ConsensusError::SlotNumberUnexpected);
         }
 
-        if is_unzen {
-            validate_unzen_header_fields(header)?;
+        if is_unzen || is_etna_active {
+            validate_unzen_header_fields(header, is_etna_active)?;
         }
         validate_header_gas(header)?;
         validate_header_base_fee(header, &self.chain_spec)
@@ -237,6 +260,8 @@ where
                 });
             }
             let min_base_fee_to_clamp = min_base_fee_to_clamp(self.chain_spec.as_ref());
+            let block_time_target =
+                block_time_target(self.chain_spec.is_etna_active(header.timestamp()));
 
             // Calculate the expected base fee using EIP-4396 rules. For the first post-genesis
             // block there is no grandparent timestamp, so reuse the default Shasta base fee.
@@ -250,6 +275,7 @@ where
                         calculate_next_block_eip4396_base_fee(
                             parent.header(),
                             block_time,
+                            block_time_target,
                             parent_base_fee,
                             min_base_fee_to_clamp,
                         )
@@ -283,8 +309,11 @@ where
 }
 
 /// Checks that imported headers carry exactly the fork-defined Taiko values.
-fn validate_unzen_header_fields(header: &impl BlockHeader) -> Result<(), ConsensusError> {
-    if header.parent_beacon_block_root() != Some(B256::ZERO) {
+fn validate_unzen_header_fields(
+    header: &impl BlockHeader,
+    is_etna_active: bool,
+) -> Result<(), ConsensusError> {
+    if !is_etna_active && header.parent_beacon_block_root() != Some(B256::ZERO) {
         return Err(ConsensusError::msg("Noncanonical Taiko parent beacon block root"));
     }
     if header.blob_gas_used() != Some(0) {
@@ -325,6 +354,18 @@ where
     Err(ConsensusError::msg(format!(
         "Unzen block body extends past zk gas truncation point: body has {body_transaction_count} transactions but execution committed {committed_receipt_count}"
     )))
+}
+
+/// Requires a non-genesis Etna header to commit to empty withdrawals, as `engine_newPayloadV4`
+/// does, for imports that skip that conversion (P2P, backfill, staged sync).
+fn validate_etna_withdrawals_root(header: &impl BlockHeader) -> Result<(), ConsensusError> {
+    if header.withdrawals_root() != Some(EMPTY_WITHDRAWALS) {
+        return Err(ConsensusError::msg(format!(
+            "Etna block must commit to empty withdrawals: have withdrawals root {:?}",
+            header.withdrawals_root()
+        )));
+    }
+    Ok(())
 }
 
 /// Validates that the header has a base fee set (required after EIP-4396).

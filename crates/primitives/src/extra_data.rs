@@ -4,6 +4,14 @@
 /// Header validation rejects Shasta headers whose extra data has any other length.
 pub const SHASTA_EXTRA_DATA_LEN: usize = 7;
 
+/// Exact length of the non-genesis Etna extra data layout: `[basefeeSharingPctg | generation(6) |
+/// anchorBlockNumber(6) | missBitmap(16)]`, all big-endian.
+pub const ETNA_EXTRA_DATA_LEN: usize = 29;
+
+/// Base-fee sharing percentage every non-genesis Etna block carries in `extraData[0]`. The
+/// execution layer checks only that byte and the length, and shares fees by this constant.
+pub const ETNA_BASEFEE_SHARING_PCTG: u8 = 100;
+
 /// Returns the base fee sharing percentage encoded in Shasta extra data.
 pub fn decode_shasta_basefee_sharing_pctg(extra: &[u8]) -> u8 {
     extra.first().copied().unwrap_or_default()

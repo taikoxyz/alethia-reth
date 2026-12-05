@@ -37,6 +37,11 @@
 //! pre-Unzen block destroyed, so a network that crosses Unzen with that flag on should leave it off
 //! until the boundary is a few blocks behind.
 //!
+//! The first Etna block is the one exception after Unzen: its block-start staking call can touch an
+//! empty staking account that still has genesis storage, and EIP-161 then deletes the account with
+//! that storage. The strategy treats that block (block 1 when Etna is active at genesis) like a
+//! pre-Unzen one.
+//!
 //! Re-check both on every reth bump. The validation override can go once every reth state-root
 //! path persists the provider's zeroes for a destroyed account (its synchronous job, the lazy
 //! hashed state in `payload_validator.rs`, and the sparse task's hashed state). The payload-builder
@@ -58,7 +63,7 @@ use reth_engine_tree::tree::{
     },
 };
 use reth_evm::ConfigureEvm;
-use reth_primitives_traits::{AlloyBlockHeader as _, NodePrimitives, RecoveredBlock};
+use reth_primitives_traits::{AlloyBlockHeader, NodePrimitives, RecoveredBlock};
 use reth_provider::{
     BlockExecutionOutput, DatabaseProviderFactory, DatabaseProviderROFactory,
     HashedPostStateProvider, ProviderResult, StateRootProvider,
@@ -112,22 +117,33 @@ impl<P, N: NodePrimitives> TaikoStateRootStrategy<P, N> {
         }
     }
 
-    /// Returns whether a block at `timestamp` is rooted by `SynchronousStateRootJob`: when the
-    /// tree runs reth's synchronous mode, and for every pre-Unzen block unless state roots are
-    /// skipped.
-    fn roots_through_provider(&self, timestamp: u64) -> bool {
-        !self.skip_state_root && (self.synchronous || !self.chain_spec.is_unzen_active(timestamp))
+    /// Checks whether the block runs Etna's staking call for the first time on its branch,
+    /// including block 1 when Etna is active at genesis.
+    fn is_first_etna_block(&self, timestamp: u64, parent: &impl AlloyBlockHeader) -> bool {
+        self.chain_spec.is_etna_active(timestamp) &&
+            (parent.number() == 0 || !self.chain_spec.is_etna_active(parent.timestamp()))
     }
 
-    /// Returns whether a payload on a parent with timestamp `parent_timestamp` may take its state
-    /// root from the shared sparse trie: only once Unzen's EIP-6780 semantics leave no pre-existing
-    /// storage to delete.
-    ///
-    /// It keys on the parent rather than the payload attributes: the block is executed and sealed
-    /// with its block-metadata timestamp, which nothing forces to equal the attributes' one, but is
-    /// never below its parent's, so a pre-Unzen block always has a pre-Unzen parent.
-    fn payload_builder_may_share_sparse_trie(&self, parent_timestamp: u64) -> bool {
-        self.chain_spec.is_unzen_active(parent_timestamp)
+    /// Returns whether a block at `timestamp` is rooted by `SynchronousStateRootJob`: when the
+    /// tree runs reth's synchronous mode, and for every pre-Unzen block and the first Etna block
+    /// unless state roots are skipped.
+    fn roots_through_provider(&self, timestamp: u64, parent: &impl AlloyBlockHeader) -> bool {
+        !self.skip_state_root &&
+            (self.synchronous ||
+                !self.chain_spec.is_unzen_active(timestamp) ||
+                self.is_first_etna_block(timestamp, parent))
+    }
+
+    /// Returns whether a payload on `parent` may take its state root from the shared sparse trie:
+    /// only once Unzen's EIP-6780 semantics leave no pre-existing storage to delete, and never for
+    /// the first Etna block.
+    fn payload_builder_may_share_sparse_trie(
+        &self,
+        timestamp: u64,
+        parent: &impl AlloyBlockHeader,
+    ) -> bool {
+        self.chain_spec.is_unzen_active(parent.timestamp()) &&
+            !self.is_first_etna_block(timestamp, parent)
     }
 }
 
@@ -140,8 +156,9 @@ where
     Evm: ConfigureEvm<Primitives = N>,
     DefaultStateRootStrategy: StateRootStrategy<N, P, Evm>,
 {
-    /// Prepares `SynchronousStateRootJob` for pre-Unzen blocks and where reth would prepare its
-    /// synchronous job, and defers to [`DefaultStateRootStrategy`] otherwise.
+    /// Prepares `SynchronousStateRootJob` for pre-Unzen blocks, the first Etna block and where
+    /// reth would prepare its synchronous job, and defers to [`DefaultStateRootStrategy`]
+    /// otherwise.
     ///
     /// This mirrors the mode selection in `DefaultStateRootStrategy::prepare` at the pinned reth
     /// rev: skipped, then synchronous when the state-root task is off, then the sparse-trie task.
@@ -153,7 +170,7 @@ where
         ctx: StateRootJobContext<'_, N, P, Evm>,
     ) -> ProviderResult<PreparedStateRootJob<N>> {
         let timestamp = ctx.env().evm_env.block_env.timestamp().saturating_to();
-        if !self.roots_through_provider(timestamp) {
+        if !self.roots_through_provider(timestamp, ctx.parent_header().header()) {
             return self.default.prepare(ctx);
         }
         let state_provider_factory = OverlayStateProviderFactory::new(
@@ -166,12 +183,13 @@ where
 
     /// Defers to [`DefaultStateRootStrategy`] once Unzen is active at the parent's timestamp.
     /// Before that it returns `None`, so the builder roots the block through the provider instead
-    /// of accepting a sparse-trie root that keeps a destroyed account's old storage.
+    /// of accepting a sparse-trie root that keeps a destroyed account's old storage. The first Etna
+    /// block gets `None` as well.
     fn prepare_payload_builder(
         &self,
         ctx: PayloadStateRootJobContext<'_, N, P>,
     ) -> ProviderResult<Option<PayloadStateRootHandle>> {
-        if !self.payload_builder_may_share_sparse_trie(ctx.parent_header().timestamp()) {
+        if !self.payload_builder_may_share_sparse_trie(ctx.timestamp(), ctx.parent_header()) {
             return Ok(None);
         }
         self.default.prepare_payload_builder(ctx)
@@ -511,18 +529,41 @@ mod tests {
     fn roots_pre_unzen_blocks_through_the_provider() {
         let task = TreeConfig::default().with_has_enough_parallelism(true);
         let sparse = strategy(&task, unzen_at_10());
-        assert!(sparse.roots_through_provider(9));
-        assert!(!sparse.roots_through_provider(10));
+        let parent = Header { timestamp: 8, ..Default::default() };
+        assert!(sparse.roots_through_provider(9, &parent));
+        assert!(!sparse.roots_through_provider(10, &parent));
         let fallback = strategy(&task.clone().with_state_root_fallback(true), unzen_at_10());
-        assert!(fallback.roots_through_provider(10));
+        assert!(fallback.roots_through_provider(10, &parent));
         let skipped = strategy(&task.with_skip_state_root(true), unzen_at_10());
-        assert!(!skipped.roots_through_provider(9));
+        assert!(!skipped.roots_through_provider(9, &parent));
     }
 
     #[test]
     fn payload_builder_shares_the_sparse_trie_only_from_unzen() {
         let strategy = strategy(&TreeConfig::default(), unzen_at_10());
-        assert!(!strategy.payload_builder_may_share_sparse_trie(9));
-        assert!(strategy.payload_builder_may_share_sparse_trie(10));
+        let pre_unzen = Header { timestamp: 9, ..Default::default() };
+        let unzen = Header { timestamp: 10, ..Default::default() };
+        assert!(!strategy.payload_builder_may_share_sparse_trie(10, &pre_unzen));
+        assert!(strategy.payload_builder_may_share_sparse_trie(11, &unzen));
+    }
+
+    #[test]
+    fn first_etna_block_roots_through_the_provider_and_shares_no_sparse_trie() {
+        let task = TreeConfig::default().with_has_enough_parallelism(true);
+        let header = |number, timestamp| Header { number, timestamp, ..Default::default() };
+        // (Etna activation, parent, block timestamp, whether the block makes the first staking
+        // call). An Etna genesis makes no call, so block 1 makes the first one.
+        for (etna, parent, timestamp, first) in [
+            (20, header(5, 19), 20, true),
+            (20, header(6, 20), 21, false),
+            (0, header(0, 0), 1, true),
+            (0, header(1, 1), 2, false),
+        ] {
+            let mut chain_spec = TAIKO_DEVNET.as_ref().clone();
+            chain_spec.inner.hardforks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(etna));
+            let strategy = strategy(&task, Arc::new(chain_spec));
+            assert_eq!(strategy.roots_through_provider(timestamp, &parent), first);
+            assert_eq!(strategy.payload_builder_may_share_sparse_trie(timestamp, &parent), !first);
+        }
     }
 }

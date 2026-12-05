@@ -162,8 +162,7 @@ behind; an ordinary revert or out-of-gas is included.
   or the zk-gas limit. On Etna the rest of the list still runs; before Etna a zk-gas overflow ends
   the list. A build of `[tx]` returns a block holding `tx` or an empty block.
 - **Pool.** The builder selects by effective tip within the budgets. A transaction above the
-  zk-gas limit is dropped with its sender's later nonces. Once the head reaches Etna, the pool
-  evicts and refuses transactions above the single-transaction byte budget, without peer penalty.
+  zk-gas limit is dropped with its sender's later nonces.
 
 The driver owns forced inclusion and sends `[FI, ordinary…]` as a given list. Only a completed empty
 build of `[FI]` alone on the same parent and attributes is skip evidence.

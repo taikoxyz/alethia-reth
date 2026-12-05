@@ -128,8 +128,8 @@ impl core::error::Error for InvalidEtnaExtraData {}
 /// genesis block.
 ///
 /// Byte 0, the base-fee sharing percentage, is fixed at [`ETNA_BASEFEE_SHARING_PCTG`] (100), so the
-/// beneficiary receives every base fee. The execution layer is the only component that applies the
-/// percentage, and one above 100 would credit the beneficiary more base fee than the sender paid.
+/// beneficiary receives every base fee. Execution shares fees by that constant and does not read
+/// the byte, so a block carrying another value would misstate the share it applied.
 /// The other fields are not checked here.
 pub fn validate_etna_extra_data(
     is_etna_active: bool,

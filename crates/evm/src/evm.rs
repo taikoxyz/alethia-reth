@@ -265,8 +265,8 @@ pub struct TaikoEvmExtraExecutionCtx {
     anchor_caller_address: Address,
     /// Anchor caller nonce used to detect anchor transactions.
     anchor_caller_nonce: u64,
-    /// Whether the fee percentage came from authoritative block data. Derived legacy replay
-    /// contexts lack this data and must not redistribute base fees.
+    /// Whether the fee percentage is authoritative: the legacy anchor system call's, or Etna's
+    /// fixed share. Derived legacy replay contexts have none and must not redistribute base fees.
     authoritative_fee_context: bool,
     /// Whether the stored caller identity is eligible for legacy anchor exemptions.
     legacy_anchor_eligible: bool,
@@ -323,7 +323,7 @@ impl TaikoEvmExtraExecutionCtx {
             to == Some(treasury)
     }
 
-    /// Returns whether the block supplied its fee percentage, including an explicit zero.
+    /// Returns whether the fee percentage is authoritative, including an explicit zero.
     pub fn has_authoritative_fee_context(&self) -> bool {
         self.authoritative_fee_context
     }

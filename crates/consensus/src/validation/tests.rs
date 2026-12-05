@@ -572,7 +572,8 @@ fn etna_header_requires_the_29_byte_extra_data_layout() {
 #[test]
 fn etna_header_requires_full_base_fee_share() {
     let consensus = test_consensus(etna_chain_spec());
-    // A share above 100 would credit the beneficiary more base fee than the sender paid.
+    // Execution shares fees by the constant 100 and never reads the byte, so validation must
+    // reject a header that carries another share.
     for pctg in [99, 101] {
         let mut extra_data = etna_extra_data().to_vec();
         extra_data[0] = pctg;

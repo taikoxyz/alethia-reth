@@ -67,6 +67,9 @@ Etna targets carry no 1,000,000-gas anchor reserve in `blockMetadata.gasLimit` o
 the child block's: 4 seconds for every Etna block, the first included, and 2 seconds before Etna.
 The builder uses the attributes' `baseFeePerGas`; import checks the EIP-4396 value.
 
+`eth_call` and `eth_estimateGas` on an Etna block charge the 243,000 intrinsic zk gas against the
+full block budget and answer `Revm error: zk gas limit exceeded` when it is exceeded.
+
 The zk-gas rules follow taiko-mono's `zk_gas_spec.md` at `f47f1f3bd`, checked in CI against
 [`zk-gas-vectors.ref`](../zk-gas-vectors.ref). Its values equal those of `ce31a49`, which SPEC.md
 section 3.1 pins.
@@ -188,5 +191,5 @@ canonical Taiko devnet or a custom genesis that differs from it only in `alloc`;
 it fails startup. `0` activates Etna at genesis. A usable Etna devnet needs an `alloc` that
 predeploys EIP-2935, EIP-4788, an L2 `SignalService` with `usesBeaconRoots = true` and the
 `EtnaStaking` proxy, and works only with `0`. Offline commands such as `stage run` and `re-execute`
-do not apply the override. `--devnet-unzen-timestamp` is unchanged and applies only to canonical devnet; there, a nonzero
-value combined with `--devnet-etna-timestamp` fails startup.
+do not apply the override. `--devnet-unzen-timestamp` is unchanged and applies only to canonical devnet. A nonzero value
+combined with `--devnet-etna-timestamp` fails startup.

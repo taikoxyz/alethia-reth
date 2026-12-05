@@ -544,4 +544,24 @@ mod tests {
         assert!(!strategy.payload_builder_may_share_sparse_trie(10, &pre_unzen));
         assert!(strategy.payload_builder_may_share_sparse_trie(11, &unzen));
     }
+
+    #[test]
+    fn first_etna_block_roots_through_the_provider_and_shares_no_sparse_trie() {
+        let task = TreeConfig::default().with_has_enough_parallelism(true);
+        let header = |number, timestamp| Header { number, timestamp, ..Default::default() };
+        // (Etna activation, parent, block timestamp, whether the block makes the first staking
+        // call). An Etna genesis makes no call, so block 1 makes the first one.
+        for (etna, parent, timestamp, first) in [
+            (20, header(5, 19), 20, true),
+            (20, header(6, 20), 21, false),
+            (0, header(0, 0), 1, true),
+            (0, header(1, 1), 2, false),
+        ] {
+            let mut chain_spec = TAIKO_DEVNET.as_ref().clone();
+            chain_spec.inner.hardforks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(etna));
+            let strategy = strategy(&task, Arc::new(chain_spec));
+            assert_eq!(strategy.roots_through_provider(timestamp, &parent), first);
+            assert_eq!(strategy.payload_builder_may_share_sparse_trie(timestamp, &parent), !first);
+        }
+    }
 }

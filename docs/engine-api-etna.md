@@ -405,12 +405,12 @@ targets. The driver compares it with the `staking` address that its config hash 
 
 `--devnet-etna-timestamp <TIMESTAMP>` (or `ALETHIA_RETH_DEVNET_ETNA_TIMESTAMP`) schedules Etna at
 that timestamp on canonical Taiko devnet or on a custom Genesis JSON whose fields outside `alloc`
-match canonical devnet; on any other chain the flag fails startup. `0` activates Etna at genesis; a
-genesis built with the [recipe](../README.md#custom-devnet-genesis-with-etna) works only with `0`.
+match canonical devnet; on any other chain the flag fails startup. `0` activates Etna at genesis.
 On canonical devnet itself, the pre-Etna L2 `SignalService` keeps its checkpoint store open, so a
 golden-touch `anchorV4` can save forged checkpoints, and EIP-4788 and EIP-2935 have no code.
 Canonical devnet also has no code at its `EtnaStaking` address,
 `0x1670010000000000000000000000000000010003`, so every block-start call there runs no code and the
-fallback keys sign every block. Offline commands such as `stage run` and `re-execute` cannot
-reproduce an overridden schedule.
-See the [custom genesis recipe](../README.md#custom-devnet-genesis-with-etna).
+fallback keys sign every block. A usable Etna devnet therefore needs a custom genesis whose `alloc`
+predeploys both system contracts, an L2 `SignalService` built with `usesBeaconRoots = true` and the
+`EtnaStaking` proxy at that address; such a genesis works only with `0`. Offline commands such as
+`stage run` and `re-execute` cannot reproduce an overridden schedule.

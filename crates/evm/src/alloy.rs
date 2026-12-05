@@ -25,7 +25,7 @@ use crate::{
     handler::{TaikoEvmHandler, get_treasury_address},
     spec::TaikoSpecId,
     zk_gas::{
-        adapter::ZkGasInspector,
+        adapter::{ZK_GAS_LIMIT_ERR, ZkGasInspector},
         meter::{ZkGasMeter, ZkGasOutcome},
     },
 };
@@ -442,6 +442,12 @@ where
         // reach the meter through the block executor.
         if self.reset_zk_gas_per_transact {
             self.reset_transaction_zk_gas();
+            // Etna standalone simulations charge the intrinsic zk gas as block execution does.
+            if self.cfg.spec.is_enabled_in(TaikoSpecId::ETNA) &&
+                let Err(ZkGasOutcome::LimitExceeded) = self.charge_tx_intrinsic_zk_gas()
+            {
+                return Err(EVMError::Custom(ZK_GAS_LIMIT_ERR.to_string()));
+            }
         }
         self.maybe_derive_anchor_execution_ctx(&tx)?;
         self.ctx_mut().set_tx(tx);

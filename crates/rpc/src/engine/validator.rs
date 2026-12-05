@@ -31,7 +31,7 @@ use reth_node_builder::rpc::{
 };
 use reth_payload_primitives::{
     EngineApiMessageVersion, EngineObjectValidationError, InvalidPayloadAttributesError,
-    PayloadAttributes, PayloadOrAttributes,
+    PayloadAttributes, PayloadOrAttributes, VersionSpecificValidationError,
 };
 use reth_primitives_traits::{Block as BlockTrait, SealedBlock};
 use reth_storage_overlay::OverlayManager;
@@ -363,22 +363,41 @@ where
         version: EngineApiMessageVersion,
         payload_or_attrs: PayloadOrAttributes<'_, Types::ExecutionData, Types::PayloadAttributes>,
     ) -> Result<(), EngineObjectValidationError> {
-        // The standard rules pair each version with its forks. Taiko activates Cancun, Prague and
-        // Osaka at Unzen, so earlier targets get -38005. `PayloadOrAttributes` is not `Copy`, so
-        // the check gets its own borrowed view.
-        let standard = match &payload_or_attrs {
-            PayloadOrAttributes::ExecutionPayload(payload) => {
-                PayloadOrAttributes::from_execution_payload(*payload)
+        if version == EngineApiMessageVersion::V2 {
+            // V2 serves every fork before Etna, Unzen included, and has no carrier for an Etna
+            // root.
+            if self.chain_spec.is_etna_active(payload_or_attrs.timestamp()) {
+                return Err(EngineObjectValidationError::UnsupportedFork);
             }
-            PayloadOrAttributes::PayloadAttributes(attributes) => {
-                PayloadOrAttributes::from_attributes(*attributes)
-            }
-        };
-        reth_payload_primitives::validate_version_specific_fields(
-            self.chain_spec.as_ref(),
-            version,
-            standard,
-        )?;
+        } else {
+            // The standard rules pair each version with its forks. Taiko activates Cancun, Prague
+            // and Osaka at Unzen, so earlier targets get -38005. `PayloadOrAttributes` is not
+            // `Copy`, so the check gets its own borrowed view.
+            let standard = match &payload_or_attrs {
+                PayloadOrAttributes::ExecutionPayload(payload) => {
+                    PayloadOrAttributes::from_execution_payload(*payload)
+                }
+                PayloadOrAttributes::PayloadAttributes(attributes) => {
+                    PayloadOrAttributes::from_attributes(*attributes)
+                }
+            };
+            reth_payload_primitives::validate_version_specific_fields(
+                self.chain_spec.as_ref(),
+                version,
+                standard,
+            )?;
+        }
+        let validation_kind = payload_or_attrs.message_validation_kind();
+
+        if payload_or_attrs.block_access_list().is_some() {
+            return Err(validation_kind
+                .to_error(VersionSpecificValidationError::BlockAccessListNotSupported));
+        }
+        if payload_or_attrs.slot_number().is_some() {
+            return Err(
+                validation_kind.to_error(VersionSpecificValidationError::SlotNumberNotSupported)
+            );
+        }
         if payload_or_attrs.target_gas_limit().is_some() {
             return Err(EngineObjectValidationError::InvalidParams(Box::new(
                 TaikoPayloadValidationError::TargetGasLimitUnsupported,
@@ -792,7 +811,7 @@ mod tests {
         <TaikoEngineValidator as EngineApiValidator<TaikoEngineTypes>>::
             validate_version_specific_fields(
                 &TaikoEngineValidator::new(Arc::new(unzen_chain_spec())),
-                EngineApiMessageVersion::V3,
+                EngineApiMessageVersion::V2,
                 PayloadOrAttributes::from_attributes(attributes),
             )
     }
@@ -803,7 +822,7 @@ mod tests {
         <TaikoEngineValidator as EngineApiValidator<TaikoEngineTypes>>::
             validate_version_specific_fields(
                 &TaikoEngineValidator::new(Arc::new(unzen_chain_spec())),
-                EngineApiMessageVersion::V4,
+                EngineApiMessageVersion::V2,
                 PayloadOrAttributes::from_execution_payload(payload),
             )
     }

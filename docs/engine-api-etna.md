@@ -79,8 +79,9 @@ section 3.1 pins.
 | Read a build                                          | `engine_getPayloadV2` or `engine_getPayloadV5`               | `engine_getPayloadV5`        |
 | Import a payload                                      | `engine_newPayloadV2` or `engine_newPayloadV4`               | `engine_newPayloadV4`        |
 
-V2 has no field for the Etna root, so it rejects Etna targets with `-38005`. V3, V4 and V5 follow
-the standard Osaka rules; Taiko activates Osaka at Unzen, so they reject targets before Unzen.
+V2 has no field for the Etna root, so it rejects Etna payloads and build attributes with `-38005`;
+a head-only FCUv2 still works. V3, V4 and V5 follow the standard Osaka rules; Taiko activates Osaka
+at Unzen, so they reject targets before Unzen.
 `getPayload` checks the built block's own timestamp. An ID stays retrievable only while reth's
 payload store retains it, which is until another build succeeds.
 
@@ -90,7 +91,8 @@ their payload status.
 
 ### Payload IDs
 
-Pre-Etna payload IDs are unchanged and identical over V2 and FCUv3: version byte 2 and no root.
+A pre-Etna ID uses version byte 2 and hashes no root, so a V2 request without a root keeps its
+earlier ID and an FCUv3 request with the zero root gets the same one.
 An Etna ID uses the same preimage plus the nonzero `parentBeaconBlockRoot`, hashed between the
 withdrawals and the transaction-list hash. After `extraData`, an Etna ID hashes
 `0x01 ‖ u64_be(maxBlockBytes)`. taiko-client-rs computes IDs with `payload_id_taiko`.
@@ -186,5 +188,5 @@ canonical Taiko devnet or a custom genesis that differs from it only in `alloc`;
 it fails startup. `0` activates Etna at genesis. A usable Etna devnet needs an `alloc` that
 predeploys EIP-2935, EIP-4788, an L2 `SignalService` with `usesBeaconRoots = true` and the
 `EtnaStaking` proxy, and works only with `0`. Offline commands such as `stage run` and `re-execute`
-do not apply the override. `--devnet-unzen-timestamp` is unchanged; a nonzero value combined with
-`--devnet-etna-timestamp` fails startup.
+do not apply the override. `--devnet-unzen-timestamp` is unchanged and applies only to canonical devnet; there, a nonzero
+value combined with `--devnet-etna-timestamp` fails startup.

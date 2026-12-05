@@ -29,7 +29,7 @@ use self::{
 };
 use crate::executor::{TxSelectionExecutor, is_zk_gas_limit_exceeded};
 
-/// Per-list limit checks (gas, DA size with adaptive zlib sizing, transaction bytes).
+/// DA-limit checking and adaptive zlib sizing helpers.
 mod limits;
 /// Memory of zk gas overflows and the execution state each happened at.
 mod overflow;
@@ -84,12 +84,9 @@ pub struct TxSelectionConfig {
     pub locals: Vec<Address>,
     /// Digest of the execution state selection starts from; see [`selection_state_seed`].
     pub state_seed: B256,
-    /// Maximum total size, in bytes, of one list's transactions as an Etna executionBlock carries
-    /// them: the sum of their [`etna_tx_length`], where every transaction, legacy included, counts
-    /// its EIP-2718 bytes plus the RLP string header around them. The bound is inclusive. A
-    /// transaction that does not fit the current list starts a new one while `max_lists` allows;
-    /// otherwise it is left out and selection moves on to the next candidate. `None` disables the
-    /// cap; only Etna builds set it.
+    /// Inclusive cap on the summed [`etna_tx_length`] of one list's transactions. A transaction
+    /// that does not fit starts a new list while `max_lists` allows; otherwise it is left out and
+    /// selection moves on. `None` disables the cap; only Etna builds set it.
     pub max_tx_bytes_per_list: Option<u64>,
 }
 
@@ -113,8 +110,7 @@ pub struct ExecutedTxList {
     pub total_gas_used: u64,
     /// Total DA bytes used by all transactions in this list.
     pub total_da_bytes: u64,
-    /// Total size, in bytes, of the transactions in this list as an Etna executionBlock carries
-    /// them; see [`TxSelectionConfig::max_tx_bytes_per_list`].
+    /// Summed [`etna_tx_length`] of this list's transactions.
     pub total_tx_bytes: u64,
 }
 
@@ -237,7 +233,7 @@ where
             continue;
         }
 
-        // 4. Calculate DA size and Etna executionBlock size upfront (needed for limit checks)
+        // 4. Calculate DA size upfront (needed for limit checks)
         let tx = pool_tx.to_consensus();
         if !is_allowed_tx_type(tx.inner()) {
             best_txs.mark_invalid(
@@ -546,14 +542,12 @@ mod tests {
         list.transactions.iter().map(|etx| *etx.tx.tx_hash()).collect()
     }
 
-    /// Returns the copy of `tx` that `pool` hands to selection. The test pool stores mock
-    /// transactions and rebuilds them with its own placeholder signature, so byte lengths are
-    /// taken from this copy.
+    /// Returns `tx` as `pool` hands it to selection: the test pool rebuilds transactions with a
+    /// placeholder signature, so byte lengths are taken from this copy.
     fn pooled(pool: &TestPool, tx: &Recovered<TransactionSigned>) -> Recovered<TransactionSigned> {
         pool.get(tx.tx_hash()).expect("test tx should be in the pool").to_consensus()
     }
 
-    /// Returns the length `tx` adds to an Etna executionBlock, its [`etna_tx_length`].
     fn etna_len(tx: &Recovered<TransactionSigned>) -> u64 {
         etna_tx_length(tx.inner()) as u64
     }
@@ -983,8 +977,7 @@ mod tests {
         assert_eq!(list_hashes(&lists[0]), hashes([&a, &c]));
         assert_eq!(lists[0].total_tx_bytes, etna_len(&a) + etna_len(&c));
         assert_eq!(receipts, 2);
-        // A transaction left out for the byte budget is not a zk gas overflow, and it stays in
-        // the pool for a later block.
+        // Left out for the byte budget: not a zk gas overflow, and it stays in the pool.
         assert!(overflows.is_empty());
         assert!(pool.contains(b.tx_hash()));
 

@@ -142,10 +142,8 @@ where
                 return Ok(LastBlockSearchResult::LookbackExceeded);
             }
             scanned_blocks += 1;
-            // Etna blocks, empty ones included, have no anchor transaction and their extraData
-            // carries no proposal ID. Skip them so a lookup from an Etna head still reaches the
-            // proposal-indexed history below the fork. The fork schedule, not the extraData
-            // length, says which blocks are Etna blocks.
+            // Etna blocks have no anchor and no proposal ID in extraData. Skip them, by fork
+            // schedule, so a lookup from an Etna head reaches the history below the fork.
             if self
                 .provider
                 .chain_spec()

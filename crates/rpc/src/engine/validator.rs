@@ -150,8 +150,7 @@ impl TaikoEngineValidator {
         Self { chain_spec }
     }
 
-    /// Checks Etna body and sidecar invariants on both Engine RPC and direct tree submissions.
-    /// Both callers reject the inbound-only block access list and slot number sentinels.
+    /// Checks Etna body and sidecar invariants, for Engine RPC and direct tree submissions alike.
     fn validate_etna_payload(&self, payload: &TaikoExecutionData) -> Result<(), NewPayloadError> {
         let invalid = |reason| {
             NewPayloadError::other(TaikoPayloadValidationError::InvalidEtnaPayload(reason))
@@ -224,9 +223,8 @@ where
                 !osaka.expected_blob_versioned_hashes.is_empty() ||
                 !osaka.execution_requests.is_empty()
         }) {
-            // Conversion errors avoid the invalid-header cache. Reth may execute concurrently,
-            // so the execution context also ignores legacy sidecar roots. Honest legacy
-            // block_to_payload sidecars remain accepted, including withdrawal-only sidecars.
+            // A conversion error keeps the block out of the invalid-header cache. reth may execute
+            // concurrently, so the execution context ignores legacy sidecar roots as well.
             return Err(NewPayloadError::other(
                 TaikoPayloadValidationError::LegacyOsakaFieldsUnsupported,
             ));
@@ -358,17 +356,16 @@ impl<Types> EngineApiValidator<Types> for TaikoEngineValidator
 where
     Types: PayloadTypes<PayloadAttributes = TaikoPayloadAttributes, ExecutionData = TaikoExecutionData>,
 {
-    /// Applies the standard Osaka Engine API version rules, then the Taiko payload and attribute
-    /// rules for the target timestamp.
+    /// Validates the presence or exclusion of fork-specific fields based on the payload attributes
+    /// and the message version.
     fn validate_version_specific_fields(
         &self,
         version: EngineApiMessageVersion,
         payload_or_attrs: PayloadOrAttributes<'_, Types::ExecutionData, Types::PayloadAttributes>,
     ) -> Result<(), EngineObjectValidationError> {
-        // The standard rules pair each version with its forks, require withdrawals and a parent
-        // beacon root from V3, and reject block access lists and slot numbers before Amsterdam.
-        // Taiko activates Cancun, Prague, and Osaka at Unzen, so earlier targets get -38005.
-        // `PayloadOrAttributes` is not `Copy`, so the standard check gets its own borrowed view.
+        // The standard rules pair each version with its forks. Taiko activates Cancun, Prague and
+        // Osaka at Unzen, so earlier targets get -38005. `PayloadOrAttributes` is not `Copy`, so
+        // the check gets its own borrowed view.
         let standard = match &payload_or_attrs {
             PayloadOrAttributes::ExecutionPayload(payload) => {
                 PayloadOrAttributes::from_execution_payload(*payload)
@@ -410,8 +407,8 @@ where
             }
             return Ok(());
         }
-        // Before Etna, attributes are not normalized here, so the Etna-only byte bound is
-        // rejected explicitly before a payload job can start or an L1 origin can be written.
+        // Pre-Etna attributes are not normalized here, so reject the Etna-only byte bound before a
+        // payload job can start.
         if let PayloadOrAttributes::PayloadAttributes(attributes) = &payload_or_attrs &&
             attributes.max_block_bytes.is_some()
         {
@@ -419,9 +416,9 @@ where
                 TaikoPayloadValidationError::MaxBlockBytesBeforeEtna,
             )));
         }
-        // Before Etna, payload conversion rebuilds Unzen headers with a zero root, so a nonzero
-        // root would be committed into an unimportable block. Fail closed before a payload job
-        // can start.
+        // Zero (the network invariant) and absent roots are equivalent downstream; only a
+        // non-zero root would be silently committed into an unimportable block, so it fails
+        // closed here before a payload job can start.
         if payload_or_attrs.parent_beacon_block_root().is_some_and(|root| !root.is_zero()) {
             return Err(EngineObjectValidationError::InvalidParams(Box::new(
                 TaikoPayloadValidationError::NonZeroParentBeaconBlockRootUnsupported,

@@ -96,8 +96,7 @@ pub fn etna_evm_env() -> EvmEnv<TaikoSpecId> {
     env
 }
 
-/// Returns an Etna execution context with 29-byte extraData (base-fee share 100) and the supplied
-/// beacon root.
+/// Returns an Etna execution context with 29-byte extraData and the supplied beacon root.
 pub fn etna_execution_ctx<'a>(root: B256) -> TaikoBlockExecutionCtx<'a> {
     let mut ctx = unzen_execution_ctx();
     ctx.extra_data = vec![
@@ -108,8 +107,7 @@ pub fn etna_execution_ctx<'a>(root: B256) -> TaikoBlockExecutionCtx<'a> {
     ctx
 }
 
-/// Returns the `EtnaStaking` proxy address built into the chain of [`etna_chain_spec`]: the
-/// decimal chain id 167001, zero padding, then `10003`.
+/// Returns the `EtnaStaking` proxy address built into the [`etna_chain_spec`] chain.
 pub fn etna_test_staking_address() -> Address {
     address!("0x1670010000000000000000000000000000010003")
 }
@@ -232,22 +230,15 @@ pub fn insert_contract(db: &mut InMemoryDB, address: Address, bytecode: Bytecode
     );
 }
 
-/// Installs the EIP-4788 beacon roots and EIP-2935 history storage contracts at their system
-/// addresses, so the block-start writes store values that later code can read back.
+/// Installs the EIP-4788 and EIP-2935 system contracts, so block-start writes can be read back.
 pub fn insert_system_contracts(db: &mut InMemoryDB) {
     insert_contract(db, BEACON_ROOTS_ADDRESS, Bytecode::new_raw(BEACON_ROOTS_CODE.clone()));
     insert_contract(db, HISTORY_STORAGE_ADDRESS, Bytecode::new_raw(HISTORY_STORAGE_CODE.clone()));
 }
 
-/// Returns bytecode that records one word per entry of `values` and then stops.
-///
-/// Each value is code that pushes exactly one word. The values run in order, and the word that
-/// value `i` pushes is stored in storage slot `i` before value `i + 1` runs, so value 0's first
-/// opcode is the contract's first. At most 256 values fit.
-///
-/// # Panics
-///
-/// If `values` has more than 256 entries.
+/// Returns bytecode that runs each entry of `values` (code pushing exactly one word) in order,
+/// stores entry `i`'s word in slot `i` before the next entry runs, then stops. Panics above 256
+/// entries.
 pub fn slot_recorder_bytecode(values: &[&[u8]]) -> Bytecode {
     let mut code = Vec::new();
     for (slot, value) in values.iter().enumerate() {
@@ -264,7 +255,6 @@ pub fn slot_recorder_bytecode(values: &[&[u8]]) -> Bytecode {
 pub struct InjectedDbError;
 
 impl fmt::Display for InjectedDbError {
-    /// Names the injected fault.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("injected database fault")
     }
@@ -290,20 +280,16 @@ fn infallible<T>(result: Result<T, Infallible>) -> Result<T, InjectedDbError> {
 }
 
 impl Database for FailingStorageDb {
-    /// The only fault is the injected one.
     type Error = InjectedDbError;
 
-    /// Reads the account from `inner`.
     fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
         infallible(self.inner.basic(address))
     }
 
-    /// Reads the code from `inner`.
     fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
         infallible(self.inner.code_by_hash(code_hash))
     }
 
-    /// Fails for the `failing` slot and reads every other slot from `inner`.
     fn storage(&mut self, address: Address, index: U256) -> Result<U256, Self::Error> {
         if (address, index) == self.failing {
             return Err(InjectedDbError);
@@ -311,7 +297,6 @@ impl Database for FailingStorageDb {
         infallible(self.inner.storage(address, index))
     }
 
-    /// Reads the block hash from `inner`.
     fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
         infallible(self.inner.block_hash(number))
     }

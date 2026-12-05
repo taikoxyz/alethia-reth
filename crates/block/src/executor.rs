@@ -143,9 +143,8 @@ pub struct TaikoBlockExecutor<'a, Evm, Spec, R: ReceiptBuilder> {
     gas_used: u64,
     /// Flag indicating that zk gas exhausted the block and later transactions must not run.
     zk_gas_exhausted: bool,
-    /// Whether pre-execution already applied the once-per-block start processing: the Etna
-    /// block-start staking call or, before Etna, the legacy anchor context. A repeated
-    /// `apply_pre_execution_changes` skips it.
+    /// Whether `apply_pre_execution_changes` already ran its once-per-block step: the Etna
+    /// block-start call or, before Etna, the anchor context.
     block_start_applied: bool,
 }
 
@@ -164,8 +163,8 @@ where
     where
         Evm: TaikoAnchorEvm + TaikoZkGasEvm,
     {
-        // Before Etna the executor installs the authoritative anchor context through the anchor
-        // system call in `apply_pre_execution_changes`; replay-only derivation must stay off so a
+        // The executor installs the authoritative anchor context through the anchor system
+        // call in `apply_pre_execution_changes`; replay-only derivation must stay off so a
         // missing initialization keeps failing loudly.
         evm.set_anchor_ctx_derivation_enabled(false);
         // The executor owns the per-transaction zk gas bracket (reset, intrinsic charge,
@@ -278,17 +277,16 @@ where
     }
 }
 
-/// Executor hooks that let a build keep filling a block after one candidate overflows the zk gas
-/// budget.
+/// Executor hooks that let transaction selection keep filling a block after one candidate
+/// overflows the zk gas budget.
 ///
-/// Pool selection, Etna given-list builds and Etna prover candidate lists use them. Block import,
-/// sealing, committed-block execution and pre-Etna candidate lists never do, so they keep stopping
-/// at the first zk gas overflow.
+/// Block import, sealing and committed-block execution never use these hooks, so they keep stopping
+/// at the first zk gas overflow; an Etna prover candidate list does.
 pub trait TxSelectionExecutor {
     /// Clears the zk gas exhaustion an overflowed transaction left, so the next candidate can run.
-    /// Only a build that leaves the overflowing transaction out may call this; committed-block
-    /// execution must keep stopping at the first overflow. Call it only between transactions,
-    /// after an overflow error: it discards the in-flight zk gas.
+    /// Only transaction selection may call this; block execution must keep stopping at the first
+    /// overflow. Call it only between transactions, after an overflow error: it discards the
+    /// in-flight zk gas.
     fn clear_zk_gas_exhaustion(&mut self);
 
     /// Returns whether the block zk gas budget can still pay another transaction's intrinsic
@@ -329,13 +327,9 @@ where
 {
     /// Executes a prover candidate block and returns the transactions that were actually committed.
     ///
-    /// Invalid non-anchor transactions are skipped, as in a given-list build. Before Etna, zk gas
-    /// exhaustion stops the list, as Unzen derivation requires. At Etna a transaction that
-    /// overflows the zk gas budget is left out and the rest of the list still runs, matching the
-    /// payload builder's given-list mode; this serves candidate lists such as a forced-inclusion
-    /// singleton build. It does not validate a committed Etna block, since it drops what fails
-    /// instead of failing; [`BlockExecutor::execute_block`] and reth's `Executor::execute` do not
-    /// filter.
+    /// Before Etna, zk gas exhaustion ends the list. At Etna the overflowing transaction is left
+    /// out and the rest still runs, as in a given-list build. This filters a candidate list; it
+    /// does not validate a committed block.
     pub fn execute_block_with_committed_transactions<'tx>(
         mut self,
         transactions: impl IntoIterator<Item = Recovered<&'tx R::Transaction>>,
@@ -376,9 +370,9 @@ where
 /// Shared prover-mode filter: executes a single transaction and classifies the failure.
 ///
 /// Lives on the inherent impl so both [`Self::execute_block_with_committed_transactions`] and the
-/// pre-Etna trait-level [`BlockExecutor::execute_block`] route through one place — the filtering
-/// rules (zk gas truncation, invalid tx, gas-exceeds-block) cannot drift between the two prover
-/// entry points.
+/// trait-level [`BlockExecutor::execute_block`] route through one place — the filtering rules
+/// (zk gas truncation, invalid tx, gas-exceeds-block) cannot drift between the two prover entry
+/// points.
 #[cfg(feature = "prover")]
 impl<E, Spec, R> TaikoBlockExecutor<'_, E, Spec, R>
 where
@@ -422,24 +416,15 @@ where
     <R::Transaction as TransactionEnvelope>::TxType: Send + 'static,
 {
     /// Makes the Etna block-start call: `onBlockStart(generation, missBitmap)` on the spec's
-    /// `EtnaStaking` proxy, from [`ETNA_SYSTEM_CALLER`], with both arguments from this block's own
-    /// `extraData` and exactly [`ETNA_BLOCK_START_CALL_GAS`] gas for the call's frame.
+    /// `EtnaStaking` proxy from [`ETNA_SYSTEM_CALLER`], with exactly [`ETNA_BLOCK_START_CALL_GAS`]
+    /// gas and both arguments from this block's `extraData`.
     ///
-    /// The call counts the missed signatures and stores the candidate snapshot. Like the EIP-2935
-    /// and EIP-4788 writes it is block-start system processing: it changes neither the block's
-    /// gas used, its receipts nor its zk gas, and its logs reach no receipt.
+    /// The call is outside the block's gas used, receipts and zk gas. Its state is committed only
+    /// when it succeeds: a revert or halt drops it and the block stays valid. A target without code
+    /// succeeds, and an empty account there is removed with its storage (EIP-161).
     ///
-    /// Its state is committed only when it succeeds. A revert or an exceptional halt, running out
-    /// of gas included, drops the state and keeps the block valid. A call to an address without
-    /// code succeeds and runs no code; it touches that address, so an empty account there is
-    /// removed with its storage (EIP-161), and it changes no other state.
-    ///
-    /// # Errors
-    ///
-    /// [`BlockExecutionError::Internal`], never a validation error, when the spec has no
-    /// `EtnaStaking` address ([`MissingEtnaStakingAddress`] names the spec's chain), when the EVM
-    /// reports a database or environment fault, or when `extraData` does not decode, which
-    /// pre-execution validation rules out before this call.
+    /// A missing `EtnaStaking` address ([`MissingEtnaStakingAddress`]) or a database fault is an
+    /// internal error, never a validation error.
     fn apply_etna_block_start_call(&mut self) -> Result<(), BlockExecutionError> {
         let block_number: u64 = self.evm.block().number().to();
         let Some(calldata) = etna_block_start_calldata(&self.ctx.extra_data) else {
@@ -466,9 +451,8 @@ where
                 BlockExecutionError::Internal(InternalBlockExecutionError::Other(e.into()))
             })?;
 
-        // The warning names the failure and sizes its data but never logs the data: a reverting
-        // frame can return megabytes, and the warning repeats on every node for every execution
-        // of every block while the call keeps failing.
+        // Log the failure's kind and data length, never the data: a revert can return megabytes, on
+        // every node and for every block.
         match &result {
             ExecutionResult::Success { .. } => self.evm.db_mut().commit(state),
             ExecutionResult::Revert { gas, output, .. } => tracing::warn!(
@@ -512,14 +496,12 @@ where
     /// Result of transaction execution.
     type Result = EthTxResult<E::HaltReason, <R::Transaction as TransactionEnvelope>::TxType>;
 
-    /// Validates the root and `extraData`, runs the EIP-2935 then EIP-4788 system writes, and
-    /// applies the once-per-block start processing.
+    /// Applies any necessary changes before executing the block's transactions.
+    /// NOTE: Here we use a system call to set the Anchor transact sender account information and
+    /// decode the base fee share percentage from the block's extra data.
     ///
-    /// In a non-genesis Etna block that processing is the block-start staking call
-    /// ([`Self::apply_etna_block_start_call`]); the EVM factory installs Etna's fee sharing. Before
-    /// Etna, the legacy marker supplies the fee sharing and the golden-touch nonce for anchor
-    /// execution. A repeated call on the same executor repeats the system writes but never the
-    /// once-per-block processing. Every build, import, prover and witness path runs this method.
+    /// From Etna there is no anchor: this validates the root and `extraData` and, once per block,
+    /// makes the block-start call ([`Self::apply_etna_block_start_call`]).
     fn apply_pre_execution_changes(&mut self) -> Result<(), BlockExecutionError> {
         let is_etna_active = self.spec.is_etna_active(self.evm.block().timestamp().to());
         let block_number = self.evm.block().number().to();
@@ -531,9 +513,7 @@ where
         self.system_caller
             .apply_beacon_root_contract_call(self.ctx.parent_beacon_block_root, &mut self.evm)?;
 
-        // Etna has no anchor, and the EVM factory installs its fixed fee sharing. Make the
-        // block-start call once per block. The genesis has no call: its empty extraData carries
-        // no arguments.
+        // Never in the genesis, whose empty extraData carries no arguments.
         if is_etna_active {
             if !self.block_start_applied && block_number != 0 {
                 self.apply_etna_block_start_call()?;
@@ -607,12 +587,9 @@ where
 
         let (tx_env, tx) = tx.into_parts();
 
-        // Prover inputs encode an unrecoverable signer as the zero address. An Etna block is a
-        // committed list that executes in full, so such a transaction, like a blob transaction
-        // that consensus rejects on import, fails it on every entry point; candidate-list
-        // derivation filters both before execution. Prover builds (including node tests) also
-        // reject an Etna `eth_simulateV1` call without `from`, which reth fills with the zero
-        // address; production builds do not enable this feature.
+        // Prover inputs encode an unrecoverable signer as the zero address. A committed Etna block
+        // executes in full, so such a transaction, like a blob transaction, fails it;
+        // candidate-list derivation filters both before execution.
         #[cfg(feature = "prover")]
         if self.spec.is_etna_active(self.evm.block().timestamp().to()) {
             if *tx.signer() == Address::ZERO {
@@ -750,12 +727,9 @@ where
     }
 
     /// Executes all transactions in a block, applying pre and post execution changes.
-    ///
-    /// Before Etna, prover builds keep the legacy filtering here: invalid non-anchor transactions
-    /// are skipped and zk gas exhaustion stops the block. An Etna block is a committed list, so
-    /// every listed transaction executes as on node import and any failure fails the block.
-    /// Candidate-list derivation at Etna, such as a forced-inclusion singleton build, uses
-    /// [`Self::execute_block_with_committed_transactions`].
+    /// NOTE: For proving system, we skip the invalid transactions directly inside this function.
+    /// From Etna a block is a committed list: every transaction executes as on node import and any
+    /// failure fails the block.
     #[cfg(feature = "prover")]
     fn execute_block(
         mut self,
@@ -847,16 +821,14 @@ mod test {
     use alethia_reth_chainspec::spec::TaikoChainSpec;
     const BENCH_CALLER: Address = Address::with_last_byte(0x30);
 
-    /// Beacon root the block-start call tests commit to.
     const BLOCK_START_ROOT: B256 = B256::repeat_byte(0x42);
 
     /// `PUSH1 1 PUSH1 0 SSTORE STOP`: sets storage slot 0 to 1.
     const SET_SLOT_ZERO: [u8; 6] =
         [opcode::PUSH1, 1, opcode::PUSH1, 0, opcode::SSTORE, opcode::STOP];
 
-    /// Executes one Etna block over `db` under [`etna_chain_spec`] and [`etna_evm_env`]:
-    /// pre-execution, then each of `txs`, then `finish()`, each of which must succeed. Returns the
-    /// state, which records bundle transitions, the block result and the block's finalized zk gas.
+    /// Executes one Etna block (pre-execution, `txs`, `finish()`) and returns the state, the block
+    /// result and the block's finalized zk gas.
     fn run_etna_block(
         db: InMemoryDB,
         ctx: TaikoBlockExecutionCtx<'_>,
@@ -880,8 +852,8 @@ mod test {
         (state, result, zk_gas.finalized_block_zk_gas())
     }
 
-    /// Returns the code of a `CALL` to `target` whose 32-byte calldata is the word `word` pushes.
-    /// It leaves the call's success flag on the stack and the returned word at memory 32.
+    /// Returns the code of a `CALL` to `target` whose calldata is the 32-byte word `word` pushes;
+    /// the returned word lands at memory 32.
     fn call_with_word(word: &[u8], target: Address) -> Vec<u8> {
         let mut code = word.to_vec();
         // memory[0..32] = word; CALL(gas, target, 0, 0, 32, 32, 32).
@@ -906,7 +878,6 @@ mod test {
         code
     }
 
-    /// Returns `address` as a 32-byte word, the way `CALLER` and `ORIGIN` push it.
     fn address_word(address: Address) -> U256 {
         U256::from_be_slice(address.as_slice())
     }
@@ -931,34 +902,26 @@ mod test {
         }
     }
 
-    /// Returns the `Debug` text of `event`'s field `name`, if it has one.
     fn event_field<'a>(event: &'a RecordedEvent, name: &str) -> Option<&'a str> {
         event.iter().find(|(field, _)| *field == name).map(|(_, value)| value.as_str())
     }
 
     impl tracing::Subscriber for EventRecorder {
-        /// Records every event.
         fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
             true
         }
 
-        /// Spans are not recorded; every span gets the same id.
         fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
             tracing::span::Id::from_u64(1)
         }
 
-        /// Spans are not recorded.
         fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
 
-        /// Spans are not recorded.
         fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
 
-        /// Records the event's fields.
         fn event(&self, event: &tracing::Event<'_>) {
-            /// Collects each visited field's name and `Debug` text.
             struct Fields(RecordedEvent);
             impl tracing::field::Visit for Fields {
-                /// Records the field's `Debug` text.
                 fn record_debug(
                     &mut self,
                     field: &tracing::field::Field,
@@ -972,10 +935,8 @@ mod test {
             self.0.lock().expect("recorder lock").push(fields.0);
         }
 
-        /// Spans are not recorded.
         fn enter(&self, _: &tracing::span::Id) {}
 
-        /// Spans are not recorded.
         fn exit(&self, _: &tracing::span::Id) {}
     }
 
@@ -1014,9 +975,9 @@ mod test {
 
         let (mut state, _, _) = run_etna_block(db, ctx, &[]);
 
-        // Slot 0 is the whole 30,000,000 less the first GAS opcode's own 2. Slots 7 and 9 are the
-        // success flags of reading back the beacon root and the parent hash this block's two
-        // system writes stored, so both writes ran before the call.
+        // Slot 0: the whole 30,000,000 less the GAS opcode's 2. Slots 7 and 9: success flags of
+        // reading back the beacon root and the parent hash, so both system writes ran before the
+        // call.
         let recorded: Vec<U256> = (0..11u64)
             .map(|slot| state.storage(staking, U256::from(slot)).expect("db read"))
             .collect();
@@ -1141,8 +1102,8 @@ mod test {
         assert!(is_zk_gas_limit_exceeded(&err), "{err:?}");
     }
 
-    /// A failed call drops its state and keeps the block valid. Its one warning reports the failure
-    /// kind, the gas used and the length of the returned data, never the data itself.
+    /// The one warning reports the failure kind, the gas used and the returned data's length, never
+    /// the data.
     #[test]
     fn failed_etna_block_start_call_leaves_the_state_and_the_block_valid() {
         let staking = etna_test_staking_address();
@@ -1150,8 +1111,7 @@ mod test {
         let tx = recovered_tx(caller, BENCH_SUCCESS_TARGET, 0, 1);
         // (case, code after the store, the warning's verb, a field the warning reports, its value)
         let failures: [(&str, &[u8], &str, &str, &str); 3] = [
-            // REVERT(0, 0x100000): reverts with 1 MiB of data, which the warning reports only by
-            // its length.
+            // REVERT(0, 0x100000): 1 MiB of revert data.
             (
                 "revert",
                 &[opcode::PUSH3, 0x10, 0, 0, opcode::PUSH1, 0, opcode::REVERT],
@@ -1205,10 +1165,8 @@ mod test {
         assert!(recorder.take_matching("block-start staking call").is_empty());
     }
 
-    /// Vectors 3.2 13.aa and 13.ab (CONS-3.2-13): when the staking address holds an empty account
-    /// (zero nonce and balance, no code) with storage, which only a genesis can hold, the call runs
-    /// no code but touches that address, so EIP-161 removes the account with its storage. The
-    /// block stays valid, and the call changes no other state.
+    /// Vectors 3.2 13.aa and 13.ab: the code-less call touches an empty account with storage at the
+    /// staking address, so EIP-161 removes it with its storage; nothing else changes.
     #[test]
     fn etna_block_start_call_removes_an_empty_staking_account_with_its_storage() {
         let staking = etna_test_staking_address();
@@ -1232,8 +1190,7 @@ mod test {
             &[tx],
         );
 
-        // 13.aa: the block is valid, and the account and its storage are gone (13.ab rejects an EL
-        // that keeps either).
+        // 13.aa: the account and its storage are gone.
         assert_eq!(result.receipts.len(), 1);
         assert_eq!(state.basic(staking).expect("db read"), None);
         assert_eq!(state.storage(staking, slot).expect("db read"), U256::ZERO);
@@ -1244,8 +1201,7 @@ mod test {
         assert_eq!(removed.info, None);
         assert_eq!(removed.storage_slot(slot), Some(U256::ZERO));
 
-        // 13.aa: apart from that removal, the block's state, gas, receipts and zk gas are those of
-        // the same block over a state without the account.
+        // 13.aa: everything else equals the same block without the account.
         baseline_state.merge_transitions(BundleRetention::Reverts);
         let baseline_bundle = baseline_state.take_bundle();
         assert_eq!(bundle.state, baseline_bundle.state);
@@ -1401,8 +1357,7 @@ mod test {
         drop(executor);
         assert_eq!(state.storage(staking, U256::from(1u64)).expect("db read"), U256::ZERO);
 
-        // The address comes from the spec, so the error names the spec's chain, not the EVM
-        // environment's chain id 167.
+        // The error names the spec's chain (167000), not the EVM environment's chain id 167.
         let mut spec = etna_chain_spec();
         spec.inner.chain = 167_000.into();
         let mut state = State::builder().with_database(db_with_contracts(&[])).build();
@@ -1453,9 +1408,9 @@ mod test {
 
     #[test]
     fn etna_pre_execution_shares_fees_without_anchor_exemption() {
-        // At Etna the factory's fee context shares the whole base fee with the beneficiary
-        // (21_000 * 10 = 210_000, treasury 0), and pre-execution never issues the legacy anchor
-        // marker, so a golden-touch call to the treasury pays fees like any other transaction.
+        // The factory's fee context gives the beneficiary the whole base fee (21_000 * 10 =
+        // 210_000, treasury 0), and without the anchor marker a golden-touch call to the treasury
+        // pays fees.
         let golden = Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS);
         let treasury = get_treasury_address(167);
         let mut state = State::builder().with_database(db_with_contracts(&[(golden, 0)])).build();

@@ -37,9 +37,8 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 type TestTypes = RethFullAdapter<Arc<TempDatabase<DatabaseEnv>>, TaikoNode>;
 pub type TestNode = FullNode<NodeAdapter<TestTypes>, <TaikoNode as Node<TestTypes>>::AddOns>;
 
-/// Where the fixture's staking mock forwards every call it accepts. The sink records the block
-/// number. No test transaction touches it, so a block's witness holds the sink's code only when
-/// the block's start call got past the mock's writes.
+/// Where the staking mock forwards every call it accepts. No test transaction touches it, so a
+/// witness holds its code only when the block-start call got past the mock's writes.
 pub const STAKING_SINK: Address = Address::with_last_byte(0x55);
 
 /// Chain id of `fixtures/etna-genesis.json`.
@@ -50,17 +49,13 @@ fn fixture_staking_address() -> Address {
     etna_staking_address(FIXTURE_CHAIN_ID).expect("the fixture chain has an EtnaStaking address")
 }
 
-/// Accounts that [`fixture_chain_spec`] adds to the fixture genesis for the Etna block-start call:
-/// a staking mock at the chain's `EtnaStaking` address and the [`STAKING_SINK`] it calls.
+/// Genesis accounts for the Etna block-start call: a staking mock at the chain's `EtnaStaking`
+/// address and the [`STAKING_SINK`] it calls.
 ///
-/// This is the fixture's one seam for the real `EtnaStaking` predeploys: integration replaces
-/// this body with them, and the mock-slot assertions ([`staking_mock_record`]) with checks of
-/// their storage.
-///
-/// The mock reverts unless its caller is the system caller. It then stores the call's first
-/// argument (the generation) in slot 0, its second (the miss bitmap) in slot 1 and the block
-/// number in slot 2, calls the sink with all its gas, and emits one log. It reverts when the
-/// generation is `0xdead` and stops otherwise. The sink stores the block number in its slot 0.
+/// The mock reverts unless called by the system caller. It stores the generation in slot 0, the
+/// miss bitmap in slot 1 and the block number in slot 2, calls the sink with all its gas and emits
+/// one log, then reverts when the generation is `0xdead`. The sink stores the block number in its
+/// slot 0.
 pub fn fixture_staking_alloc() -> Vec<(Address, GenesisAccount)> {
     use reth_revm::state::bytecode::opcode;
     // Jump destinations: offsets of the two `JUMPDEST`s below.
@@ -201,8 +196,6 @@ pub fn fixture_attributes(timestamp: u64) -> TaikoPayloadAttributes {
             timestamp: U256::from(timestamp),
             mix_hash: B256::ZERO,
             tx_list: Some(Bytes::from_static(&[0xc0])),
-            // Etna targets carry the full base-fee share, generation 0, L1 anchor block 1 and an
-            // empty miss bitmap.
             extra_data: if timestamp >= 100 {
                 etna_extra_data(0, 0)
             } else {
@@ -219,13 +212,11 @@ pub fn fixture_attributes(timestamp: u64) -> TaikoPayloadAttributes {
             signature: [0; 65],
         },
         anchor_transaction: None,
-        // Every Etna target carries the driver's block-size bound.
         max_block_bytes: (timestamp >= 100).then_some(124_000),
     }
 }
 
-/// Returns `attrs` with Etna `extraData` carrying `generation`, L1 anchor block 1 and
-/// `miss_bitmap`, the block-start call's two arguments.
+/// Returns `attrs` with Etna `extraData` carrying `generation` and `miss_bitmap`.
 pub fn with_extra(
     mut attrs: TaikoPayloadAttributes,
     generation: u64,
@@ -235,8 +226,7 @@ pub fn with_extra(
     attrs
 }
 
-/// Returns the 29-byte Etna `extraData` with byte 0 = 100, `generation`, L1 anchor block 1 and
-/// `miss_bitmap`, all big-endian.
+/// Returns Etna `extraData`: byte 0 = 100, `generation`, L1 anchor block 1, `miss_bitmap`.
 fn etna_extra_data(generation: u64, miss_bitmap: u128) -> Bytes {
     assert!(generation < 1 << 48, "generation {generation} does not fit 48 bits");
     let mut extra_data = [0u8; 29];
@@ -247,9 +237,8 @@ fn etna_extra_data(generation: u64, miss_bitmap: u128) -> Bytes {
     Bytes::copy_from_slice(&extra_data)
 }
 
-/// What the staking mock of [`fixture_staking_alloc`] has recorded at the node's latest block:
-/// its slots 0 (generation), 1 (miss bitmap) and 2 (block number), then the sink's slot 0 (block
-/// number). An unset slot reads as zero.
+/// Returns the staking mock's slots 0 (generation), 1 (miss bitmap) and 2 (block number), then the
+/// sink's slot 0 (block number), at the node's latest block.
 pub fn staking_mock_record(node: &TestNode) -> (U256, U256, U256, U256) {
     use reth_storage_api::{StateProvider, StateProviderFactory};
     let state = node.provider.latest().unwrap();
@@ -568,10 +557,9 @@ pub async fn execution_witness(
     .await?
 }
 
-/// Re-executes `built` on `node` through the derived-block path and checks that it reproduces the
-/// block's zk gas, state root and header, and that the node's block and tx-list witnesses agree
-/// and hold every system contract the block start reads: the EIP-4788 and EIP-2935 contracts and,
-/// in an Etna block whose parent state has code there, the staking proxy.
+/// Re-executes `built` through the derived-block path and checks that it reproduces the block's zk
+/// gas, state root and header, and that the block and tx-list witnesses agree and hold every system
+/// contract the block start reads.
 pub async fn assert_execution_parity(node: &TestNode, built: &Built) -> eyre::Result<()> {
     use alethia_reth_block::derived_block::{assemble_filtered_block, execute_derived_block};
     use alethia_reth_chainspec::hardfork::TaikoHardforks;

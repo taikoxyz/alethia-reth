@@ -553,8 +553,7 @@ fn etna_header_requires_empty_withdrawals_and_requests_and_zero_blob_gas() {
 #[test]
 fn etna_header_requires_the_29_byte_extra_data_layout() {
     let consensus = test_consensus(etna_chain_spec());
-    // `primitives::etna` covers every length; a Shasta-shaped 7-byte header, the old 13-byte layout
-    // without a miss bitmap and one byte too many check the wiring.
+    // A Shasta-shaped 7-byte header, the old 13-byte layout and one byte too many check the wiring.
     let mut too_long = etna_extra_data().to_vec();
     too_long.push(0);
     for extra_data in
@@ -615,9 +614,7 @@ fn etna_rejects_a_block_that_commits_to_withdrawals() {
 /// Block reader that knows one block: the grandparent of the header under test.
 #[derive(Debug)]
 struct GrandparentReader {
-    /// Grandparent hash.
     hash: B256,
-    /// Grandparent timestamp.
     timestamp: u64,
 }
 
@@ -819,9 +816,8 @@ fn eip4396_formula_vectors_hold_at_header_validation() {
     );
 }
 
-/// The `baseFeePerGas` header vectors in taiko-mono's `rules/vectors/3.2.md` at `e740a4f64`
-/// (chain id 167000). Their row that accepts a later block whose base fee follows the EIP-4396
-/// adjustment within the chain's bounds is covered by the formula vectors' accept rows above.
+/// The `baseFeePerGas` header vectors in taiko-mono's `rules/vectors/3.2.md` at `e740a4f64` (chain
+/// id 167000); the formula vectors above cover their plain accept row.
 #[test]
 fn base_fee_field_vectors_hold_at_header_validation() {
     use crate::eip4396::{

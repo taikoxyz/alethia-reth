@@ -163,10 +163,11 @@ fn reward_beneficiary<CTX: ContextTr>(
         );
 
         // If the transaction is not an anchor transaction, we share the base fee income with the
-        // coinbase and treasury. Sharing requires authoritative block fee context, installed
-        // by the EVM factory at Etna or by the legacy anchor system call. Derived legacy replay
-        // contexts have no header percentage and retain their historical no-redistribution
-        // behavior.
+        // coinbase and treasury. Sharing requires the authoritative context installed by the
+        // anchor system call: a context derived for replay-style execution carries no
+        // basefee-share percentage (it comes from block extra data), so redistribution stays
+        // disabled there, matching pre-existing replay behavior. At Etna the EVM factory installs
+        // the authoritative context instead.
         if !ctx.matches_legacy_anchor(
             tx_caller,
             tx_nonce,

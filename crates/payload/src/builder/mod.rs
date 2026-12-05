@@ -205,8 +205,7 @@ fn next_block_env_attributes(
     }
 }
 
-/// Checks that the sealed block's executionBlock, measured by [`execution_block_length`], is at
-/// most `max_block_bytes` long.
+/// Checks that the sealed block's [`execution_block_length`] is at most `max_block_bytes`.
 fn ensure_within_max_block_bytes(
     block: &SealedBlock<Block>,
     max_block_bytes: u64,
@@ -469,8 +468,7 @@ mod tests {
         spec
     }
 
-    /// Normalizes an Etna pool job with a 45M gas limit, a 1 gwei base fee, 29-byte extraData and
-    /// a non-zero beacon root, and returns its parent with it.
+    /// Returns an Etna pool job (45M gas limit, 1 gwei base fee) and its parent.
     fn etna_job() -> (SealedHeader, TaikoPayloadBuilderAttributes) {
         let mut config = test_payload_config(None);
         config.attributes.base_fee_per_gas = U256::from(1_000_000_000_u64);
@@ -483,9 +481,8 @@ mod tests {
         (config.parent_header.as_ref().clone(), attributes)
     }
 
-    /// Assembles the block the Etna builder seals for `attributes` on `parent`, through the
-    /// builder's own block environment and the real assembler, after one transaction with a log,
-    /// `gas_used` gas and `zk_gas` zk gas.
+    /// Assembles, with the builder's block environment and the real assembler, the block an Etna
+    /// job seals after one transaction with a log, `gas_used` gas and `zk_gas` zk gas.
     fn assemble_etna_block(
         parent: &SealedHeader,
         attributes: &TaikoPayloadBuilderAttributes,

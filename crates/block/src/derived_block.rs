@@ -64,10 +64,9 @@ fn attributes_from_derived_block(
 /// Executes a candidate derived block in prover mode.
 ///
 /// Invalid non-anchor transactions are dropped. Before Etna zk gas exhaustion stops the list; at
-/// Etna the overflowing transaction is left out and the rest still runs, as in the payload
-/// builder's given-list mode. At Etna this suits candidate lists such as a forced-inclusion
-/// singleton build, but it does not validate a committed Etna block, whose listed transactions
-/// all execute without filtering or truncation: use reth's `Executor::execute` for that.
+/// Etna the overflowing transaction is left out and the rest still runs. This does not validate a
+/// committed Etna block, whose transactions all execute unfiltered: use reth's `Executor::execute`
+/// for that.
 pub fn execute_derived_block<DB>(
     evm_config: &TaikoEvmConfig,
     parent_header: &SealedHeader,
@@ -297,8 +296,7 @@ mod tests {
                 txs.iter().map(|t| t.signer()).collect(),
             )
         };
-        // A committed Etna block executes every listed transaction and must not filter or
-        // truncate, through the trait executor and reth's `Executor::execute` alike. The zero
+        // A committed Etna block must not filter or truncate, on either execution path. The zero
         // address is funded so only the signer check rejects that case.
         let accounts = [(TEST_CALLER, 0), (Address::ZERO, 0)];
         let execute_committed = |block: &RecoveredBlock<Block>| {
@@ -328,8 +326,7 @@ mod tests {
                 assert!(matched, "{path} {name}: {error}");
             }
         };
-        // Every failing first transaction is left out and the valid one still runs: at Etna a zk
-        // gas overflow does not end a candidate list, as in the payload builder's given-list mode.
+        // Every failing first transaction is left out and the valid one still runs.
         for (name, first, error_text) in [
             ("duplicate", valid.clone(), "nonce"),
             ("nonce", invalid_nonce, "nonce"),

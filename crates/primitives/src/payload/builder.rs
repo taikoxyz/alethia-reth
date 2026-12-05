@@ -56,18 +56,15 @@ pub struct TaikoPayloadBuilderAttributes {
     pub base_fee_per_gas: u64,
     /// The transactions inside the L2 block.
     ///
-    /// - `None`: Transactions are selected from the mempool.
-    /// - `Some(vec)`: The decoded provided transaction list is executed in order.
+    /// - `None`: Transactions should be selected from the mempool (new mode).
+    /// - `Some(vec)`: Use the provided transaction list (legacy mode).
     pub transactions: Option<Vec<Recovered<TransactionSigned>>>,
     /// The extra data for the L2 block.
     pub extra_data: Bytes,
-    /// Optional prebuilt anchor transaction required for pre-Etna pool selection.
+    /// Prebuilt anchor transaction for new mode, decoded and recovered.
     pub anchor_transaction: Option<Recovered<TransactionSigned>>,
-    /// Upper bound on the built block's executionBlock length, `rlp([header, [tx…]])` including
-    /// its outer list header and with every transaction, legacy included, an RLP byte string of
-    /// its EIP-2718 bytes.
-    ///
-    /// `Some` (at least [`ETNA_MIN_MAX_BLOCK_BYTES`]) on every Etna job and `None` before Etna.
+    /// Upper bound on the built block's executionBlock length
+    /// ([`crate::etna::execution_block_length`]): `Some` on every Etna job and `None` before Etna.
     pub max_block_bytes: Option<u64>,
 }
 
@@ -102,9 +99,9 @@ impl PayloadAttributes for TaikoPayloadBuilderAttributes {
 impl TaikoPayloadBuilderAttributes {
     /// Creates a new payload builder for the given parent block and the attributes.
     ///
-    /// Normalizes the attributes under the pre-Etna rules and stamps the payload ID with
-    /// [`PAYLOAD_ID_VERSION_V2`]; callers that want a different version byte should invoke
-    /// [`payload_id_taiko`] directly.
+    /// Derives the unique [`PayloadId`] for the given parent and attributes, stamped with the
+    /// [`PAYLOAD_ID_VERSION_V2`] byte, under the pre-Etna rules.
+    /// Callers that want a different version byte should invoke [`payload_id_taiko`] directly.
     pub fn try_new(
         parent: B256,
         attributes: TaikoPayloadAttributes,
@@ -112,14 +109,8 @@ impl TaikoPayloadBuilderAttributes {
         Self::try_new_for_fork(parent, attributes, false)
     }
 
-    /// Normalizes payload attributes under the rules active at the target timestamp.
-    ///
-    /// Every job requires `blockMetadata.timestamp` to equal the attributes' timestamp. Etna jobs
-    /// also require a non-zero beacon root, 29-byte extraData with a base-fee share of
-    /// [`ETNA_BASEFEE_SHARING_PCTG`], empty withdrawals, no anchor transaction, a `maxBlockBytes`
-    /// of at least [`ETNA_MIN_MAX_BLOCK_BYTES`] and a given `txList`, if any, that decodes in full;
-    /// pre-Etna jobs reject `maxBlockBytes` and a non-zero root, and build an empty block from a
-    /// `txList` that does not decode.
+    /// Normalizes payload attributes under the rules of the target fork and rejects those that
+    /// break them. Every job requires `blockMetadata.timestamp` to equal the attributes' timestamp.
     pub fn try_new_for_fork(
         parent: B256,
         attributes: TaikoPayloadAttributes,
@@ -181,11 +172,8 @@ impl TaikoPayloadBuilderAttributes {
                 .parent_beacon_block_root
                 .is_some_and(|root| !root.is_zero())
             {
-                // Pre-Etna payload conversion reconstructs the Unzen zero-root convention. Although
-                // `block_to_payload` preserves header roots in its Osaka sidecar, accepting a
-                // non-zero root here would build a header that pre-Etna import rejects. Re-check at
-                // job creation so callers outside the Engine RPC validation path retain the same
-                // invariant.
+                // A non-zero root would build a header that pre-Etna import rejects. Engine
+                // validation already refuses it; this covers every other route into a payload job.
                 return Err(alloy_rlp::Error::Custom(
                     "non-zero parent_beacon_block_root is unsupported on Taiko",
                 ));
@@ -202,12 +190,10 @@ impl TaikoPayloadBuilderAttributes {
                 None
             }
             Some(tx_list_bytes) => {
-                // Given-list mode: decode and recover the provided transactions, skipping any that
-                // fail signer recovery. Before Etna a list that cannot be decoded mines an empty
-                // block, as Unzen derivation requires. An Etna list comes straight from the
-                // consensus app, and an empty Etna build is the evidence that lets a
-                // forced-inclusion transaction be skipped, so a list that cannot be decoded is an
-                // invalid parameter there instead.
+                // Legacy mode: decode and recover the provided transactions, skipping any that
+                // fail signer recovery. If the list itself cannot be decoded, mine an empty block.
+                // At Etna an undecodable list is an invalid parameter instead: an empty build there
+                // is the evidence that lets a forced-inclusion transaction be skipped.
                 let decoded = if is_etna_active {
                     alloy_rlp::decode_exact(tx_list_bytes)
                 } else {
@@ -311,9 +297,9 @@ impl TaikoPayloadBuilderAttributes {
 
 /// Generates the payload id for the configured payload from the [`TaikoPayloadAttributes`].
 ///
-/// Returns an 8-byte identifier by hashing the payload components with sha256 hash, with
-/// `payload_version` stamped into the first byte. A zero parent beacon block root is hashed like an
-/// absent one; a job with `maxBlockBytes` (every Etna job) appends `0x01 ‖ u64_be(maxBlockBytes)`.
+/// Returns an 8-byte identifier by hashing the payload components with sha256 hash.
+/// A zero parent beacon block root is hashed like an absent one, and a job with `maxBlockBytes`
+/// appends `0x01 ‖ u64_be(maxBlockBytes)`.
 pub fn payload_id_taiko(
     parent: &B256,
     attributes: &TaikoPayloadAttributes,
@@ -330,9 +316,8 @@ pub fn payload_id_taiko(
         hasher.update(buf);
     }
 
-    // A zero root builds the same pre-Etna block as an absent one. Hashing neither keeps
-    // FCUv3 IDs equal to V2-era IDs and to the drivers' stored fingerprints. Etna build roots
-    // are nonzero, so they are always hashed.
+    // A zero root builds the same pre-Etna block as an absent one. Hashing neither keeps FCUv3 IDs
+    // equal to V2-era IDs and to the drivers' stored fingerprints.
     if let Some(root) =
         attributes.payload_attributes.parent_beacon_block_root.filter(|root| !root.is_zero())
     {
@@ -454,7 +439,6 @@ mod test {
         }
     }
 
-    /// Valid Etna attributes with the requested byte bound.
     fn etna_attrs(max_block_bytes: Option<u64>) -> TaikoPayloadAttributes {
         let mut attributes = create_payload_attrs(1000, None, 1);
         attributes.payload_attributes.parent_beacon_block_root = Some(B256::repeat_byte(0x33));
@@ -499,8 +483,7 @@ mod test {
         assert_eq!(attrs.max_block_bytes, Some(124_000));
         assert_eq!(attrs.transactions.as_deref(), Some([].as_slice()));
 
-        // A given list that does not decode is an invalid parameter at Etna, never an empty
-        // build, while the same bytes still build an empty block before Etna.
+        // An undecodable given list is an invalid parameter at Etna and an empty block before.
         let undecodable = Bytes::from_static(&[0xc1, 0x05]);
         let mut malformed = etna_attrs(Some(124_000));
         malformed.block_metadata.tx_list = Some(undecodable.clone());
@@ -513,15 +496,12 @@ mod test {
             .expect("an undecodable pre-Etna txList still normalizes");
         assert_eq!(attrs.transactions.as_deref(), Some([].as_slice()));
 
-        // Etna withdrawals must be empty.
         let mut withdrawals = etna_attrs(Some(124_000));
         withdrawals.payload_attributes.withdrawals = Some(vec![Withdrawal::default()]);
         let err = TaikoPayloadBuilderAttributes::try_new_for_fork(B256::ZERO, withdrawals, true)
             .expect_err("Etna withdrawals must be rejected");
         assert!(err.to_string().contains("withdrawals"), "{err}");
 
-        // Etna extraData[0] is the base-fee sharing percentage, fixed at 100 so the beneficiary
-        // receives every base fee.
         let mut share = etna_attrs(Some(124_000));
         share.block_metadata.extra_data =
             Bytes::from_static(&hex!("6300000000000100000000010280000000000000000000000000000001"));
@@ -529,7 +509,6 @@ mod test {
             .expect_err("an Etna basefeeSharingPctg other than 100 must be rejected");
         assert!(err.to_string().contains("basefeeSharingPctg"), "{err}");
 
-        // The 13-byte layout without a miss bitmap is no longer an Etna extraData.
         let mut short = etna_attrs(Some(124_000));
         short.block_metadata.extra_data =
             Bytes::from_static(&[100, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 9]);
@@ -641,7 +620,6 @@ mod test {
         assert_eq!(payload_id_taiko(&B256::ZERO, &attributes, PAYLOAD_ID_VERSION_V2), expected);
     }
 
-    /// Overwrites byte `index` of the attributes' extraData with `value`.
     fn set_extra_data_byte(attributes: &mut TaikoPayloadAttributes, index: usize, value: u8) {
         let mut extra_data = attributes.block_metadata.extra_data.to_vec();
         extra_data[index] = value;

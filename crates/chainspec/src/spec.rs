@@ -167,18 +167,14 @@ impl TaikoExecutorSpec for TaikoChainSpec {
         self.inner.hardforks.fork(fork)
     }
 
-    /// Returns the `EtnaStaking` proxy address built in for this spec's chain id, so custom
-    /// chainspecs follow the same per-chain rule as the built-in networks.
+    /// Returns the `EtnaStaking` proxy address built in for this spec's chain id.
     fn etna_staking_address(&self) -> Option<Address> {
         alethia_reth_primitives::addresses::etna_staking_address(self.inner.chain.id())
     }
 }
 
-/// Error returned when Etna is scheduled on a chain without a built-in `EtnaStaking` proxy
-/// address.
-///
-/// Every Etna block starts with a call to that proxy, which the EL makes without reading L1, so
-/// such a chain must not start.
+/// Error returned when Etna is scheduled on a chain without a built-in `EtnaStaking` proxy address.
+/// Every Etna block starts with a call to that proxy, so such a chain must not start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MissingEtnaStakingAddress {
     /// Chain id whose address lookup found no `EtnaStaking` proxy address.
@@ -198,10 +194,8 @@ impl Display for MissingEtnaStakingAddress {
 
 impl std::error::Error for MissingEtnaStakingAddress {}
 
-/// Refuses a spec that schedules Etna without a built-in `EtnaStaking` proxy address.
-///
-/// Etna counts as scheduled at any condition other than [`ForkCondition::Never`]. The error
-/// carries `spec.chain().id()`, the chain id the address lookup used.
+/// Refuses a spec that schedules Etna (any condition other than [`ForkCondition::Never`]) without a
+/// built-in `EtnaStaking` proxy address.
 pub fn validate_etna_staking_address<S: TaikoExecutorSpec + EthChainSpec>(
     spec: &S,
 ) -> Result<(), MissingEtnaStakingAddress> {
@@ -216,24 +210,14 @@ pub fn validate_etna_staking_address<S: TaikoExecutorSpec + EthChainSpec>(
 /// Helper trait for applying Taiko devnet specific overrides.
 pub trait TaikoDevnetConfigExt {
     /// Returns a cloned [`TaikoChainSpec`] with the Unzen hardfork activation timestamp updated
-    /// when the chainspec targets the Taiko devnet. Returns `None` for other networks and when
-    /// `timestamp == 0` (canonical devnet already activates Unzen at genesis).
-    ///
-    /// This override and [`Self::clone_with_devnet_etna_timestamp`] are mutually exclusive. It
-    /// returns `None` when the spec schedules Etna (any activation other than
-    /// [`ForkCondition::Never`]), since `timestamp` could move Unzen, Cancun and Prague past Etna.
+    /// when the chainspec targets the Taiko devnet. Returns `None` for other networks.
+    /// Also `None` when the spec schedules Etna, since the override could move Unzen past it.
     fn clone_with_devnet_unzen_timestamp(&self, timestamp: u64) -> Option<Self>
     where
         Self: Sized;
-    /// Returns a devnet spec activating Etna at `timestamp`, preserving custom allocations.
-    ///
-    /// All Genesis fields outside `alloc` must match canonical devnet; otherwise returns `None`.
-    /// Zero activates Etna at genesis.
-    ///
-    /// This override and [`Self::clone_with_devnet_unzen_timestamp`] are mutually exclusive. It
-    /// rebuilds the fork table from canonical devnet, so it returns `None` when the spec activates
-    /// Unzen other than canonical devnet does instead of dropping that activation. A spec parsed
-    /// from Genesis JSON carries no Taiko forks and is accepted.
+    /// Returns a devnet spec activating Etna at `timestamp` (zero: at genesis), preserving custom
+    /// allocations. Returns `None` unless every Genesis field outside `alloc` matches canonical
+    /// devnet, or when the spec activates Unzen other than canonical devnet does.
     fn clone_with_devnet_etna_timestamp(&self, timestamp: u64) -> Option<Self>
     where
         Self: Sized;
@@ -241,12 +225,9 @@ pub trait TaikoDevnetConfigExt {
 
 impl TaikoDevnetConfigExt for TaikoChainSpec {
     /// Returns a cloned [`TaikoChainSpec`] with the Unzen hardfork activation timestamp updated
-    /// when the chainspec targets the Taiko devnet. Returns `None` for other networks and when
-    /// `timestamp == 0` (canonical devnet already activates Unzen at genesis).
-    ///
-    /// This override and [`Self::clone_with_devnet_etna_timestamp`] are mutually exclusive. It
-    /// returns `None` when the spec schedules Etna (any activation other than
-    /// [`ForkCondition::Never`]), since `timestamp` could move Unzen, Cancun and Prague past Etna.
+    /// when the chainspec targets the Taiko devnet. Returns `None` for other networks or when
+    /// `timestamp == 0` (the default devnet config already activates Unzen at genesis).
+    /// Also `None` when the spec schedules Etna, since the override could move Unzen past it.
     fn clone_with_devnet_unzen_timestamp(&self, timestamp: u64) -> Option<Self>
     where
         Self: Sized,
@@ -284,17 +265,8 @@ impl TaikoDevnetConfigExt for TaikoChainSpec {
 
         Some(cloned)
     }
-    /// Returns a devnet spec activating Etna at `timestamp`, preserving custom allocations.
-    ///
-    /// All Genesis fields outside `alloc` must match canonical devnet; otherwise returns `None`.
-    ///
-    /// Zero activates Etna at genesis. The canonical devnet activates Unzen at genesis, so every
-    /// timestamp keeps Etna at or after Unzen.
-    ///
-    /// This override and [`Self::clone_with_devnet_unzen_timestamp`] are mutually exclusive. It
-    /// rebuilds the fork table from canonical devnet, so it returns `None` when the spec activates
-    /// Unzen other than canonical devnet does instead of dropping that activation. A spec parsed
-    /// from Genesis JSON carries no Taiko forks and is accepted.
+    /// Rebuilds the spec from canonical devnet's fork table plus Etna at `timestamp`, keeping the
+    /// custom `alloc`.
     fn clone_with_devnet_etna_timestamp(&self, timestamp: u64) -> Option<Self>
     where
         Self: Sized,
@@ -370,10 +342,8 @@ pub trait TaikoExecutorSpec: EthExecutorSpec {
     }
 
     /// Returns the `EtnaStaking` proxy address that every Etna block's start call targets, or
-    /// `None` when the chain has none.
-    ///
-    /// The method has no default, so every implementer chooses an address. A spec that schedules
-    /// Etna and returns `None` fails [`validate_etna_staking_address`] and must not start.
+    /// `None` when the chain has none. There is no default: a spec that schedules Etna and returns
+    /// `None` fails [`validate_etna_staking_address`].
     fn etna_staking_address(&self) -> Option<Address>;
 }
 
@@ -387,8 +357,7 @@ mod test {
     fn devnet_unzen_override_refuses_a_spec_from_the_etna_override() {
         for etna in [0, 100] {
             let spec = TAIKO_DEVNET.clone_with_devnet_etna_timestamp(etna).unwrap();
-            // The genesis hash alone would let the override through and move Unzen, Cancun and
-            // Prague past Etna.
+            // The genesis hash alone would let the override through and move Unzen past Etna.
             assert_eq!(spec.genesis_hash(), crate::TAIKO_DEVNET_GENESIS_HASH);
             assert_eq!(spec.clone_with_devnet_unzen_timestamp(etna + 42), None, "Etna at {etna}");
         }

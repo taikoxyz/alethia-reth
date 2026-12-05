@@ -19,9 +19,8 @@ use crate::{
 };
 use alethia_reth_primitives::ETNA_BASEFEE_SHARING_PCTG;
 
-/// Returns the fee context every Etna EVM starts with. Etna has no anchor transaction and fixes
-/// the base-fee share, so block execution, simulation and replay alike give the beneficiary all
-/// base fees and grant no anchor exemption. Earlier forks start without one.
+/// Returns the fee context every Etna EVM starts with: the fixed base-fee share and no anchor
+/// exemption. Earlier forks start without one.
 fn etna_fee_context(spec_id: TaikoSpecId) -> Option<TaikoEvmExtraExecutionCtx> {
     spec_id.is_enabled_in(TaikoSpecId::ETNA).then(|| {
         TaikoEvmExtraExecutionCtx::for_anchorless_block(u64::from(ETNA_BASEFEE_SHARING_PCTG))

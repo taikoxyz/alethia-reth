@@ -367,19 +367,16 @@ fn etna_pool_refuses_and_drops_transactions_no_etna_block_can_carry() -> eyre::R
     })
 }
 
-/// Attributes of the first Etna block in the block-start call tests: one plain transaction,
-/// generation 1 and miss bitmap 5.
+/// Attributes of the first Etna block: one plain transaction, generation 1 and miss bitmap 5.
 fn first_staking_block_attributes() -> TaikoPayloadAttributes {
     use alloy_primitives::{Address, Bytes};
     let tx = signed_tx(0, false, Address::with_last_byte(0x21), Bytes::new());
     with_extra(with_txs(fixture_attributes(100), &[tx]), 1, 5)
 }
 
-/// Every Etna block calls the staking mock with the generation and miss bitmap of its own
-/// `extraData`, and the mock records them and the block number on the builder and on the importer.
-/// The call stays out of the receipts, the logs bloom, gasUsed, zk gas and the block's call
-/// traces, leaves the system caller without nonce or balance, and the auth RPC names the address
-/// it targets.
+/// Every Etna block calls the staking mock with its own generation and miss bitmap, on the builder
+/// and on the importer. The call stays out of receipts, the logs bloom, gasUsed, zk gas and call
+/// traces, and leaves the system caller without nonce or balance.
 #[test]
 fn etna_block_start_call_takes_its_arguments_from_each_block() -> eyre::Result<()> {
     run_live_test(async {
@@ -460,10 +457,9 @@ fn etna_block_start_call_takes_its_arguments_from_each_block() -> eyre::Result<(
     })
 }
 
-/// A block-start call that reverts after all its writes leaves a valid block and none of its
-/// state, and the block's witness still holds what the failed call read, so a guest replays it.
-/// A given list whose only transaction is dropped still makes the call, and the call alone sets
-/// the block's state root.
+/// A block-start call that reverts after its writes leaves a valid block and none of its state, and
+/// the witness still holds what the failed call read. A given list whose only transaction is
+/// dropped still makes the call, which alone sets the state root.
 #[test]
 fn failed_and_singleton_block_start_calls_keep_blocks_valid() -> eyre::Result<()> {
     run_live_test(async {

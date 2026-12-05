@@ -35,9 +35,8 @@ use reth_primitives_traits::{AlloyBlockHeader, SealedBlock};
 use reth_provider::{CanonStateNotificationStream, CanonStateSubscriptions};
 use tracing::{debug, info};
 
-/// Builds reth's Ethereum transaction pool with [`EtnaTxSizeValidator`] around its validator.
-///
-/// Everything else matches reth's `EthereumPoolBuilder`.
+/// Builds reth's Ethereum transaction pool as `EthereumPoolBuilder` does, with
+/// [`EtnaTxSizeValidator`] around its validator.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TaikoPoolBuilder;
 
@@ -123,12 +122,8 @@ where
     }
 }
 
-/// Each time the canonical head moves from a pre-Etna block to an Etna block, removes the pooled
-/// transactions no Etna block can carry: [`EtnaTxSizeValidator`] admitted them before Etna, and
-/// from then on it refuses them.
-///
-/// Only those transactions leave the pool; a sender's later nonces stay queued behind the gap,
-/// where a replacement can fill it.
+/// When the canonical head moves from a pre-Etna block to an Etna block, removes the pooled
+/// transactions no Etna block can carry. A sender's later nonces stay queued behind the gap.
 async fn remove_oversized_at_etna<Pool: TransactionPool>(
     pool: Pool,
     mut heads: CanonStateNotificationStream,
@@ -185,12 +180,9 @@ impl PoolTransactionError for EtnaTxSizeExceeded {
     }
 }
 
-/// Pool validator that, once the head block is an Etna block, refuses every transaction whose
-/// [`etna_tx_length`](alethia_reth_primitives::etna::etna_tx_length) exceeds
-/// [`etna_max_tx_length`], which no Etna block can carry, and otherwise defers to `inner`.
-///
-/// Such a transaction would otherwise stay in the pool for good: every Etna build leaves it out,
-/// which neither evicts it nor frees its sender's later nonces.
+/// Pool validator that, once the head block is an Etna block, refuses every transaction longer than
+/// [`etna_max_tx_length`] and otherwise defers to `inner`. No Etna block can carry such a
+/// transaction, and no build would ever evict it.
 #[derive(Debug)]
 pub struct EtnaTxSizeValidator<V> {
     /// The validator every transaction that fits goes on to.

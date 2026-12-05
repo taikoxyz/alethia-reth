@@ -128,8 +128,8 @@ fn taiko_blob_excess_gas_and_price(spec: TaikoSpecId) -> Option<BlobExcessGasAnd
 ///
 /// Unzen activates Cancun semantics, which require a parent beacon block root for block execution.
 /// Imported payloads can supply an explicit value, but local next-block building falls back to the
-/// zero root when Unzen is active. Etna's non-zero root rule is enforced by consensus and by block
-/// execution (`TaikoBlockExecutor::apply_pre_execution_changes`), not here.
+/// zero root when Unzen is active.
+/// Etna's non-zero root rule is enforced by consensus and block execution, not here.
 fn normalize_parent_beacon_block_root(
     is_unzen_active: bool,
     parent_beacon_block_root: Option<B256>,
@@ -258,9 +258,6 @@ impl ConfigureEvm for TaikoEvmConfig {
 
     /// Returns the configured [`BlockExecutorFactory::ExecutionCtx`] for `parent + 1`
     /// block.
-    ///
-    /// The Etna non-zero root is enforced when the block executor applies pre-execution changes,
-    /// so simulations that never run them, such as tx-pool preselection, can use this context.
     fn context_for_next_block(
         &self,
         parent: &SealedHeader,

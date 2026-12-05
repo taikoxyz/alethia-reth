@@ -14,8 +14,7 @@ pub const MAX_GAS_TARGET_PERCENT: u64 = 95;
 pub const ELASTICITY_MULTIPLIER: u64 = 2;
 /// EIP-4396 block-time target of Shasta and Unzen blocks, in seconds.
 pub const SHASTA_BLOCK_TIME_TARGET: u64 = 2;
-/// EIP-4396 block-time target of Etna blocks, in seconds: Etna's operating block interval
-/// (SPEC ENC-A-10a).
+/// EIP-4396 block-time target of Etna blocks, in seconds (SPEC ENC-A-10a).
 pub const ETNA_BLOCK_TIME_TARGET: u64 = 4;
 
 /// The minimum base fee (inclusive) after the Shasta fork.
@@ -25,10 +24,9 @@ pub const MAINNET_MIN_BASE_FEE: u64 = 10_000_000; // 0.01 Gwei
 /// The maximum base fee (inclusive) after the Shasta fork.
 pub const MAX_BASE_FEE: u64 = 1_000_000_000; // 1 Gwei
 
-/// Returns the EIP-4396 block-time target, in seconds, of the block whose base fee is computed.
-///
-/// The target follows that block, not its parent: the first Etna block, whose parent and
-/// grandparent are Unzen blocks, already uses [`ETNA_BLOCK_TIME_TARGET`].
+/// Returns the EIP-4396 block-time target, in seconds, of the block whose base fee is computed. It
+/// follows that block, not its parent, so the first Etna block already uses
+/// [`ETNA_BLOCK_TIME_TARGET`].
 pub const fn block_time_target(is_etna_block: bool) -> u64 {
     if is_etna_block { ETNA_BLOCK_TIME_TARGET } else { SHASTA_BLOCK_TIME_TARGET }
 }
@@ -37,13 +35,12 @@ pub const fn block_time_target(is_etna_block: bool) -> u64 {
 /// https://github.com/ethereum/EIPs/blob/master/EIPS/eip-4396.md
 ///
 /// This implementation follows the EIP-4396 formula which adjusts the base fee
-/// based on parent block gas usage and block time. Every division floors (SPEC ENC-A-10a).
+/// based on parent block gas usage and block time.
 ///
 /// # Arguments
-/// * `parent` - The parent block header; its own `gasLimit` and `gasUsed` are used unchanged
+/// * `parent` - The parent block header
 /// * `parent_block_time` - The time between the parent block and its parent (in seconds)
-/// * `block_time_target` - The next block's target block time (in seconds), from
-///   [`block_time_target`]
+/// * `block_time_target` - The next block's target block time (in seconds)
 /// * `parent_base_fee_per_gas` - The parent block base fee per gas (validated by caller)
 /// * `min_base_fee_to_clamp` - Lower bound used when clamping the computed base fee
 ///

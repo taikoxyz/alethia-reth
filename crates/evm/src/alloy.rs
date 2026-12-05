@@ -115,7 +115,7 @@ impl<DB: Database, I, P> TaikoEvmWrapper<DB, I, P> {
     /// authoritative context is present and the incoming transaction is anchor-shaped
     /// (golden touch calling the network treasury).
     ///
-    /// Before Etna, block execution installs context through the anchor system call before any
+    /// Block execution installs the context through the anchor system call before any
     /// transaction runs, so this only fires on replay-style paths (`debug_trace*`, `trace_*`
     /// and the `eth_call` family) that execute block transactions without the block executor.
     /// Without a context those paths fail the anchor's balance check, which is what made every
@@ -285,29 +285,17 @@ where
 /// EVM extension trait for a system call that runs with a transaction's frame semantics but none
 /// of a transaction's charges.
 pub trait TaikoSystemCallEvm: Evm {
-    /// Executes one message call from `caller` to `contract` with calldata `data`, and returns
-    /// its result and the state it leaves without committing anything.
+    /// Executes one message call from `caller` to `contract` and returns its result and state
+    /// without committing anything.
     ///
-    /// The call's frame follows these rules:
-    /// - It gets exactly `gas_limit` gas. No intrinsic gas is charged and no transaction gas cap
-    ///   (EIP-7825) applies, so the limit may exceed that cap.
-    /// - It pays no fee and transfers no value. The caller's nonce and balance do not change, and
-    ///   the block beneficiary receives nothing.
-    /// - It starts with the accessed addresses that EIP-2929 and EIP-3651 give a transaction from
-    ///   `caller` to `contract` at its start: the caller, `contract`, every active precompile and
-    ///   the block beneficiary. Nothing an earlier call or transaction on this EVM accessed stays
-    ///   warm.
-    /// - It starts with empty transient storage (EIP-1153).
-    /// - No inspector hook runs and no zk gas is metered, on plain and inspector-built EVMs alike.
-    ///   An installed zk gas meter keeps its in-flight and block totals unchanged.
+    /// The frame gets exactly `gas_limit` gas: no intrinsic gas, no EIP-7825 cap, no fee and no
+    /// value, and the caller's nonce and balance do not change. It starts as a transaction from
+    /// `caller` to `contract` would, with that transaction's warm addresses (EIP-2929, EIP-3651)
+    /// and empty transient storage, and with nothing that earlier executions on this EVM accessed.
+    /// No inspector hook runs and no zk gas is metered.
     ///
-    /// The call fails only when it reverts or halts exceptionally, running out of gas included;
-    /// the returned [`ExecutionResult`] reports either as `Revert` or `Halt`. A call to an address
-    /// without code succeeds and runs nothing. `Err` reports a fault of the database or the
-    /// environment, never a failed call, and comes with no state.
-    ///
-    /// The returned state holds every account the call loaded, the untouched caller included.
-    /// The invoker decides whether to commit it.
+    /// A revert or halt is reported in the returned [`ExecutionResult`]. `Err` is a database or
+    /// environment fault and carries no state.
     fn transact_unmetered_system_call(
         &mut self,
         caller: Address,
@@ -323,9 +311,7 @@ where
     I: Inspector<TaikoEvmContext<DB>>,
     P: PrecompileProvider<TaikoEvmContext<DB>, Output = InterpreterResult>,
 {
-    /// Runs the call on revm's system-call handler path, which skips validation, the fee
-    /// deduction, the refund and the beneficiary reward, with the production zk gas meter removed
-    /// so the frames run on the plain interpreter loop.
+    /// Runs the call on revm's system-call handler path with the production zk gas meter removed.
     fn transact_unmetered_system_call(
         &mut self,
         caller: Address,
@@ -350,8 +336,7 @@ where
             ..Default::default()
         });
         // The system-call handler skips pre-execution, so warm what a transaction's start warms:
-        // the active precompiles and the beneficiary here, `contract` when the first frame loads
-        // it, and the caller, loaded without being touched.
+        // the precompiles and the beneficiary here, and the caller, loaded without being touched.
         let result = load_accounts::<_, EVMError<DB::Error>>(&mut self.inner).and_then(|()| {
             self.ctx_mut().journal_mut().load_account(caller).map_err(EVMError::Database)?;
             TaikoEvmHandler::<_, EVMError<DB::Error>, EthFrame<EthInterpreter>>::new(None)
@@ -870,8 +855,8 @@ mod tests {
         let treasury = get_treasury_address(chain_id);
         let beneficiary = Address::with_last_byte(0xBB);
         let balance = U256::from(100_000_000_000_000u64);
-        // Etna fixes the share at 100: of the base fee 21_000 * 10_000_000 = 210_000_000_000 wei,
-        // the beneficiary receives 210_000_000_000 * 100 / 100 and the treasury the remaining 0.
+        // Share 100: of the base fee 21_000 * 10_000_000 = 210_000_000_000 wei the beneficiary gets
+        // all and the treasury 0.
         let (treasury_fee, beneficiary_fee) = (0u64, 210_000_000_000u64);
         let mut outcomes = Vec::new();
         for inspected in [false, true] {
@@ -910,9 +895,8 @@ mod tests {
     #[test]
     fn replayed_anchor_transaction_executes_without_prior_system_call() {
         // RPC trace/replay paths (`debug_trace*`, `trace_*`) create the EVM straight from the
-        // factory, through the inspector variant for traces, and never issue the anchor system
-        // call, so the anchor exemption must be derivable from the transaction itself plus
-        // database state on every pre-Etna fork.
+        // factory and never issue the anchor system call, so the anchor exemption must be
+        // derivable from the transaction itself plus database state.
         let chain_id = 167_000;
         let golden_touch = Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS);
         let treasury = get_treasury_address(chain_id);
@@ -1066,20 +1050,17 @@ mod tests {
         );
     }
 
-    /// Address the unmetered system-call tests install their probe contracts at.
     const PROBE: Address = Address::with_last_byte(0xC0);
 
     /// `GAS PUSH1 0 SSTORE STOP`: stores the gas left after `GAS` in slot 0.
     const GAS_PROBE: [u8; 5] = [opcode::GAS, opcode::PUSH1, 0, opcode::SSTORE, opcode::STOP];
 
-    /// Builds an Etna environment the way RPC replay paths do.
     fn etna_env() -> EvmEnv<TaikoSpecId> {
         let mut env = replay_env(167_001);
         env.cfg_env.spec = TaikoSpecId::ETNA;
         env
     }
 
-    /// Installs `code` as the runtime bytecode of `address`.
     fn insert_code(db: &mut InMemoryDB, address: Address, code: impl Into<Bytes>) {
         let code = Bytecode::new_raw(code.into());
         db.insert_account_info(
@@ -1088,7 +1069,6 @@ mod tests {
         );
     }
 
-    /// Returns the value `result` leaves in `slot` of `address`.
     fn slot_value(result: &ResultAndState<HaltReason>, address: Address, slot: u64) -> U256 {
         result.state[&address]
             .storage
@@ -1097,12 +1077,9 @@ mod tests {
             .present_value
     }
 
-    /// Counts the inspector hooks an execution reaches.
     #[derive(Debug, Default)]
     struct CountingInspector {
-        /// Number of `call` hooks.
         calls: usize,
-        /// Number of `step` hooks.
         steps: usize,
     }
 

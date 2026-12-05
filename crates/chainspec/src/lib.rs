@@ -18,8 +18,8 @@ pub mod hardfork;
 /// Taiko chain-spec wrapper traits and helper methods.
 pub mod spec;
 
-/// Genesis hash for the Taiko Devnet network. Unzen activates at genesis, which makes the genesis
-/// header an Osaka-era block.
+/// Genesis hash for the Taiko Devnet network when the default Unzen activation (Timestamp(0))
+/// is in effect, which makes the genesis header an Osaka-era block.
 pub const TAIKO_DEVNET_GENESIS_HASH: B256 =
     b256!("0x0ab9db72570aa79341b50c888abaf2e64395d5ce31d3753b738b7e5abec132c4");
 

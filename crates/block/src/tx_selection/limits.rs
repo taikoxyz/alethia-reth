@@ -1,4 +1,4 @@
-//! Per-list limit helpers for transaction selection: gas, adaptive DA size and transaction bytes.
+//! Adaptive DA-size limit helpers for transaction selection.
 
 use alloy_consensus::transaction::Recovered;
 use alloy_rlp::{encode_list, list_length};
@@ -48,8 +48,7 @@ impl PoolTransactionError for DaLimitExceeded {
 /// Error raised when a transaction does not fit the list's transaction byte budget.
 #[derive(Debug)]
 struct BlockBytesExceeded {
-    /// The Etna executionBlock size, in bytes, that exceeded the budget: the candidate alone, or
-    /// the list's transactions with the candidate added.
+    /// The transaction byte size that exceeded the budget.
     size: u64,
     /// The transaction byte budget that was exceeded.
     limit: u64,
@@ -65,8 +64,7 @@ impl Display for BlockBytesExceeded {
 impl Error for BlockBytesExceeded {}
 
 impl PoolTransactionError for BlockBytesExceeded {
-    /// Indicates that this error does not represent a bad transaction: the transaction only does
-    /// not fit this list's byte budget.
+    /// Indicates that this error does not represent a bad transaction.
     fn is_bad_transaction(&self) -> bool {
         false
     }
@@ -241,8 +239,7 @@ impl ListLimitCheck {
     }
 }
 
-/// Returns which per-list limits `list` would exceed with `tx` added, given the candidate's gas
-/// limit, estimated DA size and Etna executionBlock size `tx_bytes`.
+/// Returns which per-list limits the list would exceed with the candidate added.
 pub(super) fn exceeds_list_limits(
     list: &ExecutedTxList,
     tx: &Recovered<TransactionSigned>,
@@ -265,8 +262,7 @@ pub(super) fn da_limit_error(size: u64, limit: u64) -> InvalidPoolTransactionErr
     InvalidPoolTransactionError::Other(Box::new(DaLimitExceeded { size, limit }))
 }
 
-/// Wraps a transaction byte budget error in a pool error that does not mark the transaction as
-/// bad.
+/// Wraps a byte budget error in a pool error that does not mark the transaction as bad.
 pub(super) fn block_bytes_error(size: u64, limit: u64) -> InvalidPoolTransactionError {
     InvalidPoolTransactionError::Other(Box::new(BlockBytesExceeded { size, limit }))
 }

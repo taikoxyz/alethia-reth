@@ -124,10 +124,7 @@ fn create_taiko_test_provider_factory_with_genesis()
     create_taiko_test_provider_factory_with_genesis_and_chain_spec(MAINNET.clone())
 }
 
-/// Creates a Taiko test provider factory for the provided chain spec and inserts a genesis block.
-///
-/// Returns the factory and an open writable provider for further block insertions.
-/// The caller must commit the provider when done writing.
+/// Same as [`create_taiko_test_provider_factory_with_genesis`], for the provided chain spec.
 fn create_taiko_test_provider_factory_with_genesis_and_chain_spec(
     chain_spec: Arc<reth_ethereum::chainspec::ChainSpec>,
 ) -> (ProviderFactory<MockNodeTypesWithDB>, TestProviderRw) {
@@ -350,9 +347,8 @@ fn returns_uncertain_when_head_l1_origin_missing() {
 }
 
 #[test]
-/// Skips Etna blocks, empty ones included, to reach an uncached legacy batch below the fork, and
-/// never reads an Etna block's extraData as a proposal ID. An Etna block is recognized by its
-/// timestamp, whatever its extraData length.
+/// An Etna block is recognized by its timestamp, whatever its extraData holds, and is never read as
+/// a proposal ID.
 fn scans_past_etna_blocks_to_uncached_legacy_batches() {
     let batch_id = U256::from(0x010203040506u64);
     let input = anchor_v4_input();

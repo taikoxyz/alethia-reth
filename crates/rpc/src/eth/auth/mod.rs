@@ -63,11 +63,10 @@ pub use types::{PreBuiltTxList, TxPoolContentParams, TxPoolContentWithMinTipPara
 /// transactions. Revisit this value if the anchor implementation changes substantially.
 const TX_POOL_ANCHOR_ZK_GAS_RESERVE: u64 = 2_000_000;
 
-/// Applies the legacy anchor zk-gas safety margin before tx-pool transaction simulation.
+/// Applies the anchor zk gas safety margin before tx-pool transaction simulation.
 ///
-/// Preselection simulates under the parent's fork rules. A pre-Etna parent keeps the reserve for
-/// the mandatory anchor that preselection cannot execute, which stays conservative for the first
-/// Etna block; an Etna parent reserves nothing because no anchor follows it.
+/// Keyed on the parent's fork, like the simulation itself: an Etna parent reserves nothing, and the
+/// first Etna block keeps a reserve that is then only conservative.
 fn reserve_anchor_zk_gas_for_tx_pool_selection<Evm, Spec, R>(
     executor: &mut TaikoBlockExecutor<'_, Evm, Spec, R>,
     chain_spec: &TaikoChainSpec,
@@ -158,10 +157,9 @@ pub trait TaikoAuthExtApi<T: RpcObject> {
         max_transactions_lists: u64,
     ) -> RpcResult<Vec<PreBuiltTxList<T>>>;
 
-    /// Returns the built-in `EtnaStaking` proxy address that every Etna block's start call
-    /// targets, or `null` on a chain without one.
-    ///
-    /// Drivers compare it with the staking address their config hash commits.
+    /// Returns the built-in `EtnaStaking` proxy address every Etna block-start call targets, or
+    /// `null` on a chain without one. Drivers compare it with the address their config hash
+    /// commits.
     #[method(name = "etnaStakingAddress")]
     async fn etna_staking_address(&self) -> RpcResult<Option<Address>>;
 }
@@ -221,8 +219,7 @@ where
         >,
 {
     /// Returns the `EtnaStaking` proxy address from the block executor's spec, the source the
-    /// block-start call itself reads, so the RPC and the call always agree. `None` when the
-    /// executor's chain has no built-in address.
+    /// block-start call reads, or `None` when that chain has none.
     pub(super) fn read_etna_staking_address(&self) -> Option<Address> {
         let spec: &TaikoChainSpec = self.evm_config.block_executor_factory().spec();
         // Called by path: importing `TaikoExecutorSpec` here would clash with the
@@ -399,8 +396,7 @@ where
 
         info!(target: "taiko_rpc_payload_builder", ?parent, "Building prebuilt transaction based on the parent block");
 
-        // Preselection simulates under the parent's fork rules and never runs pre-execution system
-        // calls, so it needs no beacon root.
+        // Create the block builder based on the parent block and the provided attributes.
         let env_attributes = TaikoNextBlockEnvAttributes {
             timestamp: parent.timestamp(),
             suggested_fee_recipient: beneficiary,

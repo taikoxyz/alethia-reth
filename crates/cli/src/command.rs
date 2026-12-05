@@ -112,10 +112,8 @@ impl<C: ChainSpecParser, Ext: clap::Args + fmt::Debug> TaikoNodeCommand<C, Ext> 
     }
 }
 
-/// Applies `--devnet-etna-timestamp` to `chain`.
-///
-/// Canonical Taiko devnet and alloc-only variants accept the override. Any other chain fails
-/// startup, so a misconfigured node never runs with Etna silently off.
+/// Applies `--devnet-etna-timestamp` to `chain`. Any chain other than Taiko devnet or an alloc-only
+/// variant of it fails startup, so a misconfigured node never runs with Etna silently off.
 fn apply_devnet_etna_override<S: TaikoDevnetConfigExt>(
     chain: &mut Arc<S>,
     timestamp: Option<u64>,
@@ -133,8 +131,6 @@ fn apply_devnet_etna_override<S: TaikoDevnetConfigExt>(
 
 /// Prepares the chain spec for startup: applies `--devnet-etna-timestamp`, then refuses a chain
 /// that schedules Etna without a built-in `EtnaStaking` proxy address.
-///
-/// The check runs on the final spec, so an override that schedules Etna is checked too.
 fn prepare_chain_spec<S: TaikoDevnetConfigExt + TaikoExecutorSpec + EthChainSpec>(
     chain: &mut Arc<S>,
     devnet_etna_timestamp: Option<u64>,

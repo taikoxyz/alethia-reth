@@ -106,12 +106,9 @@ where
 }
 
 /// Returns an upper bound on the RLP length of every Etna header [`TaikoBlockAssembler`] can
-/// assemble for a block built on `parent` in the environment `attributes` describes.
-///
-/// The bound is the length of a header built the way [`TaikoBlockAssembler::assemble_block`]
-/// builds an Etna header, with the post-execution fields at their longest (`gasUsed` at the gas
-/// limit, a `u64::MAX` zk gas difficulty), so the two must change together; the payload builder
-/// test `etna_header_reserve_bounds_a_maximal_assembled_header` pins them.
+/// assemble on `parent` with `attributes`: the header [`TaikoBlockAssembler::assemble_block`]
+/// builds, with the post-execution fields at their longest (`gasUsed` at the gas limit, a
+/// `u64::MAX` zk gas difficulty). The two must change together.
 pub fn etna_header_length_bound(
     parent: &SealedHeader,
     attributes: &TaikoNextBlockEnvAttributes,
@@ -145,12 +142,9 @@ pub fn etna_header_length_bound(
 }
 
 /// Returns the largest [`etna_tx_length`] every Etna build with `maxBlockBytes` =
-/// [`ETNA_MAX_BLOCK_BYTES`] can include on its own: the transaction byte budget left by the longest
-/// header [`etna_header_length_bound`] returns for any parent and attributes, with every
-/// variable-length number at `u64::MAX`.
-///
-/// A real build reserves a shorter header, so its budget is a few bytes larger: this bound is
-/// slightly stricter than what fits, never looser.
+/// [`ETNA_MAX_BLOCK_BYTES`] can include: the byte budget left by the longest header
+/// [`etna_header_length_bound`] can return. A real build reserves a shorter header, so this bound
+/// is slightly stricter than what fits, never looser.
 ///
 /// [`etna_tx_length`]: alethia_reth_primitives::etna::etna_tx_length
 pub fn etna_max_tx_length() -> u64 {

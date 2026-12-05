@@ -194,11 +194,10 @@ where
 
         validate_header_extra_data(header, MAXIMUM_EXTRA_DATA_SIZE)?;
 
-        // Non-genesis Etna headers use the 29-byte
-        // [100 | generation(6) | anchorBlockNumber(6) | missBitmap(16)] layout, and Shasta/Unzen
-        // headers the 7-byte [pctg | proposalId(6)] layout — the only shapes the drivers produce.
-        // Reject anything else at import so a misbehaving block producer fails loudly here instead
-        // of minting headers whose fields consumers cannot decode.
+        // Shasta extraData must be the 7-byte [pctg | proposalId(6)] layout — the only shape the
+        // drivers produce and the live chains carry. Reject anything else at import so a
+        // misbehaving block producer fails loudly here instead of minting headers whose embedded
+        // proposalId consumers cannot decode.
         if is_etna_active {
             validate_etna_extra_data(true, header.number(), header.extra_data())
                 .map_err(ConsensusError::msg)?;
@@ -311,8 +310,7 @@ where
     }
 }
 
-/// Requires zero blob gas and empty requests from Unzen onward. Before Etna, the beacon
-/// root must also be zero. Etna's beacon root is checked separately by [`validate_etna_root`].
+/// Checks that imported headers carry exactly the fork-defined Taiko values.
 fn validate_unzen_header_fields(
     header: &impl BlockHeader,
     is_etna_active: bool,
@@ -360,10 +358,8 @@ where
     )))
 }
 
-/// Requires a non-genesis Etna header to commit to empty withdrawals.
-///
-/// Execution ignores withdrawals, so this applies `engine_newPayloadV4`'s rejection to P2P,
-/// backfill and staged-sync imports, which skip that conversion.
+/// Requires a non-genesis Etna header to commit to empty withdrawals, as `engine_newPayloadV4`
+/// does, for imports that skip that conversion (P2P, backfill, staged sync).
 fn validate_etna_withdrawals_root(header: &impl BlockHeader) -> Result<(), ConsensusError> {
     if header.withdrawals_root() != Some(EMPTY_WITHDRAWALS) {
         return Err(ConsensusError::msg(format!(

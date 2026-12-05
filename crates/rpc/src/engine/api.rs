@@ -60,7 +60,7 @@ pub fn taiko_engine_capabilities() -> EngineCapabilities {
 #[cfg_attr(not(feature = "client"), rpc(server, namespace = "engine"), server_bounds(Engine::PayloadAttributes: jsonrpsee::core::DeserializeOwned))]
 #[cfg_attr(feature = "client", rpc(server, client, namespace = "engine", client_bounds(Engine::PayloadAttributes: jsonrpsee::core::Serialize + Clone), server_bounds(Engine::PayloadAttributes: jsonrpsee::core::DeserializeOwned)))]
 pub trait TaikoEngineApi<Engine: EngineTypes> {
-    /// Submit an Osaka payload with the standard V4 side parameters.
+    /// Submit a new execution payload and return validation status.
     #[method(name = "newPayloadV4")]
     async fn new_payload_v4(
         &self,
@@ -78,7 +78,7 @@ pub trait TaikoEngineApi<Engine: EngineTypes> {
         payload_attributes: Option<Engine::PayloadAttributes>,
     ) -> RpcResult<ForkchoiceUpdated>;
 
-    /// Fetch a previously built payload in an Osaka envelope.
+    /// Fetch a previously built payload by ID.
     #[method(name = "getPayloadV5")]
     async fn get_payload_v5(
         &self,
@@ -223,13 +223,9 @@ where
     ChainSpec: EthereumHardforks + Send + Sync + 'static,
 {
     /// Updates fork choice and waits for a successful build when attributes are present. Unzen
-    /// builds persist their L1 origin atomically. Etna builds are candidates, including singleton
-    /// trials, and leave the origin and proposal tables untouched.
-    ///
-    /// Null attributes and non-VALID outcomes return the upstream forkchoice status.
-    ///
-    /// A failed Etna build is answered `-38100 "cannot build on parent"` when the head's state,
-    /// the build's parent, is pruned; every other failed build keeps reth's error.
+    /// builds persist their L1 origin; Etna builds are candidates and leave the origin and proposal
+    /// tables untouched. A failed Etna build on a pruned parent answers `-38100`; every other
+    /// failure keeps reth's error.
     async fn fork_choice_updated_v3(
         &self,
         fork_choice_state: ForkchoiceState,
@@ -241,8 +237,7 @@ where
             Some(payload) => {
                 let timestamp = payload.payload_attributes.timestamp;
                 let is_etna_build = self.chain_spec.is_etna_active(timestamp);
-                // Etna extraData bytes 1..6 hold the recovery generation, not a proposal ID, so
-                // Etna builds leave the proposal-to-last-block index untouched.
+                // Etna extraData bytes 1..6 hold the recovery generation, not a proposal ID.
                 let batch_id = (self.chain_spec.is_shasta_active(timestamp) && !is_etna_build)
                     .then(|| decode_shasta_proposal_id(payload.block_metadata.extra_data.as_ref()))
                     .flatten();
@@ -260,8 +255,8 @@ where
         let status =
             self.inner.fork_choice_updated_v3(fork_choice_state, payload_attributes).await?;
 
-        // Non-VALID forkchoice outcomes do not start a build and therefore carry no ID.
-        // Preserve the upstream status without publishing origin/proposal metadata.
+        // A non-VALID outcome starts no build: return the upstream status without writing origin or
+        // proposal metadata.
         if !status.payload_status.status.is_valid() {
             return Ok(status);
         }
@@ -273,9 +268,8 @@ where
 
             let built_payload = match self.wait_for_built_payload(payload_id).await {
                 Ok(built_payload) => built_payload,
-                // Reth's payload job reports every failed build as `missing payload`, so a pruned
-                // parent is told apart by reading the parent's state again. The first read of a
-                // historical state can be costly, so it runs off the async RPC workers.
+                // The parent's state is read off the async RPC workers: a first historical read can
+                // be costly.
                 Err(error) if is_etna_build => {
                     let provider = self.provider.clone();
                     let classified = tokio::task::spawn_blocking(move || {
@@ -324,8 +318,7 @@ where
         self.inner.new_payload_v4(data).await.map_err(Into::into)
     }
 
-    /// Resolves the stored job, checks that its own timestamp falls within Osaka, and converts
-    /// the RPC envelope.
+    /// Retrieves the execution payload by its ID.
     async fn get_payload_v5(
         &self,
         payload_id: PayloadId,
@@ -400,9 +393,8 @@ mod tests {
         };
         let provider = crate::eth::auth::tests::create_taiko_test_provider_factory();
         let mut spec = (*TAIKO_DEVNET).as_ref().clone();
-        // Unzen and the Cancun, Prague, and Osaka rules it implies start at 50, so timestamp 49
-        // is pre-Unzen. Those Ethereum forks are derived from Unzen only when a spec is built, so
-        // the fixture moves all four.
+        // Cancun, Prague and Osaka are derived from Unzen only when a spec is built, so the fixture
+        // moves all four to 50.
         for fork in [EthereumHardfork::Cancun, EthereumHardfork::Prague, EthereumHardfork::Osaka] {
             spec.inner.hardforks.insert(fork, ForkCondition::Timestamp(50));
         }
@@ -413,10 +405,8 @@ mod tests {
         let api_spec = spec.clone();
         let (payload_tx, mut payload_rx) =
             tokio::sync::mpsc::unbounded_channel::<PayloadServiceCommand<TaikoEngineTypes>>();
-        // The store adapter supplies deterministic already-built jobs. Real RPC handling,
-        // normalization and database transactions are exercised around the adapter. Jobs for
-        // timestamps 98 (Unzen) and 101 (Etna) fail the way reth's payload job reports every
-        // failed build: `missing payload`.
+        // The store adapter supplies already-built jobs. The jobs for timestamps 98 (Unzen) and 101
+        // (Etna) fail the way reth reports every failed build: `missing payload`.
         type Resolved = std::pin::Pin<
             Box<
                 dyn std::future::Future<Output = Result<EthBuiltPayload, PayloadBuilderError>>
@@ -724,8 +714,8 @@ mod tests {
         }
     }
 
-    /// Writes blocks 0..=5 to the fixture database and returns their hashes. Writing them also
-    /// moves the Finish checkpoint to block 5.
+    /// Writes blocks 0..=5 to the fixture database, which moves the Finish checkpoint to 5, and
+    /// returns their hashes.
     fn seed_chain(
         provider: &reth_provider::ProviderFactory<reth_provider::test_utils::MockNodeTypesWithDB>,
     ) -> Vec<B256> {
@@ -749,7 +739,6 @@ mod tests {
         hashes
     }
 
-    /// Sends an FCUv3 on `head` with the fixture's attributes for `timestamp`.
     async fn fcu_on(module: &RpcModule<()>, head: B256, timestamp: u64) -> serde_json::Value {
         let state = ForkchoiceState {
             head_block_hash: head,
@@ -764,7 +753,6 @@ mod tests {
         .await
     }
 
-    /// Asserts that `response` is the job's own failed-build error, `-32603` `missing payload`.
     fn assert_missing_payload(response: &serde_json::Value) {
         assert_eq!(response["error"]["code"], -32603, "{response}");
         assert_eq!(response["error"]["data"]["err"], "missing payload", "{response}");
@@ -776,8 +764,8 @@ mod tests {
         use reth_prune_types::{PruneCheckpoint, PruneMode, PruneSegment};
         let (module, provider, _) = rpc_fixture();
         let hashes = seed_chain(&provider);
-        // Account and storage history are pruned through block 3, as on a node that prunes
-        // history, so the state of blocks 0..=2 is gone.
+        // Account and storage history are pruned through block 3, so the state of blocks 0..=2 is
+        // gone.
         let provider_rw = provider.provider_rw().unwrap();
         for segment in [PruneSegment::AccountHistory, PruneSegment::StorageHistory] {
             let checkpoint = PruneCheckpoint {
@@ -808,9 +796,8 @@ mod tests {
     #[tokio::test]
     async fn invalid_fcu_attributes_never_start_jobs_or_publish_origins() {
         let (module, provider, jobs) = rpc_fixture();
-        // A missing beacon root fails reth's standard Osaka checks (-38003); the remaining cases
-        // fail Taiko's rules (-32602). Cases 4, 5 and 8 target Unzen. reth reports invalid params
-        // with the validation error text under `data.err`, pinned for case 8.
+        // A missing beacon root fails reth's standard Osaka checks (-38003); the other cases fail
+        // Taiko's rules (-32602). Cases 4, 5 and 8 target Unzen.
         for case in 0..9 {
             let mut attrs = fcu_attributes(100, false);
             match case {
@@ -887,9 +874,8 @@ mod tests {
             }
             assert_eq!(response["result"]["status"], "VALID", "{response}");
             if timestamp == 100 {
-                // One JSON-RPC pin per -32602 class: a malformed argument, an unsupported
-                // property, and a nonempty Etna side array. osaka.rs and validator.rs pin each
-                // field.
+                // One JSON-RPC pin per -32602 class: a malformed argument, an unsupported property
+                // and a nonempty Etna side array.
                 let wire = serde_json::to_value(&wire).unwrap();
                 let mut missing = wire.clone();
                 missing.as_object_mut().unwrap().remove("headerDifficulty");

@@ -44,7 +44,7 @@ pub(super) enum ExecutionOutcome {
     Completed(U256),
 }
 
-/// Context for selecting pool transactions under the target fork's anchor policy.
+/// Context for executing transactions in new mode (anchor + pool transactions).
 pub(super) struct PoolExecutionContext<'a> {
     /// Prebuilt anchor transaction required before Etna and forbidden after activation.
     pub(super) anchor_tx: Option<&'a Recovered<EthTransactionSigned>>,
@@ -63,21 +63,17 @@ pub(super) struct PoolExecutionContext<'a> {
     pub(super) gas_limit: u64,
     /// Zk gas overflows remembered across this builder's selection calls.
     pub(super) zk_overflows: &'a ZkOverflowMemory,
-    /// Cap on the summed [`etna_tx_length`] of the selected transactions, passed to selection as
-    /// [`TxSelectionConfig::max_tx_bytes_per_list`]: `Some` on Etna builds, derived from
-    /// `maxBlockBytes` and the header reserve, and `None` before Etna.
+    /// Cap on the summed [`etna_tx_length`] of the selected transactions: `Some` on Etna builds,
+    /// derived from `maxBlockBytes` and the header reserve, and `None` before Etna.
     pub(super) tx_bytes_budget: Option<u64>,
 }
 
-/// Executes the provided transaction list.
+/// Executes the provided transaction list in legacy mode.
 ///
-/// Validation errors are skipped, fatal errors abort the build, and cancellation short-circuits
-/// the loop. A transaction whose [`etna_tx_length`] exceeds the remaining `tx_bytes_budget` is
-/// skipped; `None` disables the byte bound.
-///
-/// Before Etna (`tx_bytes_budget` is `None`) the first zk gas overflow ends the list, as Unzen
-/// derivation and proving do. An Etna list is the proposer's choice and validators judge only the
-/// sealed block, so there an overflowing transaction is left out and the rest still run.
+/// Preserves legacy mode: validation errors are skipped, fatal errors abort
+/// the build, and cancellation short-circuits the loop.
+/// At Etna a transaction longer than the remaining `tx_bytes_budget` is skipped, and a zk gas
+/// overflow leaves its transaction out instead of ending the list.
 pub(super) fn execute_provided_transactions(
     builder: &mut impl BlockBuilder<Primitives = EthPrimitives, Executor: TxSelectionExecutor>,
     transactions: &[Recovered<EthTransactionSigned>],
@@ -145,10 +141,9 @@ pub(super) fn execute_provided_transactions(
     Ok(ExecutionOutcome::Completed(total_fees))
 }
 
-/// Executes fork-aware pool transactions until exhaustion or cancellation.
-///
-/// Legacy payloads validate and execute their supplied anchor before pool selection. Etna payloads
-/// require no anchor and begin ordinary selection with the caller-supplied full gas budget.
+/// Executes new-mode transactions: injects the anchor transaction, then pulls
+/// from the mempool until exhaustion or cancellation.
+/// Etna payloads have no anchor and start selection directly.
 pub(super) fn execute_pool_transactions<Client, Pool>(
     builder: &mut impl BlockBuilder<Primitives = EthPrimitives, Executor: TxSelectionExecutor>,
     pool: &Pool,
@@ -720,7 +715,6 @@ pub(super) mod tests {
         builder
     }
 
-    /// Returns the nonce `address` has in the builder's state.
     fn nonce_of(builder: &mut ExecutorBackedBuilder<impl BlockExecutor>, address: Address) -> u64 {
         builder
             .executor

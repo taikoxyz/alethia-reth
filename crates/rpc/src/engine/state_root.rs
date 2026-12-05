@@ -37,10 +37,10 @@
 //! pre-Unzen block destroyed, so a network that crosses Unzen with that flag on should leave it off
 //! until the boundary is a few blocks behind.
 //!
-//! The first Etna block is the one exception after Unzen: its block-start staking call can touch
-//! an empty staking account that still has storage from genesis, and EIP-161 then deletes the
-//! account with that storage. The strategy treats that block, block 1 when Etna is active at
-//! genesis, like a pre-Unzen one: provider-backed validation and no shared sparse trie.
+//! The first Etna block is the one exception after Unzen: its block-start staking call can touch an
+//! empty staking account that still has genesis storage, and EIP-161 then deletes the account with
+//! that storage. The strategy treats that block (block 1 when Etna is active at genesis) like a
+//! pre-Unzen one.
 //!
 //! Re-check both on every reth bump. The validation override can go once every reth state-root
 //! path persists the provider's zeroes for a destroyed account (its synchronous job, the lazy
@@ -77,7 +77,7 @@ use reth_storage_overlay::{OverlayManager, OverlayStateProviderFactory};
 /// It holds reth's [`DefaultStateRootStrategy`] and forwards every block to it, except pre-Unzen
 /// blocks and blocks the tree config sends to reth's synchronous job: those get
 /// `SynchronousStateRootJob`. Payload builds before Unzen get no shared sparse trie, so they root
-/// through the provider. The first Etna block is handled like a pre-Unzen block.
+/// through the provider.
 #[derive(Debug)]
 pub struct TaikoStateRootStrategy<P, N: NodePrimitives> {
     /// reth's strategy, used for every block the synchronous override does not cover.

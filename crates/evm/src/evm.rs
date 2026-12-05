@@ -23,7 +23,7 @@ pub struct TaikoEvm<CTX, INSP, P> {
     /// Inner revm engine with Taiko instruction wiring.
     pub inner:
         RevmEvm<CTX, INSP, EthInstructions<EthInterpreter, CTX>, P, EthFrame<EthInterpreter>>,
-    /// Optional per-block fee authority and legacy anchor eligibility.
+    /// Optional per-block context captured from pre-executed anchor system calls.
     pub extra_execution_ctx: Option<TaikoEvmExtraExecutionCtx>,
     /// Production-path zk gas meter used when execution does not need an external inspector.
     zk_gas_meter: Option<ZkGasMeter<'static>>,
@@ -59,8 +59,7 @@ impl<CTX: ContextTr, INSP, P> TaikoEvm<CTX, INSP, P> {
         self.zk_gas_meter.as_mut()
     }
 
-    /// Removes the production-path zk gas meter, so execution runs unmetered until
-    /// [`Self::restore_zk_gas_meter`] puts it back.
+    /// Removes the production-path zk gas meter until [`Self::restore_zk_gas_meter`] puts it back.
     pub(crate) fn take_zk_gas_meter(&mut self) -> Option<ZkGasMeter<'static>> {
         self.zk_gas_meter.take()
     }
@@ -292,8 +291,9 @@ impl TaikoEvmExtraExecutionCtx {
     /// never issue the anchor system call (RPC tracing and transaction replay).
     ///
     /// The derived context carries the anchor caller identity needed for the anchor
-    /// exemptions, but no basefee-share percentage: legacy replay paths lack that header
-    /// context. [`Self::has_authoritative_fee_context`] returns false to disable redistribution.
+    /// exemptions, but no basefee-share percentage: that value comes from block extra data,
+    /// which replay paths do not have. [`Self::has_authoritative_fee_context`] returns `false` so
+    /// fee-sharing logic can tell the two apart.
     pub fn derived(anchor_caller_address: Address, anchor_caller_nonce: u64) -> Self {
         Self {
             base_fee_share_pctg: 0,

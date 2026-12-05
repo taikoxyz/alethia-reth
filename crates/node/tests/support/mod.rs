@@ -413,6 +413,24 @@ pub fn signed_tx_with_key(
     sign_eip1559(key, nonce, 7, 1_000_000, target, input)
 }
 
+/// An EIP-1559 transaction with tip 7 signed by `key`, whose zero-byte calldata makes its
+/// `etna_tx_length` exactly `etna_len`.
+pub fn sized_tx(
+    key: &str,
+    nonce: u64,
+    etna_len: u64,
+) -> reth_ethereum_primitives::TransactionSigned {
+    use alethia_reth_primitives::etna::etna_tx_length;
+    let sign = |input_len: u64| {
+        let input = Bytes::from(vec![0; input_len as usize]);
+        sign_eip1559(key, nonce, 7, 2_000_000, Address::with_last_byte(0x77), input)
+    };
+    let probe = etna_tx_length(&sign(etna_len)) as u64;
+    let tx = sign(etna_len - (probe - etna_len));
+    assert_eq!(etna_tx_length(&tx) as u64, etna_len);
+    tx
+}
+
 /// Submits `tx` to the node's pool through `eth_sendRawTransaction`.
 pub async fn send_raw(
     http: &impl ClientT,

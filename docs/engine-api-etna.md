@@ -182,13 +182,6 @@ settles that a spawn opcode that hands its call or create to frame dispatch is c
 estimate even when the dispatch then fails (call depth, balance, nonce or address collision);
 alethia-reth meters it that way.
 
-Standalone Etna simulations such as `eth_call`, `eth_estimateGas` and `debug_traceCall` charge
-intrinsic zk gas and start each run with the full block budget. An over-limit standalone run
-answers JSON-RPC `-32603` with the message `Revm error: zk gas limit exceeded`. Transaction and block
-trace replay and `eth_simulateV1` run through the block executor, with one cumulative zk-gas budget
-per block that includes the intrinsic charge for each transaction. System calls have no
-transaction intrinsic charge. Pre-Etna RPC accounting stays unchanged.
-
 ## Engine API methods
 
 alethia-reth serves only the Ethereum Osaka method set, for Unzen and Etna blocks alike:

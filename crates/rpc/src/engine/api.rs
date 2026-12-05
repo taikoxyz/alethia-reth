@@ -755,11 +755,12 @@ mod tests {
             assert_eq!(result["executionPayload"]["timestamp"], format!("0x{timestamp:x}"));
             assert_eq!(result["blockValue"], "0x7");
         }
-        let response =
-            rpc_call(&module, "engine_getPayloadV5", serde_json::json!([PayloadId::new([0; 8])]))
-                .await;
-        assert_eq!(response["error"]["code"], -38001);
-        assert_eq!(response["error"]["message"], "Unknown payload");
+        for method in ["engine_getPayloadV2", "engine_getPayloadV5"] {
+            let response =
+                rpc_call(&module, method, serde_json::json!([PayloadId::new([0; 8])])).await;
+            assert_eq!(response["error"]["code"], -38001, "{method}");
+            assert_eq!(response["error"]["message"], "Unknown payload");
+        }
     }
 
     fn fcu_attributes(timestamp: u64, preconf: bool) -> TaikoPayloadAttributes {
@@ -815,6 +816,10 @@ mod tests {
                 let (module, provider, jobs) = rpc_fixture();
                 let mut attrs = fcu_attributes(timestamp, preconf);
                 attrs.l1_origin.is_forced_inclusion = timestamp == 100 && !preconf;
+                if method.ends_with("V2") && timestamp < 100 {
+                    // Pre-Etna drivers send no root over V2.
+                    attrs.payload_attributes.parent_beacon_block_root = None;
+                }
                 let response =
                     rpc_call(&module, method, serde_json::json!([fcu_state(1), attrs])).await;
                 // V2 serves every fork before Etna. V3 needs Cancun, which Taiko activates at

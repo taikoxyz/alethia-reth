@@ -69,7 +69,6 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
             ),
         )
         .await?;
-        // The anchor bytes are copied from the FCU attributes; consensus checks only the length.
         assert_eq!(activation.block.extra_data, activation.attrs.block_metadata.extra_data);
         // A has not seen `activation`: forged commitments are INVALID statuses, not RPC errors.
         let v4 = |payload: serde_json::Value| {

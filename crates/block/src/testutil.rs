@@ -6,7 +6,6 @@
 
 use core::{convert::Infallible, fmt};
 
-use alethia_reth_evm::env::TaikoEvmEnv;
 use alloy_consensus::{Signed, TxLegacy, transaction::Recovered};
 use alloy_eips::{
     eip2935::{HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE},
@@ -58,8 +57,8 @@ pub fn unzen_chain_spec() -> TaikoChainSpec {
 }
 
 /// Returns an [`EvmEnv`] configured for Unzen execution.
-pub fn unzen_evm_env() -> TaikoEvmEnv {
-    let mut env: TaikoEvmEnv = EvmEnv::default();
+pub fn unzen_evm_env() -> EvmEnv<TaikoSpecId> {
+    let mut env: EvmEnv<TaikoSpecId> = EvmEnv::default();
     env.cfg_env.spec = TaikoSpecId::UNZEN;
     env.cfg_env.chain_id = 167;
     env.block_env.number = U256::from(1_u64);
@@ -90,11 +89,10 @@ pub fn etna_chain_spec() -> TaikoChainSpec {
     spec
 }
 
-/// Returns an Etna environment with authoritative zero base-fee sharing.
-pub fn etna_evm_env() -> TaikoEvmEnv {
+/// Returns an [`EvmEnv`] configured for Etna execution.
+pub fn etna_evm_env() -> EvmEnv<TaikoSpecId> {
     let mut env = unzen_evm_env();
     env.cfg_env.spec = TaikoSpecId::ETNA;
-    env.block_env.base_fee_share_pctg = Some(0);
     env
 }
 

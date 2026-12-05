@@ -40,10 +40,9 @@ use alethia_reth_chainspec::{
     hardfork::{TaikoHardfork, TaikoHardforks},
     spec::TaikoChainSpec,
 };
-use alethia_reth_evm::{env::TaikoBlockEnv, factory::TaikoEvmFactory, spec::TaikoSpecId};
+use alethia_reth_evm::{factory::TaikoEvmFactory, spec::TaikoSpecId};
 #[cfg(feature = "net")]
 use alethia_reth_primitives::engine::types::TaikoExecutionData;
-use alethia_reth_primitives::{ETNA_EXTRA_DATA_LEN, decode_shasta_basefee_sharing_pctg};
 
 /// Error when base fee is missing from a block header.
 #[derive(Debug)]
@@ -76,24 +75,6 @@ impl std::fmt::Display for MissingUnzenHeaderDifficulty {
 }
 
 impl std::error::Error for MissingUnzenHeaderDifficulty {}
-
-/// Carries an Etna header's base-fee share into the EVM environment, so replay paths keep fee
-/// sharing.
-///
-/// Only a 29-byte `extraData` sets it. This never fails: rejecting a malformed Etna header is left
-/// to consensus and the block executor.
-fn with_taiko_fee_context(
-    block_env: BlockEnv,
-    spec: TaikoSpecId,
-    extra_data: &[u8],
-) -> TaikoBlockEnv {
-    let block_env = TaikoBlockEnv::from(block_env);
-    if spec.is_enabled_in(TaikoSpecId::ETNA) && extra_data.len() == ETNA_EXTRA_DATA_LEN {
-        let percentage = u64::from(decode_shasta_basefee_sharing_pctg(extra_data));
-        return block_env.with_base_fee_share_pctg(percentage)
-    }
-    block_env
-}
 
 /// A complete configuration of EVM for Taiko network.
 #[derive(Debug, Clone)]
@@ -211,7 +192,6 @@ impl ConfigureEvm for TaikoEvmConfig {
             slot_num: 0,
         };
 
-        let block_env = with_taiko_fee_context(block_env, spec, &header.extra_data);
         Ok(EvmEnv { cfg_env, block_env })
     }
 
@@ -250,7 +230,6 @@ impl ConfigureEvm for TaikoEvmConfig {
             slot_num: 0,
         };
 
-        let block_env = with_taiko_fee_context(block_env, spec, &attributes.extra_data);
         Ok((cfg, block_env).into())
     }
 
@@ -344,8 +323,6 @@ impl ConfigureEngineEvm<TaikoExecutionData> for TaikoEvmConfig {
             slot_num: 0,
         };
 
-        let block_env =
-            with_taiko_fee_context(block_env, spec, &payload.execution_payload.extra_data);
         Ok((cfg_env, block_env).into())
     }
 
@@ -493,49 +470,6 @@ mod tests {
             .hardforks
             .insert(TaikoHardfork::Unzen, ForkCondition::Timestamp(timestamp));
         TaikoEvmConfig::new(Arc::new(chain_spec))
-    }
-
-    fn config_with_etna_at(timestamp: u64) -> TaikoEvmConfig {
-        let mut chain_spec = (*TAIKO_DEVNET).as_ref().clone();
-        chain_spec.inner.hardforks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(timestamp));
-        TaikoEvmConfig::new(Arc::new(chain_spec))
-    }
-
-    fn etna_header(percentage: u8) -> Header {
-        Header {
-            number: 1,
-            timestamp: 1,
-            gas_limit: 30_000_000,
-            beneficiary: Address::with_last_byte(0xBB),
-            base_fee_per_gas: Some(10_000_000),
-            extra_data: vec![
-                percentage, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0,
-            ]
-            .into(),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn etna_header_environment_carries_fee_percentage_without_length_check() {
-        let config = config_with_etna_at(0);
-        let mut header = etna_header(25);
-        assert_eq!(config.evm_env(&header).unwrap().block_env.base_fee_share_pctg, Some(25));
-        assert_eq!(
-            config_with_etna_at(100).evm_env(&header).unwrap().block_env.base_fee_share_pctg,
-            None
-        );
-        header.extra_data = vec![0; 29].into();
-        assert_eq!(config.evm_env(&header).unwrap().block_env.base_fee_share_pctg, Some(0));
-        // A malformed Etna header still builds an environment; consensus rejects it instead.
-        header.extra_data = vec![25, 0, 0, 0, 0, 0, 1].into();
-        assert_eq!(config.evm_env(&header).unwrap().block_env.base_fee_share_pctg, None);
-        header.extra_data = vec![25; 13].into();
-        assert_eq!(config.evm_env(&header).unwrap().block_env.base_fee_share_pctg, None);
-        let genesis_env = config.evm_env(config.chain_spec().genesis_header()).unwrap();
-        assert_eq!(genesis_env.cfg_env.spec, TaikoSpecId::ETNA);
-        assert_eq!(genesis_env.block_env.base_fee_share_pctg, None);
     }
 
     #[test]

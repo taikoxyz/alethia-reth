@@ -62,14 +62,13 @@ the request's `l1Origin` field.
 Offsets are zero-based and inclusive: `basefeeSharingPctg` is byte 0, `generation` bytes 1 through
 6, `anchorBlockNumber` bytes 7 through 12, and `missBitmap` bytes 13 through 28 (the Rust range
 `13..29`). SPEC.md section 3.2 fixes byte 0 at 100, so the beneficiary receives every base fee; the
-EL applies byte 0 as the base-fee share and rejects any other value in non-genesis Etna headers and
-in Etna FCUv3 attributes. Both `uint48` fields are big-endian and must fit without truncation, and
-`anchorBlockNumber` is the final value after validation and inheritance. `missBitmap` is a
-big-endian `uint128` in which seat s is bit s: seat 0 is the low bit of byte 28, the last byte, and
-seat 127 the high bit of byte 13. Shasta and Unzen headers keep the 7-byte
-`[basefeeSharingPctg | proposalId]` layout. An Etna-at-genesis chain uses the chain spec's Osaka
-genesis fields with a zero root. The Etna `extraData` layout and block-start processing begin at
-block 1.
+EL rejects any other value in non-genesis Etna headers and in Etna FCUv3 attributes. Both `uint48`
+fields are big-endian and must fit without truncation, and `anchorBlockNumber` is the final value
+after validation and inheritance. `missBitmap` is a big-endian `uint128` in which seat s is bit s:
+seat 0 is the low bit of byte 28, the last byte, and seat 127 the high bit of byte 13. Shasta and
+Unzen headers keep the 7-byte `[basefeeSharingPctg | proposalId]` layout. An Etna-at-genesis chain
+uses the chain spec's Osaka genesis fields with a zero root. The Etna `extraData` layout and
+block-start processing begin at block 1.
 
 ### Block-start staking call
 

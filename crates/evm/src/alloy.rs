@@ -8,7 +8,7 @@ pub use alethia_reth_primitives::addresses::TAIKO_GOLDEN_TOUCH_ADDRESS;
 use reth_revm::{
     Context, Inspector,
     context::{
-        CfgEnv, ContextSetters, ContextTr, JournalTr, TxEnv,
+        BlockEnv, CfgEnv, ContextSetters, ContextTr, JournalTr, TxEnv,
         result::{
             EVMError, ExecutionResult, HaltReason, Output, ResultAndState, ResultGas, SuccessReason,
         },
@@ -21,7 +21,6 @@ use reth_revm::{
 use tracing::debug;
 
 use crate::{
-    env::TaikoBlockEnv,
     evm::{TaikoEvm, TaikoEvmExtraExecutionCtx},
     handler::{TaikoEvmHandler, get_treasury_address},
     spec::TaikoSpecId,
@@ -45,8 +44,8 @@ pub struct TaikoEvmWrapper<DB: Database, I, P> {
     inspect: bool,
     /// Whether [`Self::maybe_derive_anchor_execution_ctx`] may install a derived anchor
     /// context for replay-style execution. Enabled by default; the block executor turns it off
-    /// because it installs authoritative block context. Etna factories also disable derivation
-    /// so golden-touch calls follow ordinary transaction rules.
+    /// because it installs the authoritative context through the anchor system call, and a
+    /// missing pre-execution initialization must keep failing loudly there.
     derive_anchor_ctx: bool,
     /// Whether [`Evm::transact_raw`] discards in-flight zk gas before executing. Enabled by
     /// default so RPC-style consumers that reuse one EVM never accumulate zk gas across
@@ -168,7 +167,7 @@ impl<DB: Database, I, P> TaikoEvmWrapper<DB, I, P> {
     }
 }
 
-/// EVM extension trait for block fee authority and legacy replay anchor derivation.
+/// EVM extension trait controlling the replay-only anchor context derivation.
 pub trait TaikoAnchorEvm {
     /// Enables or disables on-the-fly anchor context derivation for replay-style execution.
     ///
@@ -177,22 +176,12 @@ pub trait TaikoAnchorEvm {
     /// initialization must keep failing loudly rather than silently falling back to derived
     /// replay semantics.
     fn set_anchor_ctx_derivation_enabled(&mut self, enabled: bool);
-
-    /// Installs an authoritative block fee percentage and disables legacy anchor derivation.
-    fn set_block_fee_context(&mut self, base_fee_share_pctg: u64);
 }
 
 impl<DB: Database, I, P> TaikoAnchorEvm for TaikoEvmWrapper<DB, I, P> {
     /// Enables or disables on-the-fly anchor context derivation for replay-style execution.
     fn set_anchor_ctx_derivation_enabled(&mut self, enabled: bool) {
         self.derive_anchor_ctx = enabled;
-    }
-
-    /// Sets fee sharing without granting anchor exemptions, including for a zero percentage.
-    fn set_block_fee_context(&mut self, base_fee_share_pctg: u64) {
-        self.base_evm_mut().extra_execution_ctx =
-            Some(TaikoEvmExtraExecutionCtx::for_anchorless_block(base_fee_share_pctg));
-        self.derive_anchor_ctx = false;
     }
 }
 
@@ -403,7 +392,7 @@ impl<DB: Database, I, P> DerefMut for TaikoEvmWrapper<DB, I, P> {
 }
 
 /// Canonical Taiko EVM context type used by the Alloy adapter.
-pub type TaikoEvmContext<DB> = Context<TaikoBlockEnv, TxEnv, CfgEnv<TaikoSpecId>, DB>;
+pub type TaikoEvmContext<DB> = Context<BlockEnv, TxEnv, CfgEnv<TaikoSpecId>, DB>;
 
 /// An instance of an ethereum virtual machine.
 ///
@@ -432,14 +421,14 @@ where
     /// which features are enabled.
     type Spec = TaikoSpecId;
     /// Block environment used by the EVM.
-    type BlockEnv = TaikoBlockEnv;
+    type BlockEnv = BlockEnv;
     /// Precompiles used by the EVM.
     type Precompiles = P;
     /// Evm inspector.
     type Inspector = I;
 
-    /// Reference to the block fields and authoritative Taiko fee context.
-    fn block(&self) -> &TaikoBlockEnv {
+    /// Reference to [`BlockEnv`].
+    fn block(&self) -> &BlockEnv {
         &self.block
     }
 
@@ -714,7 +703,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{env::TaikoEvmEnv, factory::TaikoEvmFactory, spec::TaikoSpecId};
+    use crate::{factory::TaikoEvmFactory, spec::TaikoSpecId};
 
     fn encode_anchor_system_call_data(base_fee_share_pctg: u64, caller_nonce: u64) -> Bytes {
         let mut bytes = Vec::with_capacity(16);
@@ -739,7 +728,7 @@ mod tests {
             AccountInfo { nonce: 0, balance: U256::ZERO, ..Default::default() },
         );
 
-        let mut env: TaikoEvmEnv = EvmEnv::default();
+        let mut env: EvmEnv<TaikoSpecId> = EvmEnv::default();
         env.cfg_env.chain_id = chain_id;
         let mut evm = TaikoEvmFactory.create_evm(db, env);
 
@@ -783,7 +772,7 @@ mod tests {
         // finalized as a successful one — revm's `ExecuteEvm::transact` finalizes
         // unconditionally for exactly this reason.
         let broke_caller = Address::with_last_byte(0xBC);
-        let mut env: TaikoEvmEnv = EvmEnv::default();
+        let mut env: EvmEnv<TaikoSpecId> = EvmEnv::default();
         env.cfg_env.chain_id = 167_000;
         let mut evm = TaikoEvmFactory.create_evm(InMemoryDB::default(), env);
 
@@ -815,8 +804,8 @@ mod tests {
 
     /// Builds an [`EvmEnv`] the way RPC replay paths do: block context only, no anchor
     /// system call ever happens on the resulting EVM.
-    fn replay_env(chain_id: u64) -> TaikoEvmEnv {
-        let mut env: TaikoEvmEnv = EvmEnv::default();
+    fn replay_env(chain_id: u64) -> EvmEnv<TaikoSpecId> {
+        let mut env: EvmEnv<TaikoSpecId> = EvmEnv::default();
         env.cfg_env.chain_id = chain_id;
         env.block_env.basefee = REPLAY_BASEFEE;
         env.block_env.gas_limit = 30_000_000;
@@ -886,7 +875,6 @@ mod tests {
             // The legacy marker call cannot restore the anchor exemption either.
             evm.transact_system_call(golden, treasury, encode_anchor_system_call_data(25, 7))
                 .unwrap();
-            assert!(evm.base_evm().extra_execution_ctx.is_none());
             let err =
                 evm.transact(anchor_tx(treasury, 7)).expect_err("Etna has no anchor exemption");
             assert!(matches!(
@@ -903,49 +891,41 @@ mod tests {
         let treasury = get_treasury_address(chain_id);
         let beneficiary = Address::with_last_byte(0xBB);
         let balance = U256::from(100_000_000_000_000u64);
-        // An explicit zero share stays authoritative: the treasury receives the whole base fee.
-        for (percentage, treasury_fee, beneficiary_fee) in
-            [(25, 157_500_000_000u64, 52_500_000_000u64), (0, 210_000_000_000, 0)]
-        {
-            let mut outcomes = Vec::new();
-            for inspected in [false, true] {
-                let mut env = replay_env(chain_id);
-                env.cfg_env.spec = TaikoSpecId::ETNA;
-                env.block_env.beneficiary = beneficiary;
-                env.block_env = env.block_env.with_base_fee_share_pctg(percentage);
-                let mut db = replay_db(7, treasury);
-                db.insert_account_info(
-                    golden,
-                    AccountInfo { balance, nonce: 7, ..Default::default() },
-                );
-                let mut evm = if inspected {
-                    TaikoEvmFactory.create_evm_with_inspector(
-                        db,
-                        env,
-                        reth_revm::inspector::NoOpInspector {},
-                    )
-                } else {
-                    TaikoEvmFactory.create_evm(db, env)
-                };
-                let result = evm.transact(anchor_tx(treasury, 7)).expect("funded ordinary call");
-                assert!(result.result.is_success());
-                assert_eq!(result.result.tx_gas_used(), 21_000);
-                // Upfront debit is 1e13 wei; 979,000 unused gas must be reimbursed.
-                assert_eq!(
-                    result.state[&golden].info.balance,
-                    balance - U256::from(210_000_000_000u64)
-                );
-                assert_eq!(result.state[&treasury].info.balance, U256::from(treasury_fee));
-                assert_eq!(
-                    result.state.get(&beneficiary).map_or(U256::ZERO, |a| a.info.balance),
-                    U256::from(beneficiary_fee)
-                );
-                outcomes.push(result);
-            }
-            for outcome in &outcomes[1..] {
-                assert_eq!(&outcomes[0], outcome);
-            }
+        // Etna fixes the share at 100: of the base fee 21_000 * 10_000_000 = 210_000_000_000 wei,
+        // the beneficiary receives 210_000_000_000 * 100 / 100 and the treasury the remaining 0.
+        let (treasury_fee, beneficiary_fee) = (0u64, 210_000_000_000u64);
+        let mut outcomes = Vec::new();
+        for inspected in [false, true] {
+            let mut env = replay_env(chain_id);
+            env.cfg_env.spec = TaikoSpecId::ETNA;
+            env.block_env.beneficiary = beneficiary;
+            let mut db = replay_db(7, treasury);
+            db.insert_account_info(golden, AccountInfo { balance, nonce: 7, ..Default::default() });
+            let mut evm = if inspected {
+                TaikoEvmFactory.create_evm_with_inspector(
+                    db,
+                    env,
+                    reth_revm::inspector::NoOpInspector {},
+                )
+            } else {
+                TaikoEvmFactory.create_evm(db, env)
+            };
+            let result = evm.transact(anchor_tx(treasury, 7)).expect("funded ordinary call");
+            assert!(result.result.is_success());
+            assert_eq!(result.result.tx_gas_used(), 21_000);
+            // Upfront debit is 1e13 wei; 979,000 unused gas must be reimbursed.
+            assert_eq!(
+                result.state[&golden].info.balance,
+                balance - U256::from(210_000_000_000u64)
+            );
+            assert_eq!(result.state[&treasury].info.balance, U256::from(treasury_fee));
+            assert_eq!(
+                result.state.get(&beneficiary).map_or(U256::ZERO, |a| a.info.balance),
+                U256::from(beneficiary_fee)
+            );
+            outcomes.push(result);
         }
+        assert_eq!(outcomes[0], outcomes[1]);
     }
 
     #[test]
@@ -1114,7 +1094,7 @@ mod tests {
     const GAS_PROBE: [u8; 5] = [opcode::GAS, opcode::PUSH1, 0, opcode::SSTORE, opcode::STOP];
 
     /// Builds an Etna environment the way RPC replay paths do.
-    fn etna_env() -> TaikoEvmEnv {
+    fn etna_env() -> EvmEnv<TaikoSpecId> {
         let mut env = replay_env(167_001);
         env.cfg_env.spec = TaikoSpecId::ETNA;
         env

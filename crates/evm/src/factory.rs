@@ -3,7 +3,7 @@ use reth_evm::precompiles::PrecompilesMap;
 use reth_revm::{
     Context, Inspector, MainBuilder, MainContext,
     context::{
-        DBErrorMarker, TxEnv,
+        BlockEnv, DBErrorMarker, TxEnv,
         result::{EVMError, HaltReason},
     },
     inspector::NoOpInspector,
@@ -12,12 +12,21 @@ use reth_revm::{
 };
 
 use crate::{
-    alloy::{TaikoAnchorEvm, TaikoEvmContext, TaikoEvmWrapper},
-    env::TaikoBlockEnv,
-    evm::TaikoEvm,
+    alloy::{TaikoEvmContext, TaikoEvmWrapper},
+    evm::{TaikoEvm, TaikoEvmExtraExecutionCtx},
     spec::TaikoSpecId,
     zk_gas::{adapter::ZkGasInspector, operands, schedule::schedule_for},
 };
+use alethia_reth_primitives::ETNA_BASEFEE_SHARING_PCTG;
+
+/// Returns the fee context every Etna EVM starts with. Etna has no anchor transaction and fixes
+/// the base-fee share, so block execution, simulation and replay alike give the beneficiary all
+/// base fees and grant no anchor exemption. Earlier forks start without one.
+fn etna_fee_context(spec_id: TaikoSpecId) -> Option<TaikoEvmExtraExecutionCtx> {
+    spec_id.is_enabled_in(TaikoSpecId::ETNA).then(|| {
+        TaikoEvmExtraExecutionCtx::for_anchorless_block(u64::from(ETNA_BASEFEE_SHARING_PCTG))
+    })
+}
 
 /// A factory type for creating instances of the Taiko EVM given a certain input.
 #[derive(Default, Debug, Clone, Copy)]
@@ -38,7 +47,7 @@ impl EvmFactory for TaikoEvmFactory {
     /// The EVM specification identifier
     type Spec = TaikoSpecId;
     /// Block environment used by the EVM.
-    type BlockEnv = TaikoBlockEnv;
+    type BlockEnv = BlockEnv;
     /// Precompiles used by the EVM.
     type Precompiles = PrecompilesMap;
 
@@ -49,7 +58,6 @@ impl EvmFactory for TaikoEvmFactory {
         input: EvmEnv<Self::Spec, Self::BlockEnv>,
     ) -> Self::Evm<DB, NoOpInspector> {
         let spec_id = input.cfg_env.spec;
-        let base_fee_share_pctg = input.block_env.base_fee_share_pctg;
         let schedule = schedule_for(spec_id);
         let mut evm = Context::mainnet()
             .with_cfg(input.cfg_env)
@@ -62,14 +70,9 @@ impl EvmFactory for TaikoEvmFactory {
 
         operands::install(evm.instruction.instruction_table_mut(), schedule.is_some());
 
-        let mut evm =
-            TaikoEvmWrapper::new(TaikoEvm::new(evm).with_zk_gas_schedule(schedule), false);
-        let allow_legacy_anchor = !spec_id.is_enabled_in(TaikoSpecId::ETNA);
-        evm.set_anchor_ctx_derivation_enabled(allow_legacy_anchor);
-        if !allow_legacy_anchor && let Some(percentage) = base_fee_share_pctg {
-            evm.set_block_fee_context(percentage);
-        }
-        evm
+        let mut evm = TaikoEvm::new(evm).with_zk_gas_schedule(schedule);
+        evm.extra_execution_ctx = etna_fee_context(spec_id);
+        TaikoEvmWrapper::new(evm, false)
     }
 
     /// Creates a new instance of an EVM with an inspector.
@@ -80,7 +83,6 @@ impl EvmFactory for TaikoEvmFactory {
         inspector: I,
     ) -> Self::Evm<DB, I> {
         let spec_id = input.cfg_env.spec;
-        let base_fee_share_pctg = input.block_env.base_fee_share_pctg;
         let schedule = schedule_for(spec_id);
         let mut evm = Context::mainnet()
             .with_cfg(input.cfg_env)
@@ -93,12 +95,8 @@ impl EvmFactory for TaikoEvmFactory {
 
         operands::install(evm.instruction.instruction_table_mut(), schedule.is_some());
 
-        let mut evm = TaikoEvmWrapper::new(TaikoEvm::new(evm), true);
-        let allow_legacy_anchor = !spec_id.is_enabled_in(TaikoSpecId::ETNA);
-        evm.set_anchor_ctx_derivation_enabled(allow_legacy_anchor);
-        if !allow_legacy_anchor && let Some(percentage) = base_fee_share_pctg {
-            evm.set_block_fee_context(percentage);
-        }
-        evm
+        let mut evm = TaikoEvm::new(evm);
+        evm.extra_execution_ctx = etna_fee_context(spec_id);
+        TaikoEvmWrapper::new(evm, true)
     }
 }

@@ -1,4 +1,4 @@
-//! Taiko block executor integrating fork-aware fee initialization and transaction filtering.
+//! Taiko block executor integrating anchor pre-execution and tx filtering.
 use alloy_consensus::{Transaction, TransactionEnvelope, TxReceipt};
 #[cfg(feature = "prover")]
 use alloy_consensus::{Typed2718, transaction::Recovered};
@@ -143,8 +143,8 @@ pub struct TaikoBlockExecutor<'a, Evm, Spec, R: ReceiptBuilder> {
     /// Flag indicating that zk gas exhausted the block and later transactions must not run.
     zk_gas_exhausted: bool,
     /// Whether pre-execution already applied the once-per-block start processing: the Etna
-    /// block-start staking call, the authoritative fee sharing and, before Etna, the legacy
-    /// anchor context. A repeated `apply_pre_execution_changes` skips all three.
+    /// block-start staking call or, before Etna, the legacy anchor context. A repeated
+    /// `apply_pre_execution_changes` skips it.
     block_start_applied: bool,
 }
 
@@ -163,8 +163,9 @@ where
     where
         Evm: TaikoAnchorEvm + TaikoZkGasEvm,
     {
-        // Pre-execution installs authoritative fee context directly after Etna, or through the
-        // legacy anchor marker before it; replay-only derivation must stay off.
+        // Before Etna the executor installs the authoritative anchor context through the anchor
+        // system call in `apply_pre_execution_changes`; replay-only derivation must stay off so a
+        // missing initialization keeps failing loudly.
         evm.set_anchor_ctx_derivation_enabled(false);
         // The executor owns the per-transaction zk gas bracket (reset, intrinsic charge,
         // commit) in `execute_transaction_without_commit`; the wrapper's per-transact entry
@@ -317,7 +318,6 @@ where
             DB: StateDB + DatabaseCommit,
             Tx: FromRecoveredTx<R::Transaction> + FromTxWithEncoded<R::Transaction>,
         > + TaikoZkGasEvm
-        + TaikoAnchorEvm
         + TaikoSystemCallEvm,
     Spec: TaikoExecutorSpec + EthChainSpec + Clone,
     R: ReceiptBuilder<
@@ -385,7 +385,6 @@ where
             DB: StateDB + DatabaseCommit,
             Tx: FromRecoveredTx<R::Transaction> + FromTxWithEncoded<R::Transaction>,
         > + TaikoZkGasEvm
-        + TaikoAnchorEvm
         + TaikoSystemCallEvm,
     Spec: TaikoExecutorSpec + EthChainSpec + Clone,
     R: ReceiptBuilder<Transaction: Transaction + Encodable2718, Receipt: TxReceipt<Log = Log>>,
@@ -416,7 +415,6 @@ where
             DB: StateDB + DatabaseCommit,
             Tx: FromRecoveredTx<R::Transaction> + FromTxWithEncoded<R::Transaction>,
         > + TaikoZkGasEvm
-        + TaikoAnchorEvm
         + TaikoSystemCallEvm,
     Spec: TaikoExecutorSpec + EthChainSpec + Clone,
     R: ReceiptBuilder<Transaction: Transaction + Encodable2718, Receipt: TxReceipt<Log = Log>>,
@@ -499,7 +497,6 @@ where
             DB: StateDB + DatabaseCommit,
             Tx: FromRecoveredTx<R::Transaction> + FromTxWithEncoded<R::Transaction>,
         > + TaikoZkGasEvm
-        + TaikoAnchorEvm
         + TaikoSystemCallEvm,
     Spec: TaikoExecutorSpec + EthChainSpec + Clone,
     R: ReceiptBuilder<Transaction: Transaction + Encodable2718, Receipt: TxReceipt<Log = Log>>,
@@ -517,8 +514,8 @@ where
     /// Validates the root and `extraData`, runs the EIP-2935 then EIP-4788 system writes, and
     /// applies the once-per-block start processing.
     ///
-    /// In a non-genesis Etna block that processing first makes the block-start staking call
-    /// ([`Self::apply_etna_block_start_call`]), then installs the header's fee sharing. Before
+    /// In a non-genesis Etna block that processing is the block-start staking call
+    /// ([`Self::apply_etna_block_start_call`]); the EVM factory installs Etna's fee sharing. Before
     /// Etna, the legacy marker supplies the fee sharing and the golden-touch nonce for anchor
     /// execution. A repeated call on the same executor repeats the system writes but never the
     /// once-per-block processing. Every build, import, prover and witness path runs this method.
@@ -533,12 +530,23 @@ where
         self.system_caller
             .apply_beacon_root_contract_call(self.ctx.parent_beacon_block_root, &mut self.evm)?;
 
-        // Apply the block-start call and the authoritative fee sharing once per block. The genesis
-        // has no call: its empty extraData carries no arguments.
-        if !self.block_start_applied {
-            if is_etna_active && block_number != 0 {
+        // Etna has no anchor, and the EVM factory installs its fixed fee sharing. Make the
+        // block-start call once per block. The genesis has no call: its empty extraData carries
+        // no arguments.
+        if is_etna_active {
+            if !self.block_start_applied && block_number != 0 {
                 self.apply_etna_block_start_call()?;
             }
+            self.block_start_applied = true;
+            return Ok(());
+        }
+
+        // Initialize the golden touch address nonce if it is not already set.
+        if !self.block_start_applied {
+            let account_info =
+                self.evm.db_mut().basic(Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS)).map_err(
+                    |e| BlockExecutionError::Internal(InternalBlockExecutionError::Other(e.into())),
+                )?;
 
             // Decode the base fee share percentage from the block's extra data.
             let base_fee_share_pgtg =
@@ -550,29 +558,18 @@ where
                     0
                 };
 
-            if is_etna_active {
-                self.evm.set_block_fee_context(base_fee_share_pgtg);
-            } else {
-                let account_info = self
-                    .evm
-                    .db_mut()
-                    .basic(Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS))
-                    .map_err(|e| {
-                        BlockExecutionError::Internal(InternalBlockExecutionError::Other(e.into()))
-                    })?;
-                self.evm
-                    .transact_system_call(
-                        Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS),
-                        get_treasury_address(self.evm().chain_id()),
-                        encode_anchor_system_call_data(
-                            base_fee_share_pgtg,
-                            account_info.map_or(0, |account| account.nonce),
-                        ),
-                    )
-                    .map_err(|e| {
-                        BlockExecutionError::Internal(InternalBlockExecutionError::Other(e.into()))
-                    })?;
-            }
+            self.evm
+                .transact_system_call(
+                    Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS),
+                    get_treasury_address(self.evm().chain_id()),
+                    encode_anchor_system_call_data(
+                        base_fee_share_pgtg,
+                        account_info.map_or(0, |account| account.nonce),
+                    ),
+                )
+                .map_err(|e| {
+                    BlockExecutionError::Internal(InternalBlockExecutionError::Other(e.into()))
+                })?;
 
             self.block_start_applied = true;
         }
@@ -817,7 +814,7 @@ mod test {
 
     use alloy_consensus::{Signed, TxLegacy, transaction::Recovered};
     use alloy_eips::{eip2935::HISTORY_STORAGE_ADDRESS, eip4788::BEACON_ROOTS_ADDRESS};
-    use alloy_evm::EvmFactory;
+    use alloy_evm::{EvmEnv, EvmFactory};
     use alloy_primitives::{Address, B256, Bytes, ChainId, Signature, TxKind, U64, U256};
     use reth_ethereum_primitives::{Receipt, TransactionSigned};
     use reth_evm::{ConfigureEvm, block::BlockExecutor};
@@ -831,7 +828,6 @@ mod test {
 
     use alethia_reth_evm::{
         alloy::decode_anchor_system_call_data,
-        env::TaikoEvmEnv,
         factory::TaikoEvmFactory,
         spec::TaikoSpecId,
         zk_gas::unzen::{BLOCK_ZK_GAS_LIMIT, TX_INTRINSIC_ZK_GAS},
@@ -1278,7 +1274,7 @@ mod test {
             db
         };
         let run = |spec: TaikoChainSpec,
-                   env: TaikoEvmEnv,
+                   env: EvmEnv<TaikoSpecId>,
                    ctx: TaikoBlockExecutionCtx<'_>,
                    times: usize| {
             let mut state = State::builder().with_database(db()).build();
@@ -1454,9 +1450,9 @@ mod test {
 
     #[test]
     fn etna_pre_execution_shares_fees_without_anchor_exemption() {
-        // At Etna, pre-execution installs the header fee share and never the legacy anchor marker,
-        // so a golden-touch call to the treasury pays fees like any other transaction. The header
-        // share (100) differs from the environment's (0), so the beneficiary's credit pins it.
+        // At Etna the factory's fee context shares the whole base fee with the beneficiary
+        // (21_000 * 10 = 210_000, treasury 0), and pre-execution never issues the legacy anchor
+        // marker, so a golden-touch call to the treasury pays fees like any other transaction.
         let golden = Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS);
         let treasury = get_treasury_address(167);
         let mut state = State::builder().with_database(db_with_contracts(&[(golden, 0)])).build();

@@ -803,7 +803,6 @@ mod tests {
                 signature: [0; 65],
             },
             anchor_transaction: None,
-            max_block_bytes: (timestamp >= 100).then_some(124_000),
         }
     }
 
@@ -963,8 +962,8 @@ mod tests {
     async fn invalid_fcu_attributes_never_start_jobs_or_publish_origins() {
         let (module, provider, jobs) = rpc_fixture();
         // A missing beacon root fails reth's standard Osaka checks (-38003); the other cases fail
-        // Taiko's rules (-32602). Cases 4, 5 and 8 target Unzen.
-        for case in 0..9 {
+        // Taiko's rules (-32602). Cases 4 and 5 target Unzen.
+        for case in 0..6 {
             let mut attrs = fcu_attributes(100, false);
             match case {
                 0 => attrs.payload_attributes.parent_beacon_block_root = None,
@@ -972,17 +971,10 @@ mod tests {
                 2 => attrs.anchor_transaction = Some(Bytes::new()),
                 3 => attrs.block_metadata.extra_data = Bytes::from(vec![0, 0, 0, 0, 0, 0, 9]),
                 // An Unzen target building at an Etna timestamp, or at one wider than `u64`.
-                4 | 5 => {
+                _ => {
                     attrs = fcu_attributes(99, false);
                     attrs.block_metadata.timestamp =
                         if case == 4 { U256::from(100) } else { U256::MAX };
-                }
-                6 => attrs.max_block_bytes = None,
-                7 => attrs.max_block_bytes = Some(1_023),
-                // The Etna-only byte bound on an Unzen target.
-                _ => {
-                    attrs = fcu_attributes(99, false);
-                    attrs.max_block_bytes = Some(124_000);
                 }
             }
             let response = rpc_call(
@@ -993,12 +985,6 @@ mod tests {
             .await;
             let code = if case == 0 { -38003 } else { -32602 };
             assert_eq!(response["error"]["code"], code, "case {case}: {response}");
-            if case == 8 {
-                assert_eq!(
-                    response["error"]["data"]["err"], "Invalid params: maxBlockBytes requires Etna",
-                    "{response}"
-                );
-            }
         }
         assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), 0);
         let db = provider.provider().unwrap();

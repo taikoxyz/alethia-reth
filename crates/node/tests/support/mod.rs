@@ -212,7 +212,6 @@ pub fn fixture_attributes(timestamp: u64) -> TaikoPayloadAttributes {
             signature: [0; 65],
         },
         anchor_transaction: None,
-        max_block_bytes: (timestamp >= 100).then_some(124_000),
     }
 }
 
@@ -368,7 +367,7 @@ pub const POOL_SENDER_KEY: &str =
     "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
 
 /// An EIP-1559 transaction on the fixture chain with a 1 gwei fee cap, signed by `key`.
-fn sign_eip1559(
+pub fn sign_eip1559(
     key: &str,
     nonce: u64,
     tip: u128,
@@ -422,13 +421,9 @@ pub async fn send_raw(
     Ok(http.request("eth_sendRawTransaction", rpc_params![Bytes::from(tx.encoded_2718())]).await?)
 }
 
-/// Pool-only Etna attributes with the given byte bound.
-pub fn pool_mode(
-    mut attrs: TaikoPayloadAttributes,
-    max_block_bytes: u64,
-) -> TaikoPayloadAttributes {
+/// Returns `attrs` without a transaction list, so the build selects from the pool.
+pub fn pool_mode(mut attrs: TaikoPayloadAttributes) -> TaikoPayloadAttributes {
     attrs.block_metadata.tx_list = None;
-    attrs.max_block_bytes = Some(max_block_bytes);
     attrs
 }
 

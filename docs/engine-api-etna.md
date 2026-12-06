@@ -97,8 +97,7 @@ their payload status.
 A pre-Etna ID uses version byte 2 and hashes no root, so a V2 request without a root keeps its
 earlier ID and an FCUv3 request with the zero root gets the same one.
 An Etna ID uses the same preimage plus the nonzero `parentBeaconBlockRoot`, hashed between the
-withdrawals and the transaction-list hash. After `extraData`, an Etna ID hashes
-`0x01 ‖ u64_be(maxBlockBytes)`. taiko-client-rs computes IDs with `payload_id_taiko`.
+withdrawals and the transaction-list hash. taiko-client-rs computes IDs with `payload_id_taiko`.
 
 ### V5 normalization and V4 import
 
@@ -125,7 +124,6 @@ empty blob and request fields and does not include the root.
 | Unknown or evicted payload ID, or `getPayload` for a failed build                                                     | `-38001`                            |
 | FCUv3 attributes without `withdrawals` or `parentBeaconBlockRoot`, or with `slotNumber`                               | `-38003`                            |
 | `targetGasLimit`, a `blockMetadata.timestamp` other than `payloadAttributes.timestamp`, or a nonzero root before Etna | `-32602`                            |
-| `maxBlockBytes` before Etna; on Etna, a missing `maxBlockBytes` or one below 1,024                                    | `-32602`                            |
 | Invalid Etna attributes: a zero root, a bad `extraData`, or a `txList` that does not decode                           | `-32602`                            |
 | Malformed V4 arguments, or an Etna payload with a zero root, withdrawals, blob gas or nonempty side arrays            | `-32602`                            |
 | An Unzen payload with withdrawals, blob gas or nonempty side arrays                                                   | `INVALID`                           |
@@ -143,9 +141,8 @@ retry. `getPayload` never answers it.
 
 Every FCU with attributes sends a `blockMetadata.timestamp` equal to `payloadAttributes.timestamp`.
 FCUv3 also sends `withdrawals: []` and a `parentBeaconBlockRoot`: zero before Etna, the anchor state
-root on Etna. An Etna target sends no `anchorTransaction`, the block's own 29-byte
-`blockMetadata.extraData` (Base64, as before) and a top-level `maxBlockBytes` JSON number of at
-least 1,024 (drivers send 124,000).
+root on Etna. An Etna target sends no `anchorTransaction` and the block's own 29-byte
+`blockMetadata.extraData` (Base64, as before).
 
 `blockMetadata.txList` selects the build mode: present (even empty) means a given-list build, absent
 means a pool build. A given list uses Ethereum's block-body encoding. On Etna it must be exactly one
@@ -169,16 +166,16 @@ build of `[FI]` alone on the same parent and attributes is skip evidence.
 
 ### Byte limit
 
-`maxBlockBytes` bounds `rlp([header, [tx…]])`, inclusive, with every transaction counted as an RLP
-byte string of its EIP-2718 bytes (a legacy transaction also counts that string header). The builder
-reserves room for the largest header the job can seal, so a block may stop up to 16 bytes short; it
-never exceeds the bound.
+Every Etna build keeps `rlp([header, [tx…]])` within 124,000 bytes (`ETNA_MAX_BLOCK_BYTES`), with
+every transaction counted as an RLP byte string of its EIP-2718 bytes (a legacy transaction also
+counts that string header). The builder reserves room for the largest header the job can seal, so a
+block may stop up to 16 bytes short; it never exceeds the bound.
 
 ## `taikoAuth` methods
 
 `taikoAuth_txPoolContent` and `taikoAuth_txPoolContentWithMinTip` simulate under the parent's fork
 rules without pre-execution system calls. On an Etna parent they drop the 2,000,000 zk-gas anchor
-reserve. Results are estimates and ignore `maxBlockBytes`.
+reserve. Results are estimates and ignore the byte limit.
 
 `taikoAuth_etnaStakingAddress` takes no parameters and returns the built-in `EtnaStaking` proxy
 address, or `null` on a chain without one.

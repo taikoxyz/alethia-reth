@@ -270,7 +270,7 @@ fn first_etna_build_clears_empty_staking_account_with_sparse_trie_enabled() -> e
 #[test]
 fn etna_given_list_preserves_driver_order_and_obeys_the_byte_limit() -> eyre::Result<()> {
     run_live_test(async {
-        use alethia_reth_primitives::etna::execution_block_length;
+        use alethia_reth_primitives::etna::ETNA_MAX_BLOCK_BYTES;
         use alloy_primitives::{Address, Bytes};
         let spec = fixture_chain_spec();
         let genesis = spec.genesis_hash();
@@ -289,24 +289,17 @@ fn etna_given_list_preserves_driver_order_and_obeys_the_byte_limit() -> eyre::Re
         let hashes = |built: &Built| {
             built.block.body().transactions.iter().map(|tx| *tx.tx_hash()).collect::<Vec<_>>()
         };
-        let listed = |txs: &[_], max_block_bytes: u64| {
-            let mut attrs = with_txs(attrs.clone(), txs);
-            attrs.max_block_bytes = Some(max_block_bytes);
-            attrs
-        };
 
-        let ordered = build_on_genesis(listed(&[fi.clone(), p.clone()], 124_000)).await?;
+        let ordered = build_on_genesis(with_txs(attrs.clone(), &[fi.clone(), p.clone()])).await?;
         assert_eq!(hashes(&ordered), [fi_hash, p_hash]);
-        let length =
-            execution_block_length(ordered.block.header(), &ordered.block.body().transactions);
-        assert!(length <= 124_000, "{length}");
-        let length = u64::try_from(length)?;
-        let roomy = build_on_genesis(listed(&[fi.clone(), p.clone()], length + 16)).await?;
-        assert_eq!(roomy.block.hash(), ordered.block.hash());
-        let tight = build_on_genesis(listed(&[fi.clone(), p.clone()], length - 1)).await?;
-        assert_eq!(hashes(&tight), [fi_hash]);
+        // A transaction that would take the block past the Etna byte bound is left out, though
+        // its gas limit covers the calldata floor.
+        let calldata = Bytes::from(vec![0; ETNA_MAX_BLOCK_BYTES as usize]);
+        let oversized = sign_eip1559(POOL_SENDER_KEY, 0, 7, 2_000_000, target, calldata);
+        let bounded = build_on_genesis(with_txs(attrs.clone(), &[fi, oversized])).await?;
+        assert_eq!(hashes(&bounded), [fi_hash]);
 
-        let pool = build_on_genesis(pool_mode(attrs.clone(), 124_000)).await?;
+        let pool = build_on_genesis(pool_mode(attrs)).await?;
         assert_ne!(pool.id, ordered.id);
         assert_eq!(hashes(&pool), [p_hash]);
         Ok(())

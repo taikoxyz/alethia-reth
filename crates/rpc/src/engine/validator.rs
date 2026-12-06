@@ -70,9 +70,6 @@ enum TaikoPayloadValidationError {
     /// Taiko payloads never carry the post-Amsterdam slot number.
     #[error("slot numbers are unsupported on Taiko")]
     SlotNumberUnsupported,
-    /// `maxBlockBytes` is an Etna-only build attribute.
-    #[error("maxBlockBytes requires Etna")]
-    MaxBlockBytesBeforeEtna,
 }
 
 /// Builder for [`TaikoEngineValidator`].
@@ -425,15 +422,6 @@ where
                 }
             }
             return Ok(());
-        }
-        // Pre-Etna attributes are not normalized here, so reject the Etna-only byte bound before a
-        // payload job can start.
-        if let PayloadOrAttributes::PayloadAttributes(attributes) = &payload_or_attrs &&
-            attributes.max_block_bytes.is_some()
-        {
-            return Err(EngineObjectValidationError::InvalidParams(Box::new(
-                TaikoPayloadValidationError::MaxBlockBytesBeforeEtna,
-            )));
         }
         // Zero (the network invariant) and absent roots are equivalent downstream; only a
         // non-zero root would be silently committed into an unimportable block, so it fails
@@ -885,7 +873,6 @@ mod tests {
                 signature: [0; 65],
             },
             anchor_transaction: None,
-            max_block_bytes: None,
         }
     }
 

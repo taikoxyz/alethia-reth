@@ -64,7 +64,8 @@ pub(super) struct PoolExecutionContext<'a> {
     /// Zk gas overflows remembered across this builder's selection calls.
     pub(super) zk_overflows: &'a ZkOverflowMemory,
     /// Cap on the summed [`etna_tx_length`] of the selected transactions: `Some` on Etna builds,
-    /// derived from `maxBlockBytes` and the header reserve, and `None` before Etna.
+    /// derived from [`ETNA_MAX_BLOCK_BYTES`](alethia_reth_primitives::etna::ETNA_MAX_BLOCK_BYTES)
+    /// and the header reserve, and `None` before Etna.
     pub(super) tx_bytes_budget: Option<u64>,
 }
 

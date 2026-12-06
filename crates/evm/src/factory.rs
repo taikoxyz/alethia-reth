@@ -13,10 +13,19 @@ use reth_revm::{
 
 use crate::{
     alloy::{TaikoEvmContext, TaikoEvmWrapper},
-    evm::TaikoEvm,
+    evm::{TaikoEvm, TaikoEvmExtraExecutionCtx},
     spec::TaikoSpecId,
     zk_gas::{adapter::ZkGasInspector, operands, schedule::schedule_for},
 };
+use alethia_reth_primitives::ETNA_BASEFEE_SHARING_PCTG;
+
+/// Returns the fee context every Etna EVM starts with: the fixed base-fee share and no anchor
+/// exemption. Earlier forks start without one.
+fn etna_fee_context(spec_id: TaikoSpecId) -> Option<TaikoEvmExtraExecutionCtx> {
+    spec_id.is_enabled_in(TaikoSpecId::ETNA).then(|| {
+        TaikoEvmExtraExecutionCtx::for_anchorless_block(u64::from(ETNA_BASEFEE_SHARING_PCTG))
+    })
+}
 
 /// A factory type for creating instances of the Taiko EVM given a certain input.
 #[derive(Default, Debug, Clone, Copy)]
@@ -60,7 +69,9 @@ impl EvmFactory for TaikoEvmFactory {
 
         operands::install(evm.instruction.instruction_table_mut(), schedule.is_some());
 
-        TaikoEvmWrapper::new(TaikoEvm::new(evm).with_zk_gas_schedule(schedule), false)
+        let mut evm = TaikoEvm::new(evm).with_zk_gas_schedule(schedule);
+        evm.extra_execution_ctx = etna_fee_context(spec_id);
+        TaikoEvmWrapper::new(evm, false)
     }
 
     /// Creates a new instance of an EVM with an inspector.
@@ -83,6 +94,8 @@ impl EvmFactory for TaikoEvmFactory {
 
         operands::install(evm.instruction.instruction_table_mut(), schedule.is_some());
 
-        TaikoEvmWrapper::new(TaikoEvm::new(evm), true)
+        let mut evm = TaikoEvm::new(evm);
+        evm.extra_execution_ctx = etna_fee_context(spec_id);
+        TaikoEvmWrapper::new(evm, true)
     }
 }

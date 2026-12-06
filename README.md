@@ -83,6 +83,8 @@ Use `--chain` with one of the supported presets:
 
 Use `./target/release/alethia-reth --help` for the full option list and defaults.
 
+See the [Etna Engine API guide](docs/engine-api-etna.md) for the Etna fork and driver contract.
+
 ## License
 
 This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.

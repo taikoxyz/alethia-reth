@@ -2,11 +2,14 @@ use std::sync::Arc;
 
 use super::{anchor::validate_input_selector, *};
 use alethia_reth_chainspec::{
-    TAIKO_DEVNET, TAIKO_HOODI, TAIKO_MAINNET, hardfork::TaikoHardfork, spec::TaikoChainSpec,
+    TAIKO_DEVNET, TAIKO_HOODI, TAIKO_MAINNET,
+    hardfork::TaikoHardfork,
+    spec::{TaikoChainSpec, TaikoDevnetConfigExt},
 };
 use alloy_consensus::{
     BlockBody, EMPTY_OMMER_ROOT_HASH, Header, Signed, TxEip4844, TxLegacy,
-    constants::EMPTY_ROOT_HASH, proofs,
+    constants::{EMPTY_ROOT_HASH, EMPTY_WITHDRAWALS},
+    proofs,
 };
 use alloy_hardforks::{EthereumHardfork, EthereumHardforks, ForkCondition};
 use alloy_primitives::{Address, B256, Bytes, ChainId, FixedBytes, Signature, TxKind, U256};
@@ -58,7 +61,7 @@ fn test_anchor_v4_selector_matches_protocol() {
 #[test]
 fn test_validate_header_against_parent() {
     use crate::eip4396::{
-        BLOCK_TIME_TARGET, MAX_BASE_FEE, MIN_BASE_FEE, calculate_next_block_eip4396_base_fee,
+        MAX_BASE_FEE, MIN_BASE_FEE, SHASTA_BLOCK_TIME_TARGET, calculate_next_block_eip4396_base_fee,
     };
 
     // Test calculate_next_block_eip4396_base_fee function
@@ -73,7 +76,8 @@ fn test_validate_header_against_parent() {
     parent.gas_used = 15_000_000;
     let base_fee = calculate_next_block_eip4396_base_fee(
         &parent,
-        BLOCK_TIME_TARGET,
+        2,
+        SHASTA_BLOCK_TIME_TARGET,
         parent.base_fee_per_gas.expect("parent base fee set"),
         MIN_BASE_FEE,
     );
@@ -83,7 +87,8 @@ fn test_validate_header_against_parent() {
     parent.gas_used = 20_000_000;
     let base_fee = calculate_next_block_eip4396_base_fee(
         &parent,
-        BLOCK_TIME_TARGET,
+        2,
+        SHASTA_BLOCK_TIME_TARGET,
         parent.base_fee_per_gas.expect("parent base fee set"),
         MIN_BASE_FEE,
     );
@@ -96,7 +101,8 @@ fn test_validate_header_against_parent() {
     parent.gas_used = 10_000_000;
     let base_fee = calculate_next_block_eip4396_base_fee(
         &parent,
-        BLOCK_TIME_TARGET,
+        2,
+        SHASTA_BLOCK_TIME_TARGET,
         parent.base_fee_per_gas.expect("parent base fee set"),
         MIN_BASE_FEE,
     );
@@ -243,6 +249,7 @@ fn shasta_header_requires_exact_extra_data_len() {
         ("2 bytes", Bytes::from_static(&[75, 0])),
         ("3 bytes", Bytes::from_static(&[75, 0, 1])),
         ("12 bytes", Bytes::from_static(&[0; 12])),
+        ("13 bytes", Bytes::from_static(&[0; 13])),
     ] {
         let err = consensus
             .validate_header(&SealedHeader::new_unhashed(Header {
@@ -432,6 +439,13 @@ fn shasta_extra_data() -> Bytes {
     Bytes::from_static(&[75, 0, 0, 0, 0, 0x4c, 0x81])
 }
 
+fn etna_extra_data() -> Bytes {
+    Bytes::from_static(&[
+        100, 0, 0, 0, 0, 0x4c, 0x81, 0, 0, 0, 0, 0x12, 0x34, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0x05,
+    ])
+}
+
 fn devnet_chain_spec() -> TaikoChainSpec {
     (*TAIKO_DEVNET).as_ref().clone()
 }
@@ -446,4 +460,277 @@ fn unzen_chain_spec() -> TaikoChainSpec {
     let mut chain_spec = devnet_chain_spec();
     chain_spec.inner.hardforks.insert(TaikoHardfork::Unzen, ForkCondition::Timestamp(0));
     chain_spec
+}
+
+fn etna_chain_spec() -> TaikoChainSpec {
+    let mut chain_spec = devnet_chain_spec();
+    chain_spec.inner.hardforks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(0));
+    chain_spec
+}
+
+/// Returns a non-genesis Etna header that satisfies every header rule.
+fn etna_header() -> Header {
+    Header {
+        number: 1,
+        timestamp: 1,
+        gas_limit: 30_000_000,
+        base_fee_per_gas: Some(1),
+        extra_data: etna_extra_data(),
+        parent_beacon_block_root: Some(B256::with_last_byte(7)),
+        withdrawals_root: Some(EMPTY_WITHDRAWALS),
+        blob_gas_used: Some(0),
+        excess_blob_gas: Some(0),
+        requests_hash: Some(EMPTY_REQUESTS_HASH),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn etna_header_requires_nonzero_root_and_ordinary_first_transaction() {
+    let spec = etna_chain_spec();
+    let consensus = test_consensus(spec.clone());
+    for root in [None, Some(B256::ZERO), Some(B256::with_last_byte(7))] {
+        let header = Header { parent_beacon_block_root: root, ..etna_header() };
+        assert_eq!(
+            consensus.validate_header(&SealedHeader::seal_slow(header)).is_ok(),
+            root.is_some_and(|r| !r.is_zero())
+        );
+    }
+    // An Etna block's first transaction is ordinary, so the legacy anchor check must skip it.
+    let tx: TransactionSigned = Signed::new_unchecked(
+        TxLegacy::default(),
+        Signature::new(U256::from(1), U256::from(2), false),
+        B256::ZERO,
+    )
+    .into();
+    let block = RecoveredBlock::new_unhashed(
+        Block {
+            header: Header { number: 1, timestamp: 1, ..Default::default() },
+            body: reth_ethereum_primitives::BlockBody {
+                transactions: vec![tx],
+                ..Default::default()
+            },
+        },
+        vec![Address::ZERO],
+    );
+    assert!(validate_anchor_transaction_in_block(&block, &spec).is_ok());
+}
+
+#[test]
+fn etna_header_requires_empty_withdrawals_and_requests_and_zero_blob_gas() {
+    let consensus = test_consensus(etna_chain_spec());
+    consensus
+        .validate_header(&SealedHeader::seal_slow(etna_header()))
+        .expect("an Etna header with empty body commitments should validate");
+
+    for (name, header) in [
+        ("missing withdrawals root", Header { withdrawals_root: None, ..etna_header() }),
+        (
+            "nonempty withdrawals root",
+            Header { withdrawals_root: Some(B256::with_last_byte(1)), ..etna_header() },
+        ),
+        ("missing blob gas used", Header { blob_gas_used: None, ..etna_header() }),
+        ("nonzero blob gas used", Header { blob_gas_used: Some(131_072), ..etna_header() }),
+        ("missing excess blob gas", Header { excess_blob_gas: None, ..etna_header() }),
+        ("nonzero excess blob gas", Header { excess_blob_gas: Some(1), ..etna_header() }),
+        ("missing requests hash", Header { requests_hash: None, ..etna_header() }),
+        (
+            "nonempty requests hash",
+            Header { requests_hash: Some(B256::with_last_byte(1)), ..etna_header() },
+        ),
+    ] {
+        let err = consensus.validate_header(&SealedHeader::seal_slow(header)).expect_err(name);
+        assert!(matches!(err, ConsensusError::Other(_)), "{name}: unexpected error {err:?}");
+    }
+
+    let spec = TAIKO_DEVNET.clone_with_devnet_etna_timestamp(0).unwrap();
+    let genesis = reth_chainspec::EthChainSpec::genesis_header(&spec).clone();
+    consensus
+        .validate_header(&SealedHeader::seal_slow(genesis))
+        .expect("the Etna genesis header is exempt from the non-genesis header rules");
+}
+
+#[test]
+fn etna_header_requires_the_29_byte_extra_data_layout() {
+    let consensus = test_consensus(etna_chain_spec());
+    // A Shasta-shaped 7-byte header, the old 13-byte layout and one byte too many check the wiring.
+    let mut too_long = etna_extra_data().to_vec();
+    too_long.push(0);
+    for extra_data in
+        [vec![0; 7], vec![100, 0, 0, 0, 0, 0x4c, 0x81, 0, 0, 0, 0, 0x12, 0x34], too_long]
+    {
+        let len = extra_data.len();
+        let header = Header { extra_data: extra_data.into(), ..etna_header() };
+        let err = consensus
+            .validate_header(&SealedHeader::seal_slow(header))
+            .expect_err("an Etna extraData that is not 29 bytes must be rejected");
+        assert!(err.to_string().contains("extraData"), "{len} bytes: {err}");
+    }
+}
+
+#[test]
+fn etna_header_requires_full_base_fee_share() {
+    let consensus = test_consensus(etna_chain_spec());
+    for pctg in [99, 101] {
+        let mut extra_data = etna_extra_data().to_vec();
+        extra_data[0] = pctg;
+        let header = Header { extra_data: extra_data.into(), ..etna_header() };
+        let err = consensus
+            .validate_header(&SealedHeader::seal_slow(header))
+            .expect_err("an Etna basefeeSharingPctg other than 100 must be rejected");
+        assert!(err.to_string().contains("basefeeSharingPctg"), "{pctg}: {err}");
+    }
+}
+
+#[test]
+fn etna_rejects_a_block_that_commits_to_withdrawals() {
+    let consensus = test_consensus(etna_chain_spec());
+    let mut body = BlockBody { withdrawals: Some(Default::default()), ..Default::default() };
+    let valid = SealedBlock::seal_slow(Block { header: etna_header(), body: body.clone() });
+    consensus.validate_block_pre_execution(&valid).expect("an empty Etna body should validate");
+
+    // A zero-amount withdrawal with a matching root changes neither Taiko execution nor the
+    // body-against-header check, so only the Etna rules can reject it.
+    body.withdrawals.as_mut().expect("withdrawals are present").push(Default::default());
+    let header = Header {
+        withdrawals_root: Some(proofs::calculate_withdrawals_root(
+            body.withdrawals.as_ref().expect("withdrawals are present"),
+        )),
+        ..etna_header()
+    };
+    let mutated = SealedBlock::seal_slow(Block { header, body });
+    <TaikoBeaconConsensus as Consensus<Block>>::validate_body_against_header(
+        &consensus,
+        mutated.body(),
+        mutated.sealed_header(),
+    )
+    .expect("the mutated body still matches its own header");
+
+    assert!(consensus.validate_block_pre_execution(&mutated).is_err());
+}
+
+/// Block reader that knows one block: the grandparent of the header under test.
+#[derive(Debug)]
+struct GrandparentReader {
+    hash: B256,
+    timestamp: u64,
+}
+
+impl TaikoBlockReader for GrandparentReader {
+    fn block_timestamp_by_hash(&self, hash: B256) -> Option<u64> {
+        (hash == self.hash).then_some(self.timestamp)
+    }
+}
+
+/// Devnet on chain id 167000 with Etna active from `etna_time`.
+fn base_fee_spec(etna_time: u64) -> TaikoChainSpec {
+    let mut spec = devnet_chain_spec();
+    spec.inner.hardforks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(etna_time));
+    spec.inner.chain = TAIKO_MAINNET.inner.chain;
+    spec
+}
+
+/// A parent header with a 30,000,000 gas limit.
+fn fee_parent(number: u64, timestamp: u64, base_fee: u64, gas_used: u64) -> Header {
+    Header {
+        number,
+        timestamp,
+        gas_limit: 30_000_000,
+        gas_used,
+        base_fee_per_gas: Some(base_fee),
+        ..Default::default()
+    }
+}
+
+/// Runs `validate_header_against_parent` for a child of `parent` at `timestamp` carrying
+/// `base_fee`, where `parent`'s own parent has `grandparent_timestamp`.
+fn check_base_fee(
+    spec: &TaikoChainSpec,
+    grandparent_timestamp: u64,
+    parent: &Header,
+    timestamp: u64,
+    base_fee: u64,
+) -> Result<(), ConsensusError> {
+    let grandparent = Header {
+        number: parent.number.saturating_sub(1),
+        timestamp: grandparent_timestamp,
+        ..Default::default()
+    };
+    let parent = Header { parent_hash: grandparent.hash_slow(), ..parent.clone() };
+    let reader =
+        GrandparentReader { hash: grandparent.hash_slow(), timestamp: grandparent_timestamp };
+    let consensus = TaikoBeaconConsensus::new(Arc::new(spec.clone()), Arc::new(reader));
+    let child = Header {
+        number: parent.number + 1,
+        parent_hash: parent.hash_slow(),
+        timestamp,
+        base_fee_per_gas: Some(base_fee),
+        ..Default::default()
+    };
+    consensus.validate_header_against_parent(
+        &SealedHeader::seal_slow(child),
+        &SealedHeader::seal_slow(parent),
+    )
+}
+
+/// Asserts that a child carrying `got` is invalid because the expected base fee is `expected`.
+fn assert_base_fee_rejected(
+    spec: &TaikoChainSpec,
+    grandparent_timestamp: u64,
+    parent: &Header,
+    timestamp: u64,
+    got: u64,
+    expected: u64,
+    case: &str,
+) {
+    let err = check_base_fee(spec, grandparent_timestamp, parent, timestamp, got).expect_err(case);
+    assert!(
+        matches!(err, ConsensusError::BaseFeeDiff(ref diff) if diff.got == got && diff.expected == expected),
+        "{case}: {err:?}"
+    );
+}
+
+/// Asserts that `expected` is the only base fee a child at `timestamp` may carry.
+fn assert_base_fee_is(
+    spec: &TaikoChainSpec,
+    grandparent_timestamp: u64,
+    parent: &Header,
+    timestamp: u64,
+    expected: u64,
+    case: &str,
+) {
+    check_base_fee(spec, grandparent_timestamp, parent, timestamp, expected)
+        .unwrap_or_else(|err| panic!("{case}: {err:?}"));
+    for got in [expected - 1, expected + 1] {
+        assert_base_fee_rejected(
+            spec,
+            grandparent_timestamp,
+            parent,
+            timestamp,
+            got,
+            expected,
+            case,
+        );
+    }
+}
+
+/// The target follows the block being validated, not its parent: on the same Unzen parent, an
+/// Unzen child uses 2 s and the first Etna child 4 s.
+#[test]
+fn base_fee_target_switches_at_the_first_etna_block() {
+    let switching = base_fee_spec(1_000);
+    // The parent S used all 30,000,000 gas 4 s after its own parent: 2 s gives `adjusted` =
+    // min(30,000,000, 28,500,000), 4 s gives 15,000,000.
+    let s = fee_parent(5, 996, 100_000_000, 30_000_000);
+    assert_base_fee_is(&switching, 992, &s, 999, 101_250_000, "Unzen child");
+    assert_base_fee_is(&switching, 992, &s, 1_000, 112_500_000, "Etna child");
+    assert_base_fee_rejected(
+        &switching,
+        992,
+        &s,
+        1_000,
+        101_250_000,
+        112_500_000,
+        "Etna child at 2 s",
+    );
 }

@@ -4,10 +4,16 @@
 //! `alethia_reth_payload::builder::execution` tests to avoid duplicating EVM
 //! setup, chain spec creation, and bytecode generation.
 
+use core::{convert::Infallible, fmt};
+
 use alloy_consensus::{Signed, TxLegacy, transaction::Recovered};
+use alloy_eips::{
+    eip2935::{HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE},
+    eip4788::{BEACON_ROOTS_ADDRESS, BEACON_ROOTS_CODE},
+};
 use alloy_evm::EvmEnv;
 use alloy_hardforks::ForkCondition;
-use alloy_primitives::{Address, B256, Bytes, ChainId, Signature, TxKind, U256};
+use alloy_primitives::{Address, B256, Bytes, ChainId, Signature, TxKind, U256, address};
 use reth_ethereum_primitives::{EthPrimitives, Receipt, TransactionSigned};
 use reth_evm::{
     block::{BlockExecutionError, BlockExecutor},
@@ -19,6 +25,7 @@ use reth_revm::{
 };
 use reth_storage_api::StateProvider;
 use reth_trie_common::updates::TrieUpdates;
+use revm_database_interface::{DBErrorMarker, Database};
 
 use crate::factory::TaikoBlockExecutionCtx;
 use alethia_reth_chainspec::{TAIKO_DEVNET, hardfork::TaikoHardfork, spec::TaikoChainSpec};
@@ -73,6 +80,36 @@ pub fn unzen_execution_ctx<'a>() -> TaikoBlockExecutionCtx<'a> {
         expected_difficulty: None,
         finalized_block_zk_gas: Default::default(),
     }
+}
+
+/// Returns the Unzen test chain with Etna active from timestamp zero.
+pub fn etna_chain_spec() -> TaikoChainSpec {
+    let mut spec = unzen_chain_spec();
+    spec.inner.hardforks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(0));
+    spec
+}
+
+/// Returns an [`EvmEnv`] configured for Etna execution.
+pub fn etna_evm_env() -> EvmEnv<TaikoSpecId> {
+    let mut env = unzen_evm_env();
+    env.cfg_env.spec = TaikoSpecId::ETNA;
+    env
+}
+
+/// Returns an Etna execution context with 29-byte extraData and the supplied beacon root.
+pub fn etna_execution_ctx<'a>(root: B256) -> TaikoBlockExecutionCtx<'a> {
+    let mut ctx = unzen_execution_ctx();
+    ctx.extra_data = vec![
+        100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    .into();
+    ctx.parent_beacon_block_root = Some(root);
+    ctx
+}
+
+/// Returns the `EtnaStaking` proxy address built into the [`etna_chain_spec`] chain.
+pub fn etna_test_staking_address() -> Address {
+    address!("0x1670010000000000000000000000000000010003")
 }
 
 /// Builds a recovered legacy transaction targeting `to` from `caller` with empty calldata,
@@ -191,6 +228,78 @@ pub fn insert_contract(db: &mut InMemoryDB, address: Address, bytecode: Bytecode
             ..Default::default()
         },
     );
+}
+
+/// Installs the EIP-4788 and EIP-2935 system contracts, so block-start writes can be read back.
+pub fn insert_system_contracts(db: &mut InMemoryDB) {
+    insert_contract(db, BEACON_ROOTS_ADDRESS, Bytecode::new_raw(BEACON_ROOTS_CODE.clone()));
+    insert_contract(db, HISTORY_STORAGE_ADDRESS, Bytecode::new_raw(HISTORY_STORAGE_CODE.clone()));
+}
+
+/// Returns bytecode that runs each entry of `values` (code pushing exactly one word) in order,
+/// stores entry `i`'s word in slot `i` before the next entry runs, then stops. Panics above 256
+/// entries.
+pub fn slot_recorder_bytecode(values: &[&[u8]]) -> Bytecode {
+    let mut code = Vec::new();
+    for (slot, value) in values.iter().enumerate() {
+        let slot = u8::try_from(slot).expect("the recorder stores at most 256 values");
+        code.extend_from_slice(value);
+        code.extend_from_slice(&[opcode::PUSH1, slot, opcode::SSTORE]);
+    }
+    code.push(opcode::STOP);
+    Bytecode::new_raw(code.into())
+}
+
+/// Database fault that [`FailingStorageDb`] injects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InjectedDbError;
+
+impl fmt::Display for InjectedDbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("injected database fault")
+    }
+}
+
+impl core::error::Error for InjectedDbError {}
+
+impl DBErrorMarker for InjectedDbError {}
+
+/// In-memory database whose read of one storage slot fails with [`InjectedDbError`], so tests can
+/// check how a fault of the node's own database surfaces. Every other read is served by `inner`.
+#[derive(Debug)]
+pub struct FailingStorageDb {
+    /// Database that serves every read except the failing one.
+    pub inner: InMemoryDB,
+    /// Account and storage slot whose read fails.
+    pub failing: (Address, U256),
+}
+
+/// Turns the in-memory database's infallible result into this database's result type.
+fn infallible<T>(result: Result<T, Infallible>) -> Result<T, InjectedDbError> {
+    result.map_err(|never| match never {})
+}
+
+impl Database for FailingStorageDb {
+    type Error = InjectedDbError;
+
+    fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+        infallible(self.inner.basic(address))
+    }
+
+    fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
+        infallible(self.inner.code_by_hash(code_hash))
+    }
+
+    fn storage(&mut self, address: Address, index: U256) -> Result<U256, Self::Error> {
+        if (address, index) == self.failing {
+            return Err(InjectedDbError);
+        }
+        infallible(self.inner.storage(address, index))
+    }
+
+    fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
+        infallible(self.inner.block_hash(number))
+    }
 }
 
 /// Simple arithmetic bytecode: `PUSH1 1, PUSH1 2, ADD, STOP`.

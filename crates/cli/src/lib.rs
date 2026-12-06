@@ -60,6 +60,17 @@ pub struct TaikoCliExtArgs {
         help_heading = "Taiko"
     )]
     pub devnet_unzen_timestamp: u64,
+
+    /// Activate Etna at this Unix timestamp on canonical devnet or an alloc-only Genesis variant.
+    ///
+    /// All fields outside alloc must match canonical devnet. Zero activates Etna at genesis.
+    #[arg(
+        long,
+        env = "ALETHIA_RETH_DEVNET_ETNA_TIMESTAMP",
+        value_name = "TIMESTAMP",
+        help_heading = "Taiko"
+    )]
+    pub devnet_etna_timestamp: Option<u64>,
 }
 
 /// CLI arguments controlling the optional proof-history sidecar.
@@ -338,6 +349,18 @@ mod tests {
         unsafe { std::env::remove_var("ALETHIA_RETH_DEVNET_UNZEN_TIMESTAMP") };
 
         assert_eq!(cli.ext.devnet_unzen_timestamp, 42);
+    }
+
+    #[test]
+    fn test_parse_devnet_etna_timestamp_flag_preserves_zero() {
+        let _lock = env_lock();
+        unsafe { std::env::remove_var("ALETHIA_RETH_DEVNET_ETNA_TIMESTAMP") };
+        let cli = TestCli::try_parse_from(["alethia-reth"]).expect("default args should parse");
+        assert_eq!(cli.ext.devnet_etna_timestamp, None);
+
+        let cli = TestCli::try_parse_from(["alethia-reth", "--devnet-etna-timestamp", "0"])
+            .expect("zero timestamp should parse");
+        assert_eq!(cli.ext.devnet_etna_timestamp, Some(0));
     }
 
     #[test]

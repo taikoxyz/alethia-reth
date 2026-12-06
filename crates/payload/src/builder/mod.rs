@@ -31,7 +31,7 @@ use alethia_reth_chainspec::{hardfork::TaikoHardforks, spec::TaikoChainSpec};
 use alethia_reth_consensus::validation::ANCHOR_V3_V4_GAS_LIMIT;
 use alethia_reth_evm::factory::TaikoEvmFactory;
 use alethia_reth_primitives::{
-    etna::{execution_block_length, max_txs_payload_len},
+    etna::{ETNA_MAX_BLOCK_BYTES, execution_block_length, max_txs_payload_len},
     payload::{attributes::TaikoPayloadAttributes, builder::TaikoPayloadBuilderAttributes},
 };
 
@@ -213,7 +213,7 @@ fn ensure_within_max_block_bytes(
     let len = execution_block_length(block.header(), &block.body().transactions);
     if len as u64 > max_block_bytes {
         return Err(PayloadBuilderError::Internal(RethError::msg(format!(
-            "built Etna executionBlock is {len} bytes, above maxBlockBytes {max_block_bytes}"
+            "built Etna executionBlock is {len} bytes, above {max_block_bytes}"
         ))));
     }
     Ok(())
@@ -263,13 +263,14 @@ where
 
     ensure_amsterdam_inactive(chain_spec.as_ref(), attributes.timestamp())?;
 
-    // Only Etna jobs carry `maxBlockBytes`. The header is sealed after execution, so the
-    // transaction byte budget leaves room for a bound on its length.
+    // Etna blocks are bounded in bytes. The header is sealed after execution, so the transaction
+    // byte budget leaves room for a bound on its length.
+    let is_etna = chain_spec.is_etna_active(attributes.timestamp());
     let env_attributes = next_block_env_attributes(&attributes);
-    let tx_bytes_budget = attributes.max_block_bytes.map(|max_block_bytes| {
+    let tx_bytes_budget = is_etna.then(|| {
         let header_reserve = etna_header_length_bound(&parent_header, &env_attributes);
-        max_txs_payload_len(header_reserve, max_block_bytes)
-            .expect("an Etna header bound (under 700 bytes) fits the 1,024-byte floor")
+        max_txs_payload_len(header_reserve, ETNA_MAX_BLOCK_BYTES)
+            .expect("an Etna header bound (under 700 bytes) fits ETNA_MAX_BLOCK_BYTES")
     });
 
     // Execution reads go through the execution cache when one is supplied; `finish` roots the block
@@ -384,8 +385,8 @@ where
 
     debug!(target: "payload_builder", id=%payload_id, sealed_block_header = ?block.sealed_header(), "sealed built block");
 
-    if let Some(max_block_bytes) = attributes.max_block_bytes {
-        ensure_within_max_block_bytes(block.sealed_block(), max_block_bytes)?;
+    if is_etna {
+        ensure_within_max_block_bytes(block.sealed_block(), ETNA_MAX_BLOCK_BYTES)?;
     }
 
     Ok(BuildOutcome::Freeze(EthBuiltPayload::new(Arc::new(block), total_fees, None, None)))
@@ -456,7 +457,6 @@ mod tests {
                 signature: [0; 65],
             },
             anchor_transaction: None,
-            max_block_bytes: None,
         };
 
         PayloadConfig::new(parent_header, attributes, payload_id)
@@ -473,7 +473,6 @@ mod tests {
         let mut config = test_payload_config(None);
         config.attributes.base_fee_per_gas = U256::from(1_000_000_000_u64);
         config.attributes.block_metadata.gas_limit = 45_000_000;
-        config.attributes.max_block_bytes = Some(124_000);
         let attributes = normalize_payload_config(&config, &etna_chain_spec())
             .expect("the Etna job should normalize");
         assert_eq!(attributes.extra_data.len(), ETNA_EXTRA_DATA_LEN);

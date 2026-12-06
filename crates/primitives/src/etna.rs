@@ -7,11 +7,7 @@ use alloy_rlp::{Encodable, length_of_length};
 use core::fmt;
 use reth_ethereum_primitives::TransactionSigned;
 
-/// Smallest `maxBlockBytes` an Etna payload job accepts, a sanity floor.
-pub const ETNA_MIN_MAX_BLOCK_BYTES: u64 = 1_024;
-
 /// Consensus bound on an Etna executionBlock's length in bytes, so every block fits in one blob.
-/// Drivers send it as `maxBlockBytes`.
 pub const ETNA_MAX_BLOCK_BYTES: u64 = 124_000;
 
 /// JSON-RPC error code of an Etna `engine_forkchoiceUpdatedV3` whose build failed on a parent with
@@ -205,7 +201,7 @@ pub fn execution_block_length(header: &Header, transactions: &[TransactionSigned
 #[cfg(test)]
 mod tests {
     use super::{
-        ETNA_BLOCK_START_SELECTOR, ETNA_MIN_MAX_BLOCK_BYTES, InvalidEtnaExtraData,
+        ETNA_BLOCK_START_SELECTOR, ETNA_MAX_BLOCK_BYTES, InvalidEtnaExtraData,
         checked_execution_block_len, etna_block_start_calldata, etna_tx_length,
         execution_block_len, execution_block_length, max_txs_payload_len, validate_etna_extra_data,
         validate_etna_root,
@@ -268,7 +264,7 @@ mod tests {
                 }
             }
         }
-        for limit in [0, 1, 2, ETNA_MIN_MAX_BLOCK_BYTES, u64::MAX] {
+        for limit in [0, 1, 2, ETNA_MAX_BLOCK_BYTES, u64::MAX] {
             assert_tight_inverse(600, limit);
         }
         assert!(max_txs_payload_len(600, u64::MAX).is_some());

@@ -14,16 +14,12 @@ use std::fmt::Debug;
 use tracing::debug;
 
 use crate::{
-    etna::ETNA_MIN_MAX_BLOCK_BYTES,
     extra_data::{ETNA_BASEFEE_SHARING_PCTG, ETNA_EXTRA_DATA_LEN},
     payload::attributes::TaikoPayloadAttributes,
 };
 
 /// Version byte stamped into every Taiko payload identifier, before and after Etna.
 pub const PAYLOAD_ID_VERSION_V2: u8 = 2;
-
-/// Payload-ID preimage tag that precedes the big-endian `maxBlockBytes` term.
-const PAYLOAD_ID_MAX_BLOCK_BYTES_TAG: u8 = 0x01;
 
 /// Taiko Payload Builder Attributes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,9 +59,6 @@ pub struct TaikoPayloadBuilderAttributes {
     pub extra_data: Bytes,
     /// Prebuilt anchor transaction for new mode, decoded and recovered.
     pub anchor_transaction: Option<Recovered<TransactionSigned>>,
-    /// Upper bound on the built block's executionBlock length
-    /// ([`crate::etna::execution_block_length`]): `Some` on every Etna job and `None` before Etna.
-    pub max_block_bytes: Option<u64>,
 }
 
 #[cfg(feature = "net")]
@@ -121,7 +114,7 @@ impl TaikoPayloadBuilderAttributes {
                 "block metadata timestamp must match payload attributes timestamp",
             ));
         }
-        let max_block_bytes = if is_etna_active {
+        if is_etna_active {
             if attributes
                 .payload_attributes
                 .parent_beacon_block_root
@@ -154,32 +147,17 @@ impl TaikoPayloadBuilderAttributes {
                     "Etna payload extra_data[0] (basefeeSharingPctg) must be 100",
                 ));
             }
-            let max_block_bytes = attributes
-                .max_block_bytes
-                .ok_or(alloy_rlp::Error::Custom("Etna payload requires maxBlockBytes"))?;
-            if max_block_bytes < ETNA_MIN_MAX_BLOCK_BYTES {
-                return Err(alloy_rlp::Error::Custom(
-                    "Etna payload maxBlockBytes must be at least 1024",
-                ));
-            }
-            Some(max_block_bytes)
-        } else {
-            if attributes.max_block_bytes.is_some() {
-                return Err(alloy_rlp::Error::Custom("maxBlockBytes requires Etna"));
-            }
-            if attributes
-                .payload_attributes
-                .parent_beacon_block_root
-                .is_some_and(|root| !root.is_zero())
-            {
-                // A non-zero root would build a header that pre-Etna import rejects. Engine
-                // validation already refuses it; this covers every other route into a payload job.
-                return Err(alloy_rlp::Error::Custom(
-                    "non-zero parent_beacon_block_root is unsupported on Taiko",
-                ));
-            }
-            None
-        };
+        } else if attributes
+            .payload_attributes
+            .parent_beacon_block_root
+            .is_some_and(|root| !root.is_zero())
+        {
+            // A non-zero root would build a header that pre-Etna import rejects. Engine
+            // validation already refuses it; this covers every other route into a payload job.
+            return Err(alloy_rlp::Error::Custom(
+                "non-zero parent_beacon_block_root is unsupported on Taiko",
+            ));
+        }
 
         let id = payload_id_taiko(&parent, &attributes, PAYLOAD_ID_VERSION_V2);
 
@@ -253,7 +231,6 @@ impl TaikoPayloadBuilderAttributes {
             extra_data: attributes.block_metadata.extra_data,
             transactions,
             anchor_transaction,
-            max_block_bytes,
         };
 
         Ok(res)
@@ -299,8 +276,7 @@ impl TaikoPayloadBuilderAttributes {
 ///
 /// Returns an 8-byte identifier by hashing the payload components with sha256 hash.
 /// A zero parent beacon block root is hashed like an absent one, so pre-Etna IDs match the
-/// drivers' stored fingerprints over V2 and FCUv3. A job with `maxBlockBytes` appends
-/// `0x01 ‖ u64_be(maxBlockBytes)`.
+/// drivers' stored fingerprints over V2 and FCUv3.
 pub fn payload_id_taiko(
     parent: &B256,
     attributes: &TaikoPayloadAttributes,
@@ -328,10 +304,6 @@ pub fn payload_id_taiko(
     hasher.update(tx_hash);
     hasher.update(attributes.block_metadata.extra_data.as_ref());
 
-    if let Some(max_block_bytes) = attributes.max_block_bytes {
-        hasher.update([PAYLOAD_ID_MAX_BLOCK_BYTES_TAG]);
-        hasher.update(max_block_bytes.to_be_bytes());
-    }
     let mut out = hasher.finalize();
     out[0] = payload_version;
     let mut id_bytes = [0u8; 8];
@@ -434,57 +406,32 @@ mod test {
             block_metadata: create_block_metadata(timestamp, tx_list),
             l1_origin: default_l1_origin(),
             anchor_transaction: None,
-            max_block_bytes: None,
         }
     }
 
-    fn etna_attrs(max_block_bytes: Option<u64>) -> TaikoPayloadAttributes {
+    fn etna_attrs() -> TaikoPayloadAttributes {
         let mut attributes = create_payload_attrs(1000, None, 1);
         attributes.payload_attributes.parent_beacon_block_root = Some(B256::repeat_byte(0x33));
         // Generation 1, anchor block 258 and a miss bitmap with seats 0 and 127 set.
         attributes.block_metadata.extra_data =
             Bytes::from_static(&hex!("6400000000000100000000010280000000000000000000000000000001"));
-        attributes.max_block_bytes = max_block_bytes;
         attributes
     }
 
     #[test]
-    fn try_new_for_fork_requires_etna_max_block_bytes() {
-        for (max_block_bytes, ok) in
-            [(None, false), (Some(1_023), false), (Some(1_024), true), (Some(124_000), true)]
-        {
-            let result = TaikoPayloadBuilderAttributes::try_new_for_fork(
-                B256::ZERO,
-                etna_attrs(max_block_bytes),
-                true,
-            );
-            match result {
-                Ok(attrs) => {
-                    assert!(ok, "{max_block_bytes:?} must be rejected");
-                    assert_eq!(attrs.max_block_bytes, max_block_bytes);
-                    assert!(attrs.transactions.is_none(), "no list selects a pool build");
-                }
-                Err(err) => {
-                    assert!(!ok, "{max_block_bytes:?} must be accepted: {err}");
-                    assert!(err.to_string().contains("maxBlockBytes"), "{err}");
-                }
-            }
-        }
-
-        // Given-list builds need the bound too, and carry it unchanged.
-        let mut given = etna_attrs(None);
+    fn try_new_for_fork_applies_the_etna_rules() {
+        let attrs = TaikoPayloadBuilderAttributes::try_new_for_fork(B256::ZERO, etna_attrs(), true)
+            .expect("an Etna pool build must normalize");
+        assert!(attrs.transactions.is_none(), "no list selects a pool build");
+        let mut given = etna_attrs();
         given.block_metadata.tx_list = Some(Bytes::from_static(&[0xc0]));
-        TaikoPayloadBuilderAttributes::try_new_for_fork(B256::ZERO, given.clone(), true)
-            .expect_err("a given-list Etna build without maxBlockBytes must be rejected");
-        given.max_block_bytes = Some(124_000);
         let attrs = TaikoPayloadBuilderAttributes::try_new_for_fork(B256::ZERO, given, true)
-            .expect("a given-list Etna build with maxBlockBytes must normalize");
-        assert_eq!(attrs.max_block_bytes, Some(124_000));
+            .expect("an Etna given-list build must normalize");
         assert_eq!(attrs.transactions.as_deref(), Some([].as_slice()));
 
         // An undecodable given list is an invalid parameter at Etna and an empty block before.
         let undecodable = Bytes::from_static(&[0xc1, 0x05]);
-        let mut malformed = etna_attrs(Some(124_000));
+        let mut malformed = etna_attrs();
         malformed.block_metadata.tx_list = Some(undecodable.clone());
         let err = TaikoPayloadBuilderAttributes::try_new_for_fork(B256::ZERO, malformed, true)
             .expect_err("an undecodable Etna txList must be rejected");
@@ -495,20 +442,20 @@ mod test {
             .expect("an undecodable pre-Etna txList still normalizes");
         assert_eq!(attrs.transactions.as_deref(), Some([].as_slice()));
 
-        let mut withdrawals = etna_attrs(Some(124_000));
+        let mut withdrawals = etna_attrs();
         withdrawals.payload_attributes.withdrawals = Some(vec![Withdrawal::default()]);
         let err = TaikoPayloadBuilderAttributes::try_new_for_fork(B256::ZERO, withdrawals, true)
             .expect_err("Etna withdrawals must be rejected");
         assert!(err.to_string().contains("withdrawals"), "{err}");
 
-        let mut share = etna_attrs(Some(124_000));
+        let mut share = etna_attrs();
         share.block_metadata.extra_data =
             Bytes::from_static(&hex!("6300000000000100000000010280000000000000000000000000000001"));
         let err = TaikoPayloadBuilderAttributes::try_new_for_fork(B256::ZERO, share, true)
             .expect_err("an Etna basefeeSharingPctg other than 100 must be rejected");
         assert!(err.to_string().contains("basefeeSharingPctg"), "{err}");
 
-        let mut short = etna_attrs(Some(124_000));
+        let mut short = etna_attrs();
         short.block_metadata.extra_data =
             Bytes::from_static(&[100, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 9]);
         let err = TaikoPayloadBuilderAttributes::try_new_for_fork(B256::ZERO, short, true)
@@ -517,36 +464,9 @@ mod test {
     }
 
     #[test]
-    fn pre_etna_attributes_reject_max_block_bytes() {
-        let mut attributes = create_payload_attrs(1000, None, 1);
-        attributes.max_block_bytes = Some(124_000);
-        let err = TaikoPayloadBuilderAttributes::try_new_for_fork(B256::ZERO, attributes, false)
-            .expect_err("maxBlockBytes must be rejected before Etna");
-        assert_eq!(err.to_string(), "maxBlockBytes requires Etna");
-        let attrs =
-            TaikoPayloadBuilderAttributes::try_new(B256::ZERO, create_payload_attrs(1000, None, 1))
-                .expect("pre-Etna attributes without the bound still normalize");
-        assert_eq!(attrs.max_block_bytes, None);
-    }
-
-    #[test]
-    fn payload_id_binds_max_block_bytes() {
-        let parent = B256::repeat_byte(0xaa);
-        let id = |max_block_bytes| {
-            payload_id_taiko(&parent, &etna_attrs(max_block_bytes), PAYLOAD_ID_VERSION_V2)
-        };
-        let max = id(Some(124_000));
-        assert_ne!(id(None), max);
-        assert_ne!(max, id(Some(123_999)));
-        // Pinned against an independent sha256 computation of the preimage and the
-        // `0x01 ‖ u64_be(maxBlockBytes)` term.
-        assert_eq!(max, PayloadId::new([0x02, 0x55, 0xec, 0x00, 0x30, 0x16, 0xd0, 0xe4]));
-    }
-
-    #[test]
     fn etna_tx_list_rejects_trailing_bytes() {
         let trailing = Bytes::from_static(&[0xc0, 0x80]);
-        let mut etna = etna_attrs(Some(124_000));
+        let mut etna = etna_attrs();
         etna.block_metadata.tx_list = Some(trailing.clone());
         let err = TaikoPayloadBuilderAttributes::try_new_for_fork(B256::ZERO, etna, true)
             .expect_err("Etna requires exactly one complete RLP list");

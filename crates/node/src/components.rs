@@ -102,6 +102,8 @@ where
     T: BlockReader + Debug + Send + Sync,
     T::Block: Block,
 {
+    /// Returns the timestamp of the block with `hash`, or `None` when it is unknown or the
+    /// lookup fails.
     fn block_timestamp_by_hash(&self, hash: B256) -> Option<u64> {
         self.0.block_by_hash(hash).ok().flatten().map(|block| block.header().timestamp())
     }

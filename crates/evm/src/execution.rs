@@ -131,6 +131,7 @@ where
     INSP: Inspector<CTX, EthInterpreter>,
     P: PrecompileProvider<CTX, Output = InterpreterResult>,
 {
+    /// The inspector observing execution.
     type Inspector = INSP;
 
     /// Set the inspector for the EVM.

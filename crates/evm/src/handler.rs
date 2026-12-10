@@ -77,6 +77,7 @@ where
             .map_err(From::from)
     }
 
+    /// Refunds the caller for unused gas, with no extra refund amount.
     #[inline]
     fn reimburse_caller(
         &self,
@@ -123,6 +124,7 @@ where
         >,
     ERROR: EvmTrError<EVM>,
 {
+    /// The interpreter type, unchanged from Ethereum.
     type IT = EthInterpreter;
 }
 

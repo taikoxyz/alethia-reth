@@ -1,0 +1,13 @@
+[package]
+name = "doc-lint"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Fails when a non-test trait implementation item lacks a doc comment"
+
+# Standalone, so its `syn` features never enter the node's dependency graph.
+[workspace]
+
+[dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", default-features = false, features = ["full", "parsing", "printing"] }

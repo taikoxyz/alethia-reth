@@ -98,6 +98,7 @@ where
     type Instructions = EthInstructions<EthInterpreter, CTX>;
     /// The type containing the available precompiled contracts
     type Precompiles = P;
+    /// The call frame type, unchanged from Ethereum.
     type Frame = EthFrame<EthInterpreter>;
 
     /// Returns shared references to context, instructions, precompiles, and frame stack.

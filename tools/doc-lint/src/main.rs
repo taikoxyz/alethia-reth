@@ -1,0 +1,255 @@
+//! Fails when an item of a non-test trait implementation has no doc comment.
+//!
+//! `missing_docs` and `clippy::missing_docs_in_private_items` skip the items of `impl Trait for T`
+//! blocks; this lint closes that gap. It walks each crate's module tree from `src/lib.rs` and
+//! `src/main.rs`, so `tests/`, benches and examples are out of scope, and it skips every item
+//! whose `cfg` mentions `test` (outside `not(..)`) or a `test*` feature.
+//!
+//! Usage: `doc-lint [REPO_ROOT]`, checking the crates under `REPO_ROOT/{bin,crates}/*`.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+
+use proc_macro2::{TokenStream, TokenTree};
+use syn::{Attribute, ImplItem, Item, Meta};
+
+/// One undocumented trait implementation item.
+#[derive(Debug, PartialEq, Eq)]
+struct Finding {
+    /// Source file holding the item.
+    file: PathBuf,
+    /// One-based line of the item's name.
+    line: usize,
+    /// `Trait::item`, naming the trait by its last path segment.
+    name: String,
+}
+
+/// Lints every crate under the repository root given as the first argument (default `.`).
+fn main() -> ExitCode {
+    let root = std::env::args_os().nth(1).map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let mut findings = Vec::new();
+    let mut errors = Vec::new();
+    for crate_root in crate_roots(&root) {
+        lint_file(&crate_root, &mut findings, &mut errors);
+    }
+    for error in &errors {
+        eprintln!("error: {error}");
+    }
+    for Finding { file, line, name } in &findings {
+        eprintln!("{}:{line}: trait impl item `{name}` has no doc comment", file.display());
+    }
+    if findings.is_empty() && errors.is_empty() {
+        return ExitCode::SUCCESS;
+    }
+    eprintln!(
+        "doc-lint: {} undocumented trait impl item(s); document each one's contract with `///`",
+        findings.len()
+    );
+    ExitCode::FAILURE
+}
+
+/// Returns the `src/lib.rs` and `src/main.rs` files of every crate in `root/{bin,crates}/*`.
+fn crate_roots(root: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for group in ["bin", "crates"] {
+        let Ok(entries) = fs::read_dir(root.join(group)) else { continue };
+        for entry in entries.flatten() {
+            for file in ["src/lib.rs", "src/main.rs"] {
+                let path = entry.path().join(file);
+                if path.is_file() {
+                    roots.push(path);
+                }
+            }
+        }
+    }
+    roots.sort();
+    roots
+}
+
+/// Lints `file` and every out-of-line module it declares, recording unreadable or unparsable
+/// files in `errors`.
+fn lint_file(file: &Path, findings: &mut Vec<Finding>, errors: &mut Vec<String>) {
+    let parsed = fs::read_to_string(file)
+        .map_err(|e| e.to_string())
+        .and_then(|src| syn::parse_file(&src).map_err(|e| e.to_string()));
+    match parsed {
+        Ok(ast) => lint_items(&ast.items, file, &child_module_dir(file), findings, errors),
+        Err(error) => errors.push(format!("{}: {error}", file.display())),
+    }
+}
+
+/// Returns the directory in which `file`'s `mod name;` declarations resolve.
+fn child_module_dir(file: &Path) -> PathBuf {
+    let dir = file.parent().unwrap_or(Path::new("."));
+    match file.file_stem().and_then(|stem| stem.to_str()) {
+        Some("lib" | "main" | "mod") | None => dir.to_path_buf(),
+        Some(stem) => dir.join(stem),
+    }
+}
+
+/// Lints `items` from `file`, whose out-of-line child modules resolve in `module_dir`.
+fn lint_items(
+    items: &[Item],
+    file: &Path,
+    module_dir: &Path,
+    findings: &mut Vec<Finding>,
+    errors: &mut Vec<String>,
+) {
+    for item in items {
+        match item {
+            Item::Impl(imp) if imp.trait_.is_some() && !is_test_only(&imp.attrs) => {
+                let trait_name = imp
+                    .trait_
+                    .as_ref()
+                    .and_then(|(_, path, _)| path.segments.last())
+                    .map_or_else(String::new, |segment| segment.ident.to_string());
+                for impl_item in &imp.items {
+                    let (attrs, ident) = match impl_item {
+                        ImplItem::Fn(f) => (&f.attrs, &f.sig.ident),
+                        ImplItem::Const(c) => (&c.attrs, &c.ident),
+                        ImplItem::Type(t) => (&t.attrs, &t.ident),
+                        _ => continue,
+                    };
+                    if !is_test_only(attrs) && !attrs.iter().any(|a| a.path().is_ident("doc")) {
+                        findings.push(Finding {
+                            file: file.to_path_buf(),
+                            line: ident.span().start().line,
+                            name: format!("{trait_name}::{ident}"),
+                        });
+                    }
+                }
+            }
+            Item::Mod(module) if !is_test_only(&module.attrs) => {
+                let dir = module_dir.join(module.ident.to_string());
+                if let Some((_, inline)) = &module.content {
+                    lint_items(inline, file, &dir, findings, errors);
+                } else if let Some(path) = path_attr(&module.attrs) {
+                    lint_file(
+                        &file.parent().unwrap_or(Path::new(".")).join(path),
+                        findings,
+                        errors,
+                    );
+                } else if dir.with_extension("rs").is_file() {
+                    lint_file(&dir.with_extension("rs"), findings, errors);
+                } else {
+                    lint_file(&dir.join("mod.rs"), findings, errors);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Returns the value of a `#[path = "..."]` attribute.
+fn path_attr(attrs: &[Attribute]) -> Option<String> {
+    attrs.iter().find_map(|attr| match &attr.meta {
+        Meta::NameValue(nv) if nv.path.is_ident("path") => match &nv.value {
+            syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) => Some(s.value()),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// Returns whether a `cfg` attribute limits the item to test builds.
+fn is_test_only(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| match &attr.meta {
+        Meta::List(list) if list.path.is_ident("cfg") => mentions_test(list.tokens.clone()),
+        _ => false,
+    })
+}
+
+/// Returns whether `tokens` name `test`, or a feature string containing `test`, outside
+/// `not(..)`.
+fn mentions_test(tokens: TokenStream) -> bool {
+    let mut tokens = tokens.into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        match token {
+            TokenTree::Ident(ident) if ident == "not" => {
+                tokens.next_if(|t| matches!(t, TokenTree::Group(_)));
+            }
+            TokenTree::Ident(ident) if ident == "test" => return true,
+            TokenTree::Literal(lit) if lit.to_string().contains("test") => return true,
+            TokenTree::Group(group) if mentions_test(group.stream()) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lint_tree(files: &[(&str, &str)]) -> Vec<String> {
+        let dir = std::env::temp_dir().join(format!("doc-lint-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for (path, src) in files {
+            let path = dir.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, src).unwrap();
+        }
+        let (mut findings, mut errors) = (Vec::new(), Vec::new());
+        for root in crate_roots(&dir) {
+            lint_file(&root, &mut findings, &mut errors);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        findings.into_iter().map(|f| format!("{}:{}", f.name, f.line)).collect()
+    }
+
+    #[test]
+    fn flags_only_undocumented_production_trait_impl_items() {
+        let lib = r#"
+mod a;
+#[cfg(test)]
+mod tests;
+mod inline {
+    mod b;
+}
+struct S;
+impl Default for S {
+    fn default() -> Self { S }
+}
+impl Iterator for S {
+    /// Documented.
+    type Item = u8;
+    /// Documented.
+    fn next(&mut self) -> Option<u8> { None }
+}
+impl S {
+    fn inherent(&self) {}
+}
+#[cfg(any(test, feature = "test-utils"))]
+impl Clone for S {
+    fn clone(&self) -> Self { S }
+}
+#[cfg(not(test))]
+impl PartialEq for S {
+    fn eq(&self, _: &Self) -> bool { true }
+}
+"#;
+        let a = "struct A;\nimpl From<u8> for A {\n    type X = u8;\n    fn from(_: u8) -> Self { A }\n}\n";
+        let b = "struct B;\nimpl Drop for B {\n    fn drop(&mut self) {}\n}\n";
+        let tests = "struct T;\nimpl Drop for T {\n    fn drop(&mut self) {}\n}\n";
+        let found = lint_tree(&[
+            ("crates/x/src/lib.rs", lib),
+            ("crates/x/src/a.rs", a),
+            ("crates/x/src/inline/b/mod.rs", b),
+            ("crates/x/src/tests.rs", tests),
+        ]);
+        assert_eq!(
+            found,
+            [
+                "From::X:3",
+                "From::from:4",
+                "Drop::drop:3",
+                "Default::default:10",
+                "PartialEq::eq:27"
+            ]
+        );
+    }
+}

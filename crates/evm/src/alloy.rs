@@ -343,8 +343,10 @@ where
 }
 
 impl<DB: Database, I, P> Deref for TaikoEvmWrapper<DB, I, P> {
+    /// The wrapped EVM context.
     type Target = TaikoEvmContext<DB>;
 
+    /// Borrows the wrapped EVM context.
     #[inline]
     fn deref(&self) -> &Self::Target {
         self.ctx()
@@ -352,6 +354,7 @@ impl<DB: Database, I, P> Deref for TaikoEvmWrapper<DB, I, P> {
 }
 
 impl<DB: Database, I, P> DerefMut for TaikoEvmWrapper<DB, I, P> {
+    /// Mutably borrows the wrapped EVM context.
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.ctx_mut()

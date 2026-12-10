@@ -36,14 +36,14 @@ pub struct StoredL1Origin {
 }
 
 impl From<RpcL1Origin> for StoredL1Origin {
-    // Converts an `RpcL1Origin` into a `StoredL1Origin`.
+    /// Converts an `RpcL1Origin` into a `StoredL1Origin`.
     fn from(rpc_l1_origin: RpcL1Origin) -> Self {
         Self::from(&rpc_l1_origin)
     }
 }
 
 impl From<&RpcL1Origin> for StoredL1Origin {
-    // Converts a borrowed `RpcL1Origin` into a `StoredL1Origin` without cloning.
+    /// Converts a borrowed `RpcL1Origin` into a `StoredL1Origin` without cloning.
     fn from(rpc_l1_origin: &RpcL1Origin) -> Self {
         StoredL1Origin {
             block_id: rpc_l1_origin.block_id,

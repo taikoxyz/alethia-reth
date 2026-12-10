@@ -77,6 +77,7 @@ impl Compact for StoredL1Origin {
 }
 
 impl reth_db_api::table::Compress for StoredL1Origin {
+    /// Owned buffer holding the `Compact` encoding.
     type Compressed = Vec<u8>;
 
     /// Compresses data to a given buffer.

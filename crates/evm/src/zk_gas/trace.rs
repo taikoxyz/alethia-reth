@@ -202,6 +202,7 @@ impl TraceLog {
 }
 
 impl ZkGasTraceSink for TraceLog {
+    /// Appends `event` to the log.
     fn on_event(&mut self, event: ZkGasTraceEvent) {
         self.push(TraceRecord::Event(event));
     }
@@ -229,6 +230,7 @@ impl<DB> Inspector<TaikoEvmContext<DB>, EthInterpreter> for TraceFactsInspector
 where
     DB: Database + DatabaseRef,
 {
+    /// Records the state this step starts from, before its opcode runs.
     fn step(
         &mut self,
         interp: &mut Interpreter<EthInterpreter>,

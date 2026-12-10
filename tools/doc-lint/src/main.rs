@@ -3,7 +3,7 @@
 //! `missing_docs` and `clippy::missing_docs_in_private_items` skip the items of `impl Trait for T`
 //! blocks; this lint closes that gap. It walks each crate's module tree from `src/lib.rs` and
 //! `src/main.rs`, so `tests/`, benches and examples are out of scope, and it skips every item
-//! whose `cfg` mentions `test` (outside `not(..)`) or a `test*` feature.
+//! whose `cfg` is false in a build without `test` and without `test*` features.
 //!
 //! Usage: `doc-lint [REPO_ROOT]`, checking the crates under `REPO_ROOT/{bin,crates}/*`.
 
@@ -13,8 +13,7 @@ use std::{
     process::ExitCode,
 };
 
-use proc_macro2::{TokenStream, TokenTree};
-use syn::{Attribute, ImplItem, Item, Meta};
+use syn::{Attribute, Expr, ExprLit, ImplItem, Item, Lit, Meta, Token, punctuated::Punctuated};
 
 /// One undocumented trait implementation item.
 #[derive(Debug, PartialEq, Eq)]
@@ -147,7 +146,7 @@ fn lint_items(
 fn path_attr(attrs: &[Attribute]) -> Option<String> {
     attrs.iter().find_map(|attr| match &attr.meta {
         Meta::NameValue(nv) if nv.path.is_ident("path") => match &nv.value {
-            syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) => Some(s.value()),
+            Expr::Lit(ExprLit { lit: Lit::Str(s), .. }) => Some(s.value()),
             _ => None,
         },
         _ => None,
@@ -156,28 +155,44 @@ fn path_attr(attrs: &[Attribute]) -> Option<String> {
 
 /// Returns whether a `cfg` attribute limits the item to test builds.
 fn is_test_only(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(|attr| match &attr.meta {
-        Meta::List(list) if list.path.is_ident("cfg") => mentions_test(list.tokens.clone()),
-        _ => false,
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg") &&
+            attr.parse_args::<Meta>().is_ok_and(|cfg| production_value(&cfg) == Some(false))
     })
 }
 
-/// Returns whether `tokens` name `test`, or a feature string containing `test`, outside
-/// `not(..)`.
-fn mentions_test(tokens: TokenStream) -> bool {
-    let mut tokens = tokens.into_iter().peekable();
-    while let Some(token) = tokens.next() {
-        match token {
-            TokenTree::Ident(ident) if ident == "not" => {
-                tokens.next_if(|t| matches!(t, TokenTree::Group(_)));
+/// Evaluates a `cfg` predicate for a production build, where `test` and every `test*` feature
+/// are off. Returns `None` when the value depends on any other option, such as `target_os`.
+fn production_value(cfg: &Meta) -> Option<bool> {
+    match cfg {
+        Meta::Path(path) if path.is_ident("test") => Some(false),
+        Meta::NameValue(nv) if nv.path.is_ident("feature") => match &nv.value {
+            Expr::Lit(ExprLit { lit: Lit::Str(name), .. }) if name.value().starts_with("test") => {
+                Some(false)
             }
-            TokenTree::Ident(ident) if ident == "test" => return true,
-            TokenTree::Literal(lit) if lit.to_string().contains("test") => return true,
-            TokenTree::Group(group) if mentions_test(group.stream()) => return true,
-            _ => {}
+            _ => None,
+        },
+        Meta::List(list) => {
+            let args =
+                list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated).ok()?;
+            let values: Vec<_> = args.iter().map(production_value).collect();
+            // `all` is decided by any false argument and `any` by any true one.
+            let combine = |decisive: bool| {
+                if values.contains(&Some(decisive)) {
+                    Some(decisive)
+                } else {
+                    values.iter().all(Option::is_some).then_some(!decisive)
+                }
+            };
+            match list.path.get_ident()?.to_string().as_str() {
+                "not" => values.first().copied().flatten().map(|value| !value),
+                "all" => combine(false),
+                "any" => combine(true),
+                _ => None,
+            }
         }
+        _ => None,
     }
-    false
 }
 
 #[cfg(test)]
@@ -231,6 +246,14 @@ impl Clone for S {
 impl PartialEq for S {
     fn eq(&self, _: &Self) -> bool { true }
 }
+#[cfg(any(test, target_os = "linux"))]
+impl Debug for S {
+    fn fmt(&self) {}
+}
+#[cfg(all(test, unix))]
+impl Hash for S {
+    fn hash(&self) {}
+}
 "#;
         let a = "struct A;\nimpl From<u8> for A {\n    type X = u8;\n    fn from(_: u8) -> Self { A }\n}\n";
         let b = "struct B;\nimpl Drop for B {\n    fn drop(&mut self) {}\n}\n";
@@ -248,7 +271,8 @@ impl PartialEq for S {
                 "From::from:4",
                 "Drop::drop:3",
                 "Default::default:10",
-                "PartialEq::eq:27"
+                "PartialEq::eq:27",
+                "Debug::fmt:31"
             ]
         );
     }

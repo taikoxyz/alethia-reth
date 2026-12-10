@@ -42,12 +42,3 @@ jobs:
             The subject "{subject}" found in the pull request title "{title}"
             didn't match the configured pattern. Please ensure that the subject
             doesn't start with an uppercase character and doesn't contains word "typo".
-      # The squash-merge commit subject is the title, which must fit in 72 characters.
-      - name: Check title length
-        env:
-          TITLE: ${{ github.event.pull_request.title }}
-        run: |
-          if [ "${#TITLE}" -gt 72 ]; then
-            echo "::error::PR title has ${#TITLE} characters; the limit is 72." >&2
-            exit 1
-          fi

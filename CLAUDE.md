@@ -1,6 +1,6 @@
 # alethia-reth
 
-`just ci` runs CI's checks except the i686 and zk-gas vector jobs.
+`just ci` runs the reth pin check, the `Cargo.lock` check, fmt, clippy with doc-lint, and nextest.
 `just fmt` formats with nightly rustfmt.
 
 The checks cannot judge these:

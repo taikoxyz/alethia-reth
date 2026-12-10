@@ -33,8 +33,7 @@ test:
   cargo +{{toolchain}} nextest -v run \
     --workspace --all-features
 
-# CI's pull request checks except the i686 and zk-gas vector jobs. The lock checks run
-# first because clippy and nextest rewrite a stale Cargo.lock.
+# The lock checks run first because clippy and nextest rewrite a stale Cargo.lock.
 ci:
   .github/scripts/check_reth_pin.sh
   cargo metadata --locked --format-version 1 > /dev/null

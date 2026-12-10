@@ -496,28 +496,26 @@ mod tests {
         let (len, pctg) = (ETNA_EXTRA_DATA_LEN, ETNA_BASEFEE_SHARING_PCTG);
         let (code, message) =
             (ENGINE_CANNOT_BUILD_ON_PARENT_CODE, ENGINE_CANNOT_BUILD_ON_PARENT_MESSAGE);
-        // Every guide line that contains the phrase on the left must state the value on the right.
-        for (phrase, expected) in [
-            (
-                "(`ETNA_MAX_BLOCK_BYTES`)",
-                format!("{} bytes (`ETNA_MAX_BLOCK_BYTES`)", grouped(ETNA_MAX_BLOCK_BYTES)),
+        // Each statement keeps the words on both sides of its value, so a value with extra digits
+        // fails. Collapsing whitespace lets paragraphs rewrap and table columns realign.
+        let guide = guide.split_whitespace().collect::<Vec<_>>().join(" ");
+        for statement in [
+            format!("within {} bytes (`ETNA_MAX_BLOCK_BYTES`)", grouped(ETNA_MAX_BLOCK_BYTES)),
+            format!("The caller is {}.", lowercase(ETNA_SYSTEM_CALLER)),
+            format!("the selector `0x{}` and", hex::encode(ETNA_BLOCK_START_SELECTOR)),
+            format!("as 32-byte words ({ETNA_BLOCK_START_CALLDATA_LEN} bytes)."),
+            format!("The frame gets {} gas,", grouped(ETNA_BLOCK_START_CALL_GAS)),
+            format!("| `extraData` | {len} bytes: `[{pctg}(1) \\|"),
+            format!("`extraData` has {len} bytes and that byte 0 is {pctg}."),
+            format!("the block's own {len}-byte "),
+            format!("state is pruned | `{code}` (`{message}`) |"),
+            format!("`{code}` is definitive"),
+            format!(
+                "| 167001 (canonical devnet) | {} |",
+                lowercase(etna_staking_address(167_001).unwrap())
             ),
-            ("The caller is", lowercase(ETNA_SYSTEM_CALLER)),
-            ("as 32-byte words", format!("`0x{}`", hex::encode(ETNA_BLOCK_START_SELECTOR))),
-            ("as 32-byte words", format!("({ETNA_BLOCK_START_CALLDATA_LEN} bytes)")),
-            ("The frame gets", format!("{} gas", grouped(ETNA_BLOCK_START_CALL_GAS))),
-            ("| `extraData`", format!("{len} bytes: `[{pctg}(1)")),
-            ("`extraData` has", format!("{len} bytes and that byte 0 is {pctg}")),
-            ("the block's own", format!("{len}-byte")),
-            ("state is pruned", format!("`{code}` (`{message}`)")),
-            ("is definitive", format!("`{code}`")),
-            ("(canonical devnet)", lowercase(etna_staking_address(167_001).unwrap())),
         ] {
-            let lines: Vec<_> = guide.lines().filter(|line| line.contains(phrase)).collect();
-            assert!(!lines.is_empty(), "the driver guide has no line with {phrase:?}");
-            for line in lines {
-                assert!(line.contains(&expected), "{line:?} should state {expected:?}");
-            }
+            assert!(guide.contains(&statement), "the driver guide no longer says {statement:?}");
         }
     }
 }

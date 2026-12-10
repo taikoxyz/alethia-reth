@@ -492,20 +492,32 @@ mod tests {
             }
             out
         };
-        for expected in [
-            format!("{} bytes (`ETNA_MAX_BLOCK_BYTES`)", grouped(ETNA_MAX_BLOCK_BYTES)),
-            format!("`0x{}`", hex::encode(ETNA_BLOCK_START_SELECTOR)),
-            format!("({ETNA_BLOCK_START_CALLDATA_LEN} bytes)"),
-            format!("`{}`", ETNA_SYSTEM_CALLER.to_string().to_lowercase()),
-            format!("{} gas", grouped(ETNA_BLOCK_START_CALL_GAS)),
-            format!("{ETNA_EXTRA_DATA_LEN} bytes"),
-            format!("byte 0 is {ETNA_BASEFEE_SHARING_PCTG}"),
-            format!(
-                "`{ENGINE_CANNOT_BUILD_ON_PARENT_CODE}` (`{ENGINE_CANNOT_BUILD_ON_PARENT_MESSAGE}`)"
+        let lowercase = |address: Address| format!("`{}`", address.to_string().to_lowercase());
+        let (len, pctg) = (ETNA_EXTRA_DATA_LEN, ETNA_BASEFEE_SHARING_PCTG);
+        let (code, message) =
+            (ENGINE_CANNOT_BUILD_ON_PARENT_CODE, ENGINE_CANNOT_BUILD_ON_PARENT_MESSAGE);
+        // Every guide line that contains the phrase on the left must state the value on the right.
+        for (phrase, expected) in [
+            (
+                "(`ETNA_MAX_BLOCK_BYTES`)",
+                format!("{} bytes (`ETNA_MAX_BLOCK_BYTES`)", grouped(ETNA_MAX_BLOCK_BYTES)),
             ),
-            format!("`{}`", etna_staking_address(167_001).unwrap().to_string().to_lowercase()),
+            ("The caller is", lowercase(ETNA_SYSTEM_CALLER)),
+            ("as 32-byte words", format!("`0x{}`", hex::encode(ETNA_BLOCK_START_SELECTOR))),
+            ("as 32-byte words", format!("({ETNA_BLOCK_START_CALLDATA_LEN} bytes)")),
+            ("The frame gets", format!("{} gas", grouped(ETNA_BLOCK_START_CALL_GAS))),
+            ("| `extraData`", format!("{len} bytes: `[{pctg}(1)")),
+            ("`extraData` has", format!("{len} bytes and that byte 0 is {pctg}")),
+            ("the block's own", format!("{len}-byte")),
+            ("state is pruned", format!("`{code}` (`{message}`)")),
+            ("is definitive", format!("`{code}`")),
+            ("(canonical devnet)", lowercase(etna_staking_address(167_001).unwrap())),
         ] {
-            assert!(guide.contains(&expected), "the driver guide no longer says {expected:?}");
+            let lines: Vec<_> = guide.lines().filter(|line| line.contains(phrase)).collect();
+            assert!(!lines.is_empty(), "the driver guide has no line with {phrase:?}");
+            for line in lines {
+                assert!(line.contains(&expected), "{line:?} should state {expected:?}");
+            }
         }
     }
 }

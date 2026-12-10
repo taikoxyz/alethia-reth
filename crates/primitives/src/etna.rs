@@ -464,4 +464,48 @@ mod tests {
         wrong_pctg[0] = 99;
         assert_eq!(etna_block_start_calldata(&wrong_pctg), None);
     }
+
+    /// `docs/engine-api-etna.md` is the drivers' copy of these constants.
+    #[test]
+    fn driver_guide_states_the_code_constants() {
+        use super::{
+            ENGINE_CANNOT_BUILD_ON_PARENT_CODE, ENGINE_CANNOT_BUILD_ON_PARENT_MESSAGE,
+            ETNA_BLOCK_START_CALL_GAS, ETNA_BLOCK_START_CALLDATA_LEN, ETNA_SYSTEM_CALLER,
+        };
+        use crate::{
+            addresses::etna_staking_address,
+            extra_data::{ETNA_BASEFEE_SHARING_PCTG, ETNA_EXTRA_DATA_LEN},
+        };
+        let guide = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/engine-api-etna.md"
+        ))
+        .unwrap();
+        let grouped = |n: u64| {
+            let digits = n.to_string();
+            let mut out = String::new();
+            for (i, c) in digits.chars().enumerate() {
+                if i > 0 && (digits.len() - i) % 3 == 0 {
+                    out.push(',');
+                }
+                out.push(c);
+            }
+            out
+        };
+        for expected in [
+            format!("{} bytes (`ETNA_MAX_BLOCK_BYTES`)", grouped(ETNA_MAX_BLOCK_BYTES)),
+            format!("`0x{}`", hex::encode(ETNA_BLOCK_START_SELECTOR)),
+            format!("({ETNA_BLOCK_START_CALLDATA_LEN} bytes)"),
+            format!("`{}`", ETNA_SYSTEM_CALLER.to_string().to_lowercase()),
+            format!("{} gas", grouped(ETNA_BLOCK_START_CALL_GAS)),
+            format!("{ETNA_EXTRA_DATA_LEN} bytes"),
+            format!("byte 0 is {ETNA_BASEFEE_SHARING_PCTG}"),
+            format!(
+                "`{ENGINE_CANNOT_BUILD_ON_PARENT_CODE}` (`{ENGINE_CANNOT_BUILD_ON_PARENT_MESSAGE}`)"
+            ),
+            format!("`{}`", etna_staking_address(167_001).unwrap().to_string().to_lowercase()),
+        ] {
+            assert!(guide.contains(&expected), "the driver guide no longer says {expected:?}");
+        }
+    }
 }

@@ -1,7 +1,7 @@
 toolchain := "1.99.0"
 fmt_toolchain := "nightly"
 doc_lint_manifest := "--manifest-path tools/doc-lint/Cargo.toml"
-doc_lint := doc_lint_manifest + " --target-dir target/doc-lint"
+doc_lint := doc_lint_manifest + " --locked --target-dir target/doc-lint"
 
 fmt:
   rustup toolchain install {{fmt_toolchain}} --component rustfmt && \

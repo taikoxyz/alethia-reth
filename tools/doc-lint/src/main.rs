@@ -3,7 +3,7 @@
 //! `missing_docs` and `clippy::missing_docs_in_private_items` skip the items of `impl Trait for T`
 //! blocks; this lint closes that gap. It walks each crate's module tree from `src/lib.rs` and
 //! `src/main.rs`, so `tests/`, benches and examples are out of scope, and it skips every item
-//! whose `cfg` is false in a build without `test` and without `test*` features.
+//! whose `cfg` is false in a build without `test` and without the `test-utils` feature.
 //!
 //! Usage: `doc-lint [REPO_ROOT]`, checking the crates under `REPO_ROOT/{bin,crates}/*`.
 
@@ -161,13 +161,13 @@ fn is_test_only(attrs: &[Attribute]) -> bool {
     })
 }
 
-/// Evaluates a `cfg` predicate for a production build, where `test` and every `test*` feature
+/// Evaluates a `cfg` predicate for a production build, where `test` and the `test-utils` feature
 /// are off. Returns `None` when the value depends on any other option, such as `target_os`.
 fn production_value(cfg: &Meta) -> Option<bool> {
     match cfg {
         Meta::Path(path) if path.is_ident("test") => Some(false),
         Meta::NameValue(nv) if nv.path.is_ident("feature") => match &nv.value {
-            Expr::Lit(ExprLit { lit: Lit::Str(name), .. }) if name.value().starts_with("test") => {
+            Expr::Lit(ExprLit { lit: Lit::Str(name), .. }) if name.value() == "test-utils" => {
                 Some(false)
             }
             _ => None,
@@ -254,6 +254,10 @@ impl Debug for S {
 impl Hash for S {
     fn hash(&self) {}
 }
+#[cfg(feature = "testnet")]
+impl Ord for S {
+    fn cmp(&self) {}
+}
 "#;
         let a = "struct A;\nimpl From<u8> for A {\n    type X = u8;\n    fn from(_: u8) -> Self { A }\n}\n";
         let b = "struct B;\nimpl Drop for B {\n    fn drop(&mut self) {}\n}\n";
@@ -272,7 +276,8 @@ impl Hash for S {
                 "Drop::drop:3",
                 "Default::default:10",
                 "PartialEq::eq:27",
-                "Debug::fmt:31"
+                "Debug::fmt:31",
+                "Ord::cmp:39"
             ]
         );
     }

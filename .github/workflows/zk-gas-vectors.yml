@@ -12,6 +12,7 @@ on:
       - "crates/primitives/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".github/CODEOWNERS"
       - "zk-gas-vectors.ref"
       - ".github/workflows/zk-gas-vectors.yml"
   push:
@@ -25,6 +26,7 @@ on:
       - "crates/primitives/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".github/CODEOWNERS"
       - "zk-gas-vectors.ref"
       - ".github/workflows/zk-gas-vectors.yml"
 
@@ -46,7 +48,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -62,12 +64,14 @@ jobs:
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
 
       - name: Check out the taiko-mono zk gas vectors
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: taikoxyz/taiko-mono
           ref: ${{ steps.corpus.outputs.ref }}
           path: taiko-mono
-          sparse-checkout: testdata/zk_gas_vectors
+          sparse-checkout: |
+            packages/formal/zk-gas
+            testdata/zk_gas_vectors
           persist-credentials: false
 
       - name: Point the runners at the corpus
@@ -76,14 +80,23 @@ jobs:
           test -d "$dir/cases"
           echo "ZK_GAS_VECTORS_DIR=$dir" >> "$GITHUB_ENV"
 
-      - uses: rui314/setup-mold@v1
-      - uses: dtolnay/rust-toolchain@master
+      - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: 1.99.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
-      - uses: taiki-e/install-action@nextest
+      - uses: taiki-e/install-action@44b14700e94b27c0f43f0b00a5cb9ada9104dc73 # nextest
+
+      - name: Verify the Lean tables against the checked-out Rust sources and locked revm crates
+        run: |
+          registry=$(cargo metadata --locked --format-version 1 |
+            jq -er '[.packages[] | select(.name == "revm-interpreter" and
+              .source == "registry+https://github.com/rust-lang/crates.io-index") |
+              .manifest_path | split("/")[:-2] | join("/")] | unique | select(length == 1) | .[0]')
+          python3 taiko-mono/packages/formal/zk-gas/scripts/gen_tables.py \
+            --reth "$GITHUB_WORKSPACE" --registry "$registry" --check
 
       # Assert mode only: CI never sets ZK_GAS_VECTORS_WRITE. Harness/block runners refuse it
       # under CI, and the Lean meter runner always asserts without writing expectations.

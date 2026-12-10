@@ -1,0 +1,6 @@
+/.github/CODEOWNERS                   @dantaik @davidtaikocha @smtmfft
+/.github/workflows/zk-gas-vectors.yml @dantaik @davidtaikocha @smtmfft
+/zk-gas-vectors.ref                   @dantaik @davidtaikocha @smtmfft
+/crates/evm/src/zk_gas/               @dantaik @davidtaikocha @smtmfft
+/crates/evm/src/spec.rs               @dantaik @davidtaikocha @smtmfft
+/crates/payload/src/builder/zk_gas_vectors.rs @dantaik @davidtaikocha @smtmfft

@@ -1,6 +1,7 @@
 # alethia-reth
 
-`just ci` runs every check CI runs; `just fmt` formats with nightly rustfmt.
+`just ci` runs CI's checks except the i686 and zk-gas vector jobs.
+`just fmt` formats with nightly rustfmt.
 
 The checks cannot judge these:
 - Doc comments state an item's purpose and contract (units, invariants, errors, side effects);

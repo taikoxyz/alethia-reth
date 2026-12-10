@@ -33,7 +33,9 @@ test:
   cargo +{{toolchain}} nextest -v run \
     --workspace --all-features
 
-# Every check CI runs on a pull request.
-ci: fmt-check clippy test
+# CI's pull request checks except the i686 and zk-gas vector jobs. The lock checks run
+# first because clippy and nextest rewrite a stale Cargo.lock.
+ci:
   .github/scripts/check_reth_pin.sh
   cargo metadata --locked --format-version 1 > /dev/null
+  {{just_executable()}} fmt-check clippy test

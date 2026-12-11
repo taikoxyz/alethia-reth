@@ -77,7 +77,8 @@ where
             .map_err(From::from)
     }
 
-    /// Refunds the caller for unused gas, with no extra refund amount.
+    /// Reimburses unused gas and execution gas refunds at the effective gas price. Skips
+    /// reimbursement for legacy anchor transactions.
     #[inline]
     fn reimburse_caller(
         &self,

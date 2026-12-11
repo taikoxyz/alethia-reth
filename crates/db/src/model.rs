@@ -36,14 +36,17 @@ pub struct StoredL1Origin {
 }
 
 impl From<RpcL1Origin> for StoredL1Origin {
-    /// Converts an `RpcL1Origin` into a `StoredL1Origin`.
+    /// Converts an `RpcL1Origin` into a `StoredL1Origin`, zeroing a missing L1 block height or
+    /// hash as the borrowed conversion does.
     fn from(rpc_l1_origin: RpcL1Origin) -> Self {
         Self::from(&rpc_l1_origin)
     }
 }
 
 impl From<&RpcL1Origin> for StoredL1Origin {
-    /// Converts a borrowed `RpcL1Origin` into a `StoredL1Origin` without cloning.
+    /// Converts a borrowed `RpcL1Origin` into a `StoredL1Origin` without cloning. A missing L1
+    /// block height or hash is stored as zero, which [`StoredL1Origin::into_rpc`] returns as
+    /// `Some` zero.
     fn from(rpc_l1_origin: &RpcL1Origin) -> Self {
         StoredL1Origin {
             block_id: rpc_l1_origin.block_id,

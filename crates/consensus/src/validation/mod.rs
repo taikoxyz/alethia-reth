@@ -45,7 +45,7 @@ mod tests;
 
 /// Minimal block reader interface used by Taiko consensus.
 pub trait TaikoBlockReader: Send + Sync + Debug {
-    /// Returns the timestamp of the block referenced by the given hash, if present.
+    /// Returns the timestamp, in seconds, of the block referenced by the given hash, if present.
     fn block_timestamp_by_hash(&self, hash: B256) -> Option<u64>;
 }
 

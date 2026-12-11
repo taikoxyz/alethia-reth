@@ -49,7 +49,7 @@ impl FromStr for TaikoSpecId {
     /// Returned for a name that is not a Taiko hardfork.
     type Err = UnknownHardfork;
 
-    /// Parses a Taiko hardfork name, as listed in `name`, into its spec id.
+    /// Parses a case-sensitive Taiko hardfork name, as listed in `name`, into its spec id.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             name::GENESIS => Ok(TaikoSpecId::GENESIS),

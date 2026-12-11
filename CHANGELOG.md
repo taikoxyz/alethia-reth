@@ -1,5 +1,27 @@
 # Changelog
 
+## [2.0.0](https://github.com/taikoxyz/alethia-reth/compare/v1.5.1...v2.0.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* **chainspec:** passing `--devnet-unzen-timestamp` fails startup as an unknown argument. `TaikoDevnetConfigExt::clone_with_devnet_unzen_timestamp`, `TAIKO_DEVNET_GENESIS_HASH_SHANGHAI`, and `TaikoNodeExtArgs::devnet_unzen_timestamp` are removed.
+
+### Features
+
+* **chainspec:** introduce the anchorless `Etna` fork ([#248](https://github.com/taikoxyz/alethia-reth/issues/248)) ([91ab570](https://github.com/taikoxyz/alethia-reth/commit/91ab570a28abc2f4ca8df3d3528ea56b176332de))
+
+
+### Code Refactoring
+
+* **engine:** make the Etna byte limit a constant, not an attribute ([#283](https://github.com/taikoxyz/alethia-reth/issues/283)) ([7811db1](https://github.com/taikoxyz/alethia-reth/commit/7811db14abd555119b006b09d17ad8bd4f8a8747))
+
+
+### Workflow
+
+* check Lean zk gas tables against production Rust sources ([#284](https://github.com/taikoxyz/alethia-reth/issues/284)) ([6ccd16f](https://github.com/taikoxyz/alethia-reth/commit/6ccd16f29e2a79982856f89b2f4a7b91a400e616))
+* **repo:** run the PR title check on pull_request and on ready ([#286](https://github.com/taikoxyz/alethia-reth/issues/286)) ([4c8a4f7](https://github.com/taikoxyz/alethia-reth/commit/4c8a4f7c4758460ae36c9fdf8543576bd7608cec))
+
 ## [1.5.1](https://github.com/taikoxyz/alethia-reth/compare/v1.5.0...v1.5.1) (2026-11-30)
 
 

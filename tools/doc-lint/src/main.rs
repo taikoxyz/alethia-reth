@@ -75,7 +75,10 @@ fn lint_file(file: &Path, findings: &mut Vec<Finding>, errors: &mut Vec<String>)
         .map_err(|e| e.to_string())
         .and_then(|src| syn::parse_file(&src).map_err(|e| e.to_string()));
     match parsed {
-        Ok(ast) => lint_items(&ast.items, file, &child_module_dir(file), findings, errors),
+        Ok(ast) => {
+            let path_dir = file.parent().unwrap_or(Path::new("."));
+            lint_items(&ast.items, file, &child_module_dir(file), path_dir, findings, errors)
+        }
         Err(error) => errors.push(format!("{}: {error}", file.display())),
     }
 }
@@ -89,11 +92,13 @@ fn child_module_dir(file: &Path) -> PathBuf {
     }
 }
 
-/// Lints `items` from `file`, whose out-of-line child modules resolve in `module_dir`.
+/// Lints `items` from `file`, whose `mod name;` declarations resolve in `module_dir` and whose
+/// `#[path]` attributes resolve from `path_dir`.
 fn lint_items(
     items: &[Item],
     file: &Path,
     module_dir: &Path,
+    path_dir: &Path,
     findings: &mut Vec<Finding>,
     errors: &mut Vec<String>,
 ) {
@@ -112,7 +117,7 @@ fn lint_items(
                         ImplItem::Type(t) => (&t.attrs, &t.ident),
                         _ => continue,
                     };
-                    if !is_test_only(attrs) && !attrs.iter().any(|a| a.path().is_ident("doc")) {
+                    if !is_test_only(attrs) && !attrs.iter().any(satisfies_missing_docs) {
                         findings.push(Finding {
                             file: file.to_path_buf(),
                             line: ident.span().start().line,
@@ -124,13 +129,9 @@ fn lint_items(
             Item::Mod(module) if !is_test_only(&module.attrs) => {
                 let dir = module_dir.join(module.ident.to_string());
                 if let Some((_, inline)) = &module.content {
-                    lint_items(inline, file, &dir, findings, errors);
+                    lint_items(inline, file, &dir, &dir, findings, errors);
                 } else if let Some(path) = path_attr(&module.attrs) {
-                    lint_file(
-                        &file.parent().unwrap_or(Path::new(".")).join(path),
-                        findings,
-                        errors,
-                    );
+                    lint_file(&path_dir.join(path), findings, errors);
                 } else if dir.with_extension("rs").is_file() {
                     lint_file(&dir.with_extension("rs"), findings, errors);
                 } else {
@@ -139,6 +140,18 @@ fn lint_items(
             }
             _ => {}
         }
+    }
+}
+
+/// Returns whether `attr` satisfies rustc's `missing_docs`: doc text (`///` or `#[doc = ...]`)
+/// or `#[doc(hidden)]`.
+fn satisfies_missing_docs(attr: &Attribute) -> bool {
+    match &attr.meta {
+        Meta::NameValue(nv) => nv.path.is_ident("doc"),
+        Meta::List(list) if list.path.is_ident("doc") => list
+            .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+            .is_ok_and(|args| args.iter().any(|arg| arg.path().is_ident("hidden"))),
+        _ => false,
     }
 }
 

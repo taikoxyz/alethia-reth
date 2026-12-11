@@ -493,29 +493,85 @@ mod tests {
             out
         };
         let lowercase = |address: Address| format!("`{}`", address.to_string().to_lowercase());
-        let (len, pctg) = (ETNA_EXTRA_DATA_LEN, ETNA_BASEFEE_SHARING_PCTG);
-        let (code, message) =
-            (ENGINE_CANNOT_BUILD_ON_PARENT_CODE, ENGINE_CANNOT_BUILD_ON_PARENT_MESSAGE);
-        // Each statement keeps the words on both sides of its value, so a value with extra digits
-        // fails. Collapsing whitespace lets paragraphs rewrap and table columns realign.
-        let guide = guide.split_whitespace().collect::<Vec<_>>().join(" ");
-        for statement in [
-            format!("within {} bytes (`ETNA_MAX_BLOCK_BYTES`)", grouped(ETNA_MAX_BLOCK_BYTES)),
-            format!("The caller is {}.", lowercase(ETNA_SYSTEM_CALLER)),
-            format!("the selector `0x{}` and", hex::encode(ETNA_BLOCK_START_SELECTOR)),
-            format!("as 32-byte words ({ETNA_BLOCK_START_CALLDATA_LEN} bytes)."),
-            format!("The frame gets {} gas,", grouped(ETNA_BLOCK_START_CALL_GAS)),
-            format!("| `extraData` | {len} bytes: `[{pctg}(1) \\|"),
-            format!("`extraData` has {len} bytes and that byte 0 is {pctg}."),
-            format!("the block's own {len}-byte "),
-            format!("state is pruned | `{code}` (`{message}`) |"),
-            format!("`{code}` is definitive"),
-            format!(
-                "| 167001 (canonical devnet) | {} |",
-                lowercase(etna_staking_address(167_001).unwrap())
+        let expected = std::collections::BTreeMap::from([
+            ("Block byte limit", format!("{} bytes", grouped(ETNA_MAX_BLOCK_BYTES))),
+            ("Extra data length", format!("{ETNA_EXTRA_DATA_LEN} bytes")),
+            ("Extra data byte 0 (base-fee sharing)", ETNA_BASEFEE_SHARING_PCTG.to_string()),
+            ("Block-start caller", lowercase(ETNA_SYSTEM_CALLER)),
+            ("Block-start selector", format!("`0x{}`", hex::encode(ETNA_BLOCK_START_SELECTOR))),
+            ("Block-start calldata length", format!("{ETNA_BLOCK_START_CALLDATA_LEN} bytes")),
+            ("Block-start frame gas", format!("{} gas", grouped(ETNA_BLOCK_START_CALL_GAS))),
+            (
+                "Staking proxy for canonical devnet (167001)",
+                lowercase(etna_staking_address(167_001).unwrap()),
             ),
-        ] {
-            assert!(guide.contains(&statement), "the driver guide no longer says {statement:?}");
+            ("Parent state pruned error code", format!("`{ENGINE_CANNOT_BUILD_ON_PARENT_CODE}`")),
+            (
+                "Parent state pruned error message",
+                format!("`{ENGINE_CANNOT_BUILD_ON_PARENT_MESSAGE}`"),
+            ),
+        ]);
+        let visible = without_html_comments(&guide);
+        assert_eq!(wire_constant_rows(&visible), expected);
+    }
+
+    fn without_html_comments(mut markdown: &str) -> String {
+        let mut visible = String::new();
+        while let Some((text, comment)) = markdown.split_once("<!--") {
+            visible.push_str(text);
+            markdown = comment.split_once("-->").map_or("", |(_, rest)| rest);
         }
+        visible.push_str(markdown);
+        visible
+    }
+
+    fn wire_constant_rows(guide: &str) -> std::collections::BTreeMap<&str, String> {
+        let mut lines = guide.lines().map(str::trim_end);
+        let mut fence = None;
+        let found = lines.any(|line| {
+            let start = line.trim_start_matches(' ');
+            if line.len() - start.len() > 3 {
+                return false;
+            }
+            if let Some(marker @ (b'`' | b'~')) = start.bytes().next() {
+                let width = start.bytes().take_while(|&byte| byte == marker).count();
+                match fence {
+                    Some((opening, min_width))
+                        if marker == opening && width >= min_width && start[width..].is_empty() =>
+                    {
+                        fence = None;
+                    }
+                    None if width >= 3 => fence = Some((marker, width)),
+                    _ => {}
+                }
+            }
+            fence.is_none() && start == "## Etna wire constants"
+        });
+        assert!(found, "missing wire constants section");
+
+        let mut rows = lines.skip_while(|line| line.is_empty());
+        assert_eq!(rows.next().map(table_cells), Some(("Constant", "Value")));
+        let (name_rule, value_rule) = table_cells(rows.next().expect("missing table delimiter"));
+        for rule in [name_rule, value_rule] {
+            let hyphens = rule.trim_matches(':');
+            assert!(
+                !hyphens.is_empty() && hyphens.bytes().all(|byte| byte == b'-'),
+                "invalid table delimiter: {rule:?}"
+            );
+        }
+
+        let mut constants = std::collections::BTreeMap::new();
+        for row in rows.take_while(|line| line.starts_with('|')) {
+            let (name, value) = table_cells(row);
+            assert!(constants.insert(name, value.to_owned()).is_none(), "duplicate {name}");
+        }
+        constants
+    }
+
+    fn table_cells(row: &str) -> (&str, &str) {
+        let cells = row.strip_prefix('|').and_then(|row| row.strip_suffix('|'));
+        let (name, value) = cells.and_then(|row| row.split_once('|')).expect("expected two cells");
+        assert!(!value.contains('|'), "expected two cells: {row:?}");
+        (name.trim(), value.trim())
     }
 }

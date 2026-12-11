@@ -8,6 +8,21 @@ and
 [`ANCHORLESS.md`](https://github.com/taikoxyz/taiko-mono/blob/e740a4f64ca7d30d7119142cc520184440537470/packages/protocol/docs/etna/ANCHORLESS.md)
 at `e740a4f64`.
 
+## Etna wire constants
+
+| Constant | Value |
+| --- | --- |
+| Block byte limit | 124,000 bytes |
+| Extra data length | 29 bytes |
+| Extra data byte 0 (base-fee sharing) | 100 |
+| Block-start caller | `0xfffffffffffffffffffffffffffffffffffffffe` |
+| Block-start selector | `0xea987592` |
+| Block-start calldata length | 68 bytes |
+| Block-start frame gas | 30,000,000 gas |
+| Staking proxy for canonical devnet (167001) | `0x1670010000000000000000000000000000010003` |
+| Parent state pruned error code | `-38100` |
+| Parent state pruned error message | `cannot build on parent` |
+
 ## Block rules
 
 Etna keeps Osaka execution, the Unzen zk-gas schedule, fee sharing, EIP-4396 base fees and strict
@@ -20,7 +35,7 @@ run in every block. Imports execute the complete committed body.
 | Field                          | Non-genesis Etna rule                                                               |
 | ------------------------------ | ----------------------------------------------------------------------------------- |
 | `parentBeaconBlockRoot`        | Nonzero: the execution state root of the L1 block at the final `anchorBlockNumber`. |
-| `extraData`                    | 29 bytes: `[100(1) \| generation(6) \| anchorBlockNumber(6) \| missBitmap(16)]`.    |
+| `extraData`                    | `[basefeeSharingPctg(1) \| generation(6) \| anchorBlockNumber(6) \| missBitmap(16)]`. |
 | `withdrawalsRoot`              | The empty withdrawals root; the body carries no withdrawals.                        |
 | `blobGasUsed`, `excessBlobGas` | `0`.                                                                                |
 | `requestsHash`                 | `sha256("")`.                                                                       |
@@ -28,10 +43,11 @@ run in every block. Imports execute the complete committed body.
 
 Offsets are zero-based: byte 0 is `basefeeSharingPctg`, bytes 1–6 `generation`, bytes 7–12
 `anchorBlockNumber` and bytes 13–28 `missBitmap`. Integers are big-endian; in `missBitmap` seat s is
-bit s, so seat 0 is the low bit of byte 28. The EL checks only that the root is nonzero, that
-`extraData` has 29 bytes and that byte 0 is 100. It decodes `generation` and `missBitmap` only for
-the block-start call. The Etna client derives and checks the other fields, and provers authenticate
-the anchor. Shasta and Unzen headers keep the 7-byte `[basefeeSharingPctg | proposalId]` layout.
+bit s, so seat 0 is the low bit of byte 28. The EL checks only that the root is nonzero and that
+the length and first byte of `extraData` match the [Etna wire constants](#etna-wire-constants).
+It decodes `generation` and `missBitmap` only for the block-start call. The Etna client derives and
+checks the other fields, and provers authenticate the anchor. Shasta and Unzen headers keep the
+7-byte `[basefeeSharingPctg | proposalId]` layout.
 An Etna-at-genesis chain has a zero root at genesis; the Etna layout begins at block 1.
 
 ### Block-start staking call
@@ -40,9 +56,10 @@ Every non-genesis Etna block calls `onBlockStart(uint48 generation, uint128 miss
 chain's `EtnaStaking` proxy once, after the EIP-2935 and EIP-4788 writes and before the first
 transaction.
 
-- The caller is `0xfffffffffffffffffffffffffffffffffffffffe`. The calldata is the selector
-  `0xea987592` and the two values from the block's `extraData` as 32-byte words (68 bytes).
-- The frame gets 30,000,000 gas, with no intrinsic gas, EIP-7825 cap, fee, nonce or balance change.
+- The calldata starts with the selector, followed by the two values from the block's `extraData`
+  as 32-byte words. See the [Etna wire constants](#etna-wire-constants) for the caller, selector,
+  calldata length and frame gas.
+- The call has no intrinsic gas, EIP-7825 cap, fee, nonce or balance change.
 - Transient storage starts empty. The caller, the proxy, active precompiles and the coinbase start
   warm; what the call touches is cold again for the first transaction.
 - A revert or exceptional halt discards the call's state and keeps the block valid. A call to an
@@ -53,7 +70,7 @@ transaction.
 
 | Chain id                                  | `EtnaStaking` proxy address                                                       |
 | ----------------------------------------- | --------------------------------------------------------------------------------- |
-| 167001 (canonical devnet)                 | `0x1670010000000000000000000000000000010003`                                      |
+| 167001 (canonical devnet)                 | See [Etna wire constants](#etna-wire-constants)                                  |
 | 167000 (mainnet) and 167013 (Taiko Hoodi) | None                                                                              |
 | Every other chain id                      | `getConstantAddress(chainId, 10003)`: the decimal chain id, zero padding, `10003` |
 
@@ -131,18 +148,18 @@ empty blob and request fields and does not include the root.
 | Unzen zk-gas exhaustion or mismatch                                                                                   | `-32603`                            |
 | A block-start call that reverts, halts or finds no code                                                               | Not an error                        |
 | A node storage fault during the block-start call                                                                      | `-32603`                            |
-| An Etna build that fails on a parent whose state is pruned                                                            | `-38100` (`cannot build on parent`) |
+| An Etna build that fails on a parent whose state is pruned                                                            | Parent state pruned error. See [Etna wire constants](#etna-wire-constants). |
 | Any other failed build, from the FCU that started it                                                                  | `-32603` (`missing payload`)        |
 
-`-38100` is definitive: the node cannot build on that parent, so the client must halt rather than
-retry. `getPayload` never answers it.
+The parent state pruned error is definitive: the node cannot build on that parent, so the client
+must halt rather than retry. `getPayload` never answers it.
 
 ### FCU attributes
 
 Every FCU with attributes sends a `blockMetadata.timestamp` equal to `payloadAttributes.timestamp`.
 FCUv3 also sends `withdrawals: []` and a `parentBeaconBlockRoot`: zero before Etna, the anchor state
-root on Etna. An Etna target sends no `anchorTransaction` and the block's own 29-byte
-`blockMetadata.extraData` (Base64, as before).
+root on Etna. An Etna target sends no `anchorTransaction` and includes the block's own
+`blockMetadata.extraData` (Base64, as before) using the Etna header layout above.
 
 `blockMetadata.txList` selects the build mode: present (even empty) means a given-list build, absent
 means a pool build. A given list uses Ethereum's block-body encoding. On Etna it must be exactly one
@@ -166,10 +183,11 @@ build of `[FI]` alone on the same parent and attributes is skip evidence.
 
 ### Byte limit
 
-Every Etna build keeps `rlp([header, [tx…]])` within 124,000 bytes (`ETNA_MAX_BLOCK_BYTES`), with
-every transaction counted as an RLP byte string of its EIP-2718 bytes (a legacy transaction also
-counts that string header). The builder reserves room for the largest header the job can seal, so a
-block may stop up to 16 bytes short; it never exceeds the bound.
+Every Etna build keeps `rlp([header, [tx…]])` within the block byte limit in the
+[Etna wire constants](#etna-wire-constants), with every transaction counted as an RLP byte string
+of its EIP-2718 bytes (a legacy transaction also counts that string header). The builder reserves
+room for the largest header the job can seal, so a block may stop up to 16 bytes short; it never
+exceeds the bound.
 
 ## `taikoAuth` methods
 

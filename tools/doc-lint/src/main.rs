@@ -32,7 +32,7 @@ fn main() -> ExitCode {
     let mut findings = Vec::new();
     let mut errors = Vec::new();
     for crate_root in crate_roots(&root) {
-        lint_file(&crate_root, &mut findings, &mut errors);
+        lint_file(&crate_root, parent_dir(&crate_root), &mut findings, &mut errors);
     }
     for error in &errors {
         eprintln!("error: {error}");
@@ -68,28 +68,29 @@ fn crate_roots(root: &Path) -> Vec<PathBuf> {
     roots
 }
 
-/// Lints `file` and every out-of-line module it declares, recording unreadable or unparsable
-/// files in `errors`.
-fn lint_file(file: &Path, findings: &mut Vec<Finding>, errors: &mut Vec<String>) {
+/// Lints `file` and its children, using `module_dir` for ordinary module declarations and
+/// recording unreadable or unparsable files in `errors`.
+fn lint_file(
+    file: &Path,
+    module_dir: &Path,
+    findings: &mut Vec<Finding>,
+    errors: &mut Vec<String>,
+) {
     let parsed = fs::read_to_string(file)
         .map_err(|e| e.to_string())
         .and_then(|src| syn::parse_file(&src).map_err(|e| e.to_string()));
     match parsed {
-        Ok(ast) => {
-            let path_dir = file.parent().unwrap_or(Path::new("."));
-            lint_items(&ast.items, file, &child_module_dir(file), path_dir, findings, errors)
+        Ok(ast) if !is_test_only(&ast.attrs) => {
+            lint_items(&ast.items, file, module_dir, parent_dir(file), findings, errors)
         }
+        Ok(_) => {}
         Err(error) => errors.push(format!("{}: {error}", file.display())),
     }
 }
 
-/// Returns the directory in which `file`'s `mod name;` declarations resolve.
-fn child_module_dir(file: &Path) -> PathBuf {
-    let dir = file.parent().unwrap_or(Path::new("."));
-    match file.file_stem().and_then(|stem| stem.to_str()) {
-        Some("lib" | "main" | "mod") | None => dir.to_path_buf(),
-        Some(stem) => dir.join(stem),
-    }
+/// Returns the physical directory containing a source file.
+fn parent_dir(file: &Path) -> &Path {
+    file.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
 /// Lints `items` from `file`, whose `mod name;` declarations resolve in `module_dir` and whose
@@ -117,7 +118,7 @@ fn lint_items(
                         ImplItem::Type(t) => (&t.attrs, &t.ident),
                         _ => continue,
                     };
-                    if !is_test_only(attrs) && !attrs.iter().any(satisfies_missing_docs) {
+                    if !is_test_only(attrs) && !has_doc_text(attrs) {
                         findings.push(Finding {
                             file: file.to_path_buf(),
                             line: ident.span().start().line,
@@ -128,14 +129,17 @@ fn lint_items(
             }
             Item::Mod(module) if !is_test_only(&module.attrs) => {
                 let dir = module_dir.join(module.ident.to_string());
+                let path = path_attr(&module.attrs).map(|path| path_dir.join(path));
                 if let Some((_, inline)) = &module.content {
-                    lint_items(inline, file, &dir, &dir, findings, errors);
-                } else if let Some(path) = path_attr(&module.attrs) {
-                    lint_file(&path_dir.join(path), findings, errors);
+                    let dir = path.as_deref().unwrap_or(&dir);
+                    lint_items(inline, file, dir, dir, findings, errors);
+                } else if let Some(path) = path {
+                    // A file chosen by `#[path]` owns its parent's directory, like `mod.rs`.
+                    lint_file(&path, parent_dir(&path), findings, errors);
                 } else if dir.with_extension("rs").is_file() {
-                    lint_file(&dir.with_extension("rs"), findings, errors);
+                    lint_file(&dir.with_extension("rs"), &dir, findings, errors);
                 } else {
-                    lint_file(&dir.join("mod.rs"), findings, errors);
+                    lint_file(&dir.join("mod.rs"), &dir, findings, errors);
                 }
             }
             _ => {}
@@ -143,21 +147,23 @@ fn lint_items(
     }
 }
 
-/// Returns whether `attr` satisfies rustc's `missing_docs`: doc text (`///` or `#[doc = ...]`)
-/// or `#[doc(hidden)]`.
-fn satisfies_missing_docs(attr: &Attribute) -> bool {
-    match &attr.meta {
-        Meta::NameValue(nv) => nv.path.is_ident("doc"),
-        Meta::List(list) if list.path.is_ident("doc") => list
-            .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-            .is_ok_and(|args| args.iter().any(|arg| arg.path().is_ident("hidden"))),
-        _ => false,
-    }
+/// Requires doc text on the item, including doc text supplied by a macro such as `include_str!`.
+fn has_doc_text(attrs: &[Attribute]) -> bool {
+    find_active_attr(attrs, |attr| match attr {
+        Meta::NameValue(nv) if nv.path.is_ident("doc") => match &nv.value {
+            Expr::Lit(ExprLit { lit: Lit::Str(text), .. }) if text.value().trim().is_empty() => {
+                None
+            }
+            _ => Some(()),
+        },
+        _ => None,
+    })
+    .is_some()
 }
 
 /// Returns the value of a `#[path = "..."]` attribute.
 fn path_attr(attrs: &[Attribute]) -> Option<String> {
-    attrs.iter().find_map(|attr| match &attr.meta {
+    find_active_attr(attrs, |attr| match attr {
         Meta::NameValue(nv) if nv.path.is_ident("path") => match &nv.value {
             Expr::Lit(ExprLit { lit: Lit::Str(s), .. }) => Some(s.value()),
             _ => None,
@@ -168,10 +174,35 @@ fn path_attr(attrs: &[Attribute]) -> Option<String> {
 
 /// Returns whether a `cfg` attribute limits the item to test builds.
 fn is_test_only(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        attr.path().is_ident("cfg") &&
-            attr.parse_args::<Meta>().is_ok_and(|cfg| production_value(&cfg) == Some(false))
+    find_active_attr(attrs, |attr| match attr {
+        Meta::List(list) if list.path.is_ident("cfg") => {
+            let cfg = list.parse_args::<Meta>().ok()?;
+            (production_value(&cfg) == Some(false)).then_some(())
+        }
+        _ => None,
     })
+    .is_some()
+}
+
+/// Finds the first matching attribute that is active for all non-test configurations.
+fn find_active_attr<T>(attrs: &[Attribute], select: impl Fn(&Meta) -> Option<T>) -> Option<T> {
+    attrs.iter().find_map(|attr| find_active_meta(&attr.meta, &select))
+}
+
+/// Applies `select` to a direct attribute or recursively to a definitely active `cfg_attr`.
+fn find_active_meta<T>(attr: &Meta, select: &impl Fn(&Meta) -> Option<T>) -> Option<T> {
+    match attr {
+        Meta::List(list) if list.path.is_ident("cfg_attr") => {
+            let args =
+                list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated).ok()?;
+            let mut args = args.iter();
+            if production_value(args.next()?) != Some(true) {
+                return None;
+            }
+            args.find_map(|attr| find_active_meta(attr, select))
+        }
+        _ => select(attr),
+    }
 }
 
 /// Evaluates a `cfg` predicate for a production build, where `test` and the `test-utils` feature
@@ -212,8 +243,8 @@ fn production_value(cfg: &Meta) -> Option<bool> {
 mod tests {
     use super::*;
 
-    fn lint_tree(files: &[(&str, &str)]) -> Vec<String> {
-        let dir = std::env::temp_dir().join(format!("doc-lint-{}", std::process::id()));
+    fn lint_tree(name: &str, files: &[(&str, &str)]) -> Vec<String> {
+        let dir = std::env::temp_dir().join(format!("doc-lint-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         for (path, src) in files {
             let path = dir.join(path);
@@ -222,7 +253,7 @@ mod tests {
         }
         let (mut findings, mut errors) = (Vec::new(), Vec::new());
         for root in crate_roots(&dir) {
-            lint_file(&root, &mut findings, &mut errors);
+            lint_file(&root, parent_dir(&root), &mut findings, &mut errors);
         }
         fs::remove_dir_all(&dir).unwrap();
         assert!(errors.is_empty(), "{errors:?}");
@@ -288,13 +319,16 @@ mod nested {
         let b = "struct B;\nimpl Drop for B {\n    fn drop(&mut self) {}\n}\n";
         let tests = "struct T;\nimpl Drop for T {\n    fn drop(&mut self) {}\n}\n";
         let c = "struct C;\nimpl Clone for C {\n    fn clone(&self) -> Self { C }\n}\n";
-        let found = lint_tree(&[
-            ("crates/x/src/lib.rs", lib),
-            ("crates/x/src/a.rs", a),
-            ("crates/x/src/inline/b/mod.rs", b),
-            ("crates/x/src/tests.rs", tests),
-            ("crates/x/src/nested/adapted.rs", c),
-        ]);
+        let found = lint_tree(
+            "production",
+            &[
+                ("crates/x/src/lib.rs", lib),
+                ("crates/x/src/a.rs", a),
+                ("crates/x/src/inline/b/mod.rs", b),
+                ("crates/x/src/tests.rs", tests),
+                ("crates/x/src/nested/adapted.rs", c),
+            ],
+        );
         assert_eq!(
             found,
             [
@@ -305,9 +339,62 @@ mod nested {
                 "PartialEq::eq:27",
                 "Debug::fmt:31",
                 "Ord::cmp:39",
+                "AsRef::as_ref:43",
                 "Borrow::borrow:47",
                 "Clone::clone:3"
             ]
         );
+    }
+
+    #[test]
+    fn resolves_submodules_using_the_path_override() {
+        let found = lint_tree(
+            "paths",
+            &[
+                ("crates/x/src/lib.rs", "#[path = \"platform/linux.rs\"] mod platform; mod outer;"),
+                ("crates/x/src/platform/linux.rs", "mod child;"),
+                (
+                    "crates/x/src/platform/child.rs",
+                    "struct A; impl Drop for A { fn drop(&mut self) {} }",
+                ),
+                ("crates/x/src/outer.rs", "#[path = \"renamed\"] mod nested { mod child; }"),
+                (
+                    "crates/x/src/renamed/child.rs",
+                    "struct A; impl Default for A { fn default() -> Self { A } }",
+                ),
+            ],
+        );
+        assert_eq!(found, ["Drop::drop:1", "Default::default:1"]);
+    }
+
+    #[test]
+    fn honors_module_cfg_and_active_cfg_attrs() {
+        let lib = r#"
+mod fixtures;
+#[cfg_attr(not(test), cfg(test))]
+mod missing_in_production;
+#[cfg_attr(not(test), path = "production.rs")]
+mod implementation;
+"#;
+        let fixtures = "#![cfg(test)]\nstruct A; impl Drop for A { fn drop(&mut self) {} }";
+        let production = r#"
+struct A;
+impl Default for A {
+    #[cfg_attr(not(test), doc = "Creates a default A.")]
+    fn default() -> Self { A }
+}
+impl Drop for A {
+    fn drop(&mut self) {}
+}
+"#;
+        let found = lint_tree(
+            "module-cfg",
+            &[
+                ("crates/x/src/lib.rs", lib),
+                ("crates/x/src/fixtures.rs", fixtures),
+                ("crates/x/src/production.rs", production),
+            ],
+        );
+        assert_eq!(found, ["Drop::drop:8"]);
     }
 }

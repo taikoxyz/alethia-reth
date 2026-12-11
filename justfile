@@ -10,7 +10,7 @@ fmt:
   cargo sort --workspace --grouped
 
 fmt-check:
-  rustup toolchain install {{fmt_toolchain}} --component rustfmt && \
+  rustup toolchain install {{fmt_toolchain}} --component rustfmt
   { cargo +{{fmt_toolchain}} fmt --check && cargo +{{fmt_toolchain}} fmt --check {{doc_lint_manifest}}; } || \
   { echo "error: run \`just fmt\`; stable \`cargo fmt\` ignores the nightly rustfmt.toml options" >&2; exit 1; }
 

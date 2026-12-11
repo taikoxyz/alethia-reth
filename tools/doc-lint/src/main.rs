@@ -258,15 +258,29 @@ impl Hash for S {
 impl Ord for S {
     fn cmp(&self) {}
 }
+impl AsRef<u8> for S {
+    #[doc(hidden)]
+    fn as_ref(&self) -> &u8 { &0 }
+}
+impl Borrow<u8> for S {
+    #[doc(alias = "get")]
+    fn borrow(&self) -> &u8 { &0 }
+}
+mod nested {
+    #[path = "adapted.rs"]
+    mod c;
+}
 "#;
         let a = "struct A;\nimpl From<u8> for A {\n    type X = u8;\n    fn from(_: u8) -> Self { A }\n}\n";
         let b = "struct B;\nimpl Drop for B {\n    fn drop(&mut self) {}\n}\n";
         let tests = "struct T;\nimpl Drop for T {\n    fn drop(&mut self) {}\n}\n";
+        let c = "struct C;\nimpl Clone for C {\n    fn clone(&self) -> Self { C }\n}\n";
         let found = lint_tree(&[
             ("crates/x/src/lib.rs", lib),
             ("crates/x/src/a.rs", a),
             ("crates/x/src/inline/b/mod.rs", b),
             ("crates/x/src/tests.rs", tests),
+            ("crates/x/src/nested/adapted.rs", c),
         ]);
         assert_eq!(
             found,
@@ -277,7 +291,9 @@ impl Ord for S {
                 "Default::default:10",
                 "PartialEq::eq:27",
                 "Debug::fmt:31",
-                "Ord::cmp:39"
+                "Ord::cmp:39",
+                "Borrow::borrow:47",
+                "Clone::clone:3"
             ]
         );
     }

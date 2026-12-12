@@ -13,8 +13,8 @@ use std::sync::Arc;
 use self::types::{TaikoExecutionData, TaikoExecutionDataSidecar, TaikoOsakaPayloadFields};
 use crate::payload::attributes::TaikoPayloadAttributes;
 
-/// Osaka engine wire types and normalization helpers.
-pub mod osaka;
+/// `engine_newPayloadV4` argument normalization.
+mod osaka;
 /// Taiko execution payload and sidecar structures.
 pub mod types;
 

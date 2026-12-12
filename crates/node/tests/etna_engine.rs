@@ -77,14 +77,6 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
                 rpc_params![payload, Vec::<B256>::new(), activation.root, Vec::<Bytes>::new()],
             )
         };
-        let mut wrong = activation.block.clone().into_block();
-        wrong.header.difficulty += U256::from(1);
-        let mut payload = activation.payload.clone();
-        payload["headerDifficulty"] = u64::try_from(wrong.header.difficulty)?.into();
-        payload["blockHash"] = serde_json::to_value(wrong.header.hash_slow())?;
-        let status = v4(payload).await?;
-        assert!(status.status.is_invalid(), "{status:?}");
-        assert!(format!("{status:?}").contains("difficulty after merge is not zero"), "{status:?}");
         // A Shasta-shaped extraData and the old 13-byte layout without a miss bitmap are INVALID.
         for extra_data in [
             Bytes::from_static(&[0; 7]),
@@ -142,7 +134,6 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         }
         // An empty Etna block runs EIP-2935/4788 without gas.
         assert_eq!((forward.block.gas_used, forward.block.difficulty), (0, U256::ZERO));
-        assert_eq!(forward.payload["headerDifficulty"], 0);
         let state = b.provider.latest()?;
         assert_eq!(
             state
@@ -477,14 +468,11 @@ fn failed_and_singleton_block_start_calls_keep_blocks_valid() -> eyre::Result<()
 }
 
 /// The first Etna block takes EIP-4396's 4 s target although its parent and grandparent are Unzen
-/// blocks, while the last Unzen block keeps 2 s, and `engine_newPayloadV4` rejects the other
+/// blocks, while the last Unzen block keeps 2 s, and `engine_newPayload` rejects the other
 /// target's result for each, as the spec's base-fee vectors for a switching chain require.
 #[test]
 fn first_etna_block_base_fee_uses_the_etna_target_at_import() -> eyre::Result<()> {
     run_live_test(async {
-        use alloy_primitives::Bytes;
-        use alloy_rpc_types_engine::PayloadStatus;
-        use jsonrpsee::{core::client::ClientT, rpc_params};
         let spec = fixture_chain_spec();
         let genesis = spec.genesis_hash();
         let node = launch_test_node(spec.clone()).await?;
@@ -514,12 +502,7 @@ fn first_etna_block_base_fee_uses_the_etna_target_at_import() -> eyre::Result<()
                 let mut payload = built.payload.clone();
                 payload["baseFeePerGas"] = format!("{other:#x}").into();
                 payload["blockHash"] = serde_json::to_value(header.hash_slow())?;
-                let status: PayloadStatus = client
-                    .request(
-                        "engine_newPayloadV4",
-                        rpc_params![payload, Vec::<B256>::new(), built.root, Vec::<Bytes>::new()],
-                    )
-                    .await?;
+                let status = new_payload(&client, &built, &payload).await?;
                 assert!(status.status.is_invalid(), "block at {timestamp}: {status:?}");
                 assert!(
                     format!("{status:?}").contains(&format!("got {other}, expected {base_fee}")),

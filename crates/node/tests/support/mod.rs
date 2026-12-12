@@ -14,7 +14,8 @@ use alloy_genesis::{Genesis, GenesisAccount};
 use alloy_hardforks::ForkCondition;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_rpc_types_engine::{
-    ExecutionPayloadEnvelopeV5, ForkchoiceState, ForkchoiceUpdated, PayloadAttributes,
+    ExecutionPayloadEnvelopeV2, ExecutionPayloadEnvelopeV5, ForkchoiceState, ForkchoiceUpdated,
+    PayloadAttributes,
 };
 use jsonrpsee::{core::client::ClientT, rpc_params};
 use reth::{args::RpcServerArgs, rpc::server_types::RpcModuleSelection, tasks::Runtime};
@@ -248,13 +249,6 @@ pub fn staking_mock_record(node: &TestNode) -> (U256, U256, U256, U256) {
     (slot(staking, 0), slot(staking, 1), slot(staking, 2), slot(STAKING_SINK, 0))
 }
 
-pub fn normalize_v5(envelope: ExecutionPayloadEnvelopeV5) -> Value {
-    let difficulty = u64::try_from(envelope.block_value).expect("zk gas fits u64");
-    let mut payload = serde_json::to_value(envelope.execution_payload).unwrap();
-    payload["headerDifficulty"] = difficulty.into();
-    payload
-}
-
 struct TaikoTables;
 impl TableSet for TaikoTables {
     fn tables() -> Box<dyn Iterator<Item = Box<dyn TableInfo>>> {
@@ -341,10 +335,20 @@ pub async fn fcu(
     head: B256,
     attrs: Option<TaikoPayloadAttributes>,
 ) -> eyre::Result<ForkchoiceUpdated> {
+    forkchoice_updated(client, "engine_forkchoiceUpdatedV3", genesis, head, attrs).await
+}
+
+async fn forkchoice_updated(
+    client: &impl ClientT,
+    method: &str,
+    genesis: B256,
+    head: B256,
+    attrs: Option<TaikoPayloadAttributes>,
+) -> eyre::Result<ForkchoiceUpdated> {
     Ok(tokio::time::timeout(
         Duration::from_secs(30),
         client.request(
-            "engine_forkchoiceUpdatedV3",
+            method,
             rpc_params![
                 ForkchoiceState {
                     head_block_hash: head,
@@ -437,6 +441,8 @@ pub fn with_txs(
 
 pub struct Built {
     pub id: alloy_rpc_types_engine::PayloadId,
+    /// Whether the block is served by the Etna methods (V3/V4/V5) rather than V2.
+    pub etna: bool,
     pub payload: Value,
     pub root: B256,
     pub block: reth_primitives_traits::SealedBlock<reth_ethereum_primitives::Block>,
@@ -465,7 +471,7 @@ pub async fn build_on(
     use alethia_reth_consensus::eip4396::{
         MIN_BASE_FEE, block_time_target, calculate_next_block_eip4396_base_fee,
     };
-    use alethia_reth_primitives::engine::{TaikoEngineTypes, osaka::TaikoExecutionPayloadV3};
+    use alethia_reth_primitives::engine::{TaikoEngineTypes, types::TaikoExecutionData};
     use reth_chainspec::EthChainSpec;
     use reth_node_api::PayloadValidator;
     attrs.base_fee_per_gas = U256::from(calculate_next_block_eip4396_base_fee(
@@ -476,33 +482,73 @@ pub async fn build_on(
         MIN_BASE_FEE,
     ));
     attrs.l1_origin.block_id = U256::from(parent.number + 1);
-    let status = fcu(client, spec.genesis_hash(), parent.hash_slow(), Some(attrs.clone())).await?;
+    let etna = spec.is_etna_active(attrs.payload_attributes.timestamp);
+    let fcu_method = if etna { "engine_forkchoiceUpdatedV3" } else { "engine_forkchoiceUpdatedV2" };
+    let status = forkchoice_updated(
+        client,
+        fcu_method,
+        spec.genesis_hash(),
+        parent.hash_slow(),
+        Some(attrs.clone()),
+    )
+    .await?;
     assert!(status.payload_status.status.is_valid(), "{status:?}");
     let id = status.payload_id.unwrap();
     let root = attrs.payload_attributes.parent_beacon_block_root.unwrap();
-    let envelope: ExecutionPayloadEnvelopeV5 = tokio::time::timeout(
-        Duration::from_secs(30),
-        client.request("engine_getPayloadV5", rpc_params![id]),
-    )
-    .await??;
-    let payload = normalize_v5(envelope);
-    let wire: TaikoExecutionPayloadV3 = serde_json::from_value(payload.clone())?;
-    let data = wire.into_execution_data(vec![], root, vec![])?;
+    let timeout = Duration::from_secs(30);
+    let (payload, data) = if etna {
+        let envelope: ExecutionPayloadEnvelopeV5 =
+            tokio::time::timeout(timeout, client.request("engine_getPayloadV5", rpc_params![id]))
+                .await??;
+        let payload = serde_json::to_value(&envelope.execution_payload)?;
+        (
+            payload,
+            TaikoExecutionData::from_new_payload_v4(
+                envelope.execution_payload,
+                vec![],
+                root,
+                vec![],
+            ),
+        )
+    } else {
+        // V2 carries the Unzen difficulty in `blockValue`; zero root overrides keep the body's.
+        let envelope: ExecutionPayloadEnvelopeV2 =
+            tokio::time::timeout(timeout, client.request("engine_getPayloadV2", rpc_params![id]))
+                .await??;
+        let mut payload = serde_json::to_value(&envelope.execution_payload)?;
+        payload["headerDifficulty"] = serde_json::to_value(envelope.block_value)?;
+        payload["txHash"] = serde_json::to_value(B256::ZERO)?;
+        payload["withdrawalsHash"] = serde_json::to_value(B256::ZERO)?;
+        (payload.clone(), serde_json::from_value(payload)?)
+    };
     let validator = alethia_reth_rpc::engine::validator::TaikoEngineValidator::new(spec);
     let block =
         <_ as PayloadValidator<TaikoEngineTypes>>::convert_payload_to_block(&validator, data)?;
-    Ok(Built { id, payload, root, block, attrs })
+    Ok(Built { id, etna, payload, root, block, attrs })
 }
 
 pub async fn import(
     client: &impl ClientT,
     built: &Built,
 ) -> eyre::Result<alloy_rpc_types_engine::PayloadStatus> {
-    let request = client.request(
-        "engine_newPayloadV4",
-        rpc_params![&built.payload, Vec::<B256>::new(), built.root, Vec::<Bytes>::new()],
-    );
-    Ok(tokio::time::timeout(Duration::from_secs(30), request).await??)
+    new_payload(client, built, &built.payload).await
+}
+
+/// Submits `payload` over the `newPayload` version that serves `built`'s fork.
+pub async fn new_payload(
+    client: &impl ClientT,
+    built: &Built,
+    payload: &Value,
+) -> eyre::Result<alloy_rpc_types_engine::PayloadStatus> {
+    let (method, params) = if built.etna {
+        (
+            "engine_newPayloadV4",
+            rpc_params![payload, Vec::<B256>::new(), built.root, Vec::<Bytes>::new()],
+        )
+    } else {
+        ("engine_newPayloadV2", rpc_params![payload])
+    };
+    Ok(tokio::time::timeout(Duration::from_secs(30), client.request(method, params)).await??)
 }
 
 pub async fn canonicalize(client: &impl ClientT, genesis: B256, built: &Built) -> eyre::Result<()> {

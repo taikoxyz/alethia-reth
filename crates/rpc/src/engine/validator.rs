@@ -296,11 +296,10 @@ where
 
         // Ensure the hash included in the payload matches the block hash
         if expected_hash != sealed_block.hash() {
-            return Err(PayloadError::BlockHash {
+            return Err(NewPayloadError::Eth(PayloadError::BlockHash {
                 execution: sealed_block.hash(),
                 consensus: expected_hash,
-            })
-            .map_err(|e| NewPayloadError::Other(e.into()));
+            }));
         }
 
         Ok(sealed_block)
@@ -586,14 +585,14 @@ mod tests {
     fn etna_original_hash_is_checked_after_restoring_the_root() {
         let mut data = etna_data();
         data.execution_payload.block_hash = B256::with_last_byte(1);
-        assert!(convert_etna(data).unwrap_err().to_string().contains("block hash"));
+        assert!(convert_etna(data).unwrap_err().is_block_hash_mismatch());
         // The block is rebuilt with zero difficulty, whatever the sidecar declares, so a hash
         // committing to another difficulty fails.
         let mut block = convert_etna(etna_data()).unwrap().into_block();
         block.header.difficulty = U256::from(92);
         let data = TaikoEngineTypes::block_to_payload(block.seal_slow(), None);
         assert_eq!(data.taiko_sidecar.header_difficulty, Some(U256::from(92)));
-        assert!(convert_etna(data).unwrap_err().to_string().contains("block hash"));
+        assert!(convert_etna(data).unwrap_err().is_block_hash_mismatch());
     }
 
     #[test]

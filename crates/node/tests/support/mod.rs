@@ -443,6 +443,8 @@ pub struct Built {
     pub id: alloy_rpc_types_engine::PayloadId,
     /// Whether the block is served by the Etna methods (V3/V4/V5) rather than V2.
     pub etna: bool,
+    /// The `blockValue` of the envelope the block was read from.
+    pub block_value: U256,
     pub payload: Value,
     pub root: B256,
     pub block: reth_primitives_traits::SealedBlock<reth_ethereum_primitives::Block>,
@@ -496,12 +498,13 @@ pub async fn build_on(
     let id = status.payload_id.unwrap();
     let root = attrs.payload_attributes.parent_beacon_block_root.unwrap();
     let timeout = Duration::from_secs(30);
-    let (payload, data) = if etna {
+    let (block_value, payload, data) = if etna {
         let envelope: ExecutionPayloadEnvelopeV5 =
             tokio::time::timeout(timeout, client.request("engine_getPayloadV5", rpc_params![id]))
                 .await??;
         let payload = serde_json::to_value(&envelope.execution_payload)?;
         (
+            envelope.block_value,
             payload,
             TaikoExecutionData::from_new_payload_v4(
                 envelope.execution_payload,
@@ -519,12 +522,12 @@ pub async fn build_on(
         payload["headerDifficulty"] = serde_json::to_value(envelope.block_value)?;
         payload["txHash"] = serde_json::to_value(B256::ZERO)?;
         payload["withdrawalsHash"] = serde_json::to_value(B256::ZERO)?;
-        (payload.clone(), serde_json::from_value(payload)?)
+        (envelope.block_value, payload.clone(), serde_json::from_value(payload)?)
     };
     let validator = alethia_reth_rpc::engine::validator::TaikoEngineValidator::new(spec);
     let block =
         <_ as PayloadValidator<TaikoEngineTypes>>::convert_payload_to_block(&validator, data)?;
-    Ok(Built { id, etna, payload, root, block, attrs })
+    Ok(Built { id, etna, block_value, payload, root, block, attrs })
 }
 
 pub async fn import(

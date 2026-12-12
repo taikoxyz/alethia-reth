@@ -77,8 +77,11 @@ The builder uses the attributes' `baseFeePerGas`; import checks the EIP-4396 val
 | Import a payload                    | `engine_newPayloadV2`                                        | `engine_newPayloadV4`                                        |
 
 V2 has no field for the Etna root, so it rejects Etna payloads and build attributes with `-38005`.
-V3, V4 and V5 take the standard Osaka types and serve Etna only, so they reject earlier targets with
-`-38005`. A head-only FCU works on either version for any head.
+V3, V4 and V5 serve Etna only, so they reject earlier targets with `-38005`. `newPayloadV4` and
+`getPayloadV5` use the standard Osaka types; FCUv3 attributes keep Taiko's `baseFeePerGas`,
+`blockMetadata` and `l1Origin` (see [FCU attributes](#fcu-attributes)). A head-only FCU works on
+either version for any head. On Unzen, `getPayloadV2.blockValue` carries the header difficulty (the
+block's zk gas), and the `newPayloadV2` payload returns it as `headerDifficulty`.
 `getPayload` checks the built block's own timestamp. An ID stays retrievable only while reth's
 payload store retains it, which is until another build succeeds.
 
@@ -96,7 +99,8 @@ withdrawals and the transaction-list hash. taiko-client-rs computes IDs with `pa
 
 An Etna import is `newPayloadV4(getPayloadV5.executionPayload, [], root, [])`, where `root` is the
 one sent with the FCU that returned the payload ID: the V5 envelope does not include it. Both side
-arrays must be empty. `getPayloadV5.blockValue` is the block's fees.
+arrays must be empty. `getPayloadV5.blockValue` is the beneficiary's revenue: the priority fees plus
+`baseFeePerGas × gasUsed`, since Etna pays it every base fee.
 
 ### Error contract
 

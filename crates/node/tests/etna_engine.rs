@@ -118,8 +118,11 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         let beneficiary = activation.block.beneficiary;
         let fee = gas * U256::from(activation.block.base_fee_per_gas.unwrap() + 7);
         assert_eq!(balance("pre", sender) - balance("post", sender), fee);
-        // Etna extraData[0] is 100, so the beneficiary also receives the whole base fee.
+        // Etna extraData[0] is 100, so the beneficiary also receives the whole base fee, and
+        // `blockValue` reports exactly that revenue. The block meters no zk gas.
         assert_eq!(balance("post", beneficiary) - balance("pre", beneficiary), fee);
+        assert_eq!(activation.block_value, fee);
+        assert_eq!(activation.block.difficulty, U256::ZERO);
         // A builds the alternative legacy branch, and both nodes reorg to it.
         fcu(&ca, genesis, genesis, None).await?;
         let alternative =

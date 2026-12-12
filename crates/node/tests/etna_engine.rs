@@ -84,7 +84,7 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         payload["blockHash"] = serde_json::to_value(wrong.header.hash_slow())?;
         let status = v4(payload).await?;
         assert!(status.status.is_invalid(), "{status:?}");
-        assert!(format!("{status:?}").contains("zk gas header difficulty mismatch"), "{status:?}");
+        assert!(format!("{status:?}").contains("difficulty after merge is not zero"), "{status:?}");
         // A Shasta-shaped extraData and the old 13-byte layout without a miss bitmap are INVALID.
         for extra_data in [
             Bytes::from_static(&[0; 7]),
@@ -140,7 +140,7 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         for client in [&ca, &cb] {
             canonicalize(client, genesis, &forward).await?;
         }
-        // An empty Etna block runs EIP-2935/4788 without gas or zk gas.
+        // An empty Etna block runs EIP-2935/4788 without gas.
         assert_eq!((forward.block.gas_used, forward.block.difficulty), (0, U256::ZERO));
         assert_eq!(forward.payload["headerDifficulty"], 0);
         let state = b.provider.latest()?;
@@ -314,8 +314,8 @@ fn first_staking_block_attributes() -> TaikoPayloadAttributes {
 }
 
 /// Every Etna block calls the staking mock with its own generation and miss bitmap, on the builder
-/// and on the importer. The call stays out of receipts, the logs bloom, gasUsed, zk gas and call
-/// traces, and leaves the system caller without nonce or balance.
+/// and on the importer. The call stays out of receipts, the logs bloom, gasUsed and call traces,
+/// and leaves the system caller without nonce or balance.
 #[test]
 fn etna_block_start_call_takes_its_arguments_from_each_block() -> eyre::Result<()> {
     run_live_test(async {
@@ -375,7 +375,7 @@ fn etna_block_start_call_takes_its_arguments_from_each_block() -> eyre::Result<(
             .await?;
         assert_eq!(traces.as_array().map(Vec::len), Some(1), "{traces}");
 
-        // An empty block still makes the call, with its own arguments and outside gas and zk gas.
+        // An empty block still makes the call, with its own arguments and outside gas.
         let block2 = build_on(
             &ca,
             spec.clone(),

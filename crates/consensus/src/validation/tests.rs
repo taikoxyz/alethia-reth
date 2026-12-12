@@ -583,6 +583,15 @@ fn etna_header_requires_full_base_fee_share() {
 }
 
 #[test]
+fn etna_header_rejects_nonzero_difficulty() {
+    let header = Header { difficulty: U256::from(1_u64), ..etna_header() };
+    let err = test_consensus(etna_chain_spec())
+        .validate_header(&SealedHeader::seal_slow(header))
+        .expect_err("an Etna header must carry zero difficulty");
+    assert!(matches!(err, ConsensusError::TheMergeDifficultyIsNotZero));
+}
+
+#[test]
 fn etna_rejects_a_block_that_commits_to_withdrawals() {
     let consensus = test_consensus(etna_chain_spec());
     let mut body = BlockBody { withdrawals: Some(Default::default()), ..Default::default() };

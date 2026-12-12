@@ -66,14 +66,14 @@ impl<I> ZkGasInspector<I> {
 
     /// Returns a reference to the active zk gas meter, if metering is enabled.
     ///
-    /// Returns `None` when the active spec has no zk gas schedule (pre-Unzen specs).
+    /// Returns `None` when the active spec has no zk gas schedule (every fork but Unzen).
     pub(crate) fn meter(&self) -> Option<&ZkGasMeter<'static>> {
         self.metering.as_ref().map(|state| &state.meter)
     }
 
     /// Returns a mutable reference to the active zk gas meter, if metering is enabled.
     ///
-    /// Returns `None` when the active spec has no zk gas schedule (pre-Unzen specs).
+    /// Returns `None` when the active spec has no zk gas schedule (every fork but Unzen).
     pub(crate) fn meter_mut(&mut self) -> Option<&mut ZkGasMeter<'static>> {
         self.metering.as_mut().map(|state| &mut state.meter)
     }

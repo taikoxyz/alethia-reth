@@ -450,11 +450,11 @@ fn convert_built_payload_to_execution_payload_envelope_v2(
     built_payload: EthBuiltPayload,
 ) -> ExecutionPayloadEnvelopeV2 {
     let block = built_payload.block();
-    let is_unzen_active = chain_spec.is_unzen_active(block.header().timestamp);
+    let commits_zk_gas = chain_spec.commits_zk_gas_to_difficulty(block.header().timestamp);
     let header_difficulty = block.header().difficulty;
     let mut envelope = ExecutionPayloadEnvelopeV2::from(built_payload);
 
-    if is_unzen_active {
+    if commits_zk_gas {
         // Consensus rule: Taiko Unzen round-trips the header difficulty through `blockValue` so
         // the RPC response can carry the hash-relevant field without introducing a new wire field.
         envelope.block_value = header_difficulty;

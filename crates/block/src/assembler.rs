@@ -103,8 +103,7 @@ where
 
 /// Returns an upper bound on the RLP length of every Etna header [`TaikoBlockAssembler`] can
 /// assemble on `parent` with `attributes`: the header [`TaikoBlockAssembler::assemble_block`]
-/// builds, with the post-execution fields at their longest (`gasUsed` at the gas limit, a
-/// `u64::MAX` zk gas difficulty). The two must change together.
+/// builds, with `gasUsed` at the gas limit and the zero difficulty. The two must change together.
 pub fn etna_header_length_bound(
     parent: &SealedHeader,
     attributes: &TaikoNextBlockEnvAttributes,
@@ -117,7 +116,7 @@ pub fn etna_header_length_bound(
         transactions_root: B256::ZERO,
         receipts_root: B256::ZERO,
         logs_bloom: Bloom::ZERO,
-        difficulty: U256::from(u64::MAX),
+        difficulty: U256::ZERO,
         number: parent.number + 1,
         gas_limit: attributes.gas_limit,
         gas_used: attributes.gas_limit,

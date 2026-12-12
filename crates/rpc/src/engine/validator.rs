@@ -240,7 +240,9 @@ where
         let expected_hash = execution_payload.block_hash;
         let is_unzen_active = self.chain_spec.is_unzen_active(execution_payload.timestamp);
 
-        if is_unzen_active && taiko_sidecar.header_difficulty.is_none() {
+        if self.chain_spec.commits_zk_gas_to_difficulty(execution_payload.timestamp) &&
+            taiko_sidecar.header_difficulty.is_none()
+        {
             return Err(NewPayloadError::other(
                 TaikoPayloadValidationError::MissingUnzenHeaderDifficulty,
             ));

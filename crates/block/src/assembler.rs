@@ -1,4 +1,5 @@
 //! Block assembler implementation for Taiko headers and block bodies.
+use alethia_reth_evm::{spec::TaikoSpecId, zk_gas::schedule::schedule_for};
 use alloy_consensus::{
     BlockBody, EMPTY_OMMER_ROOT_HASH, Header, TxReceipt, constants::EMPTY_WITHDRAWALS, proofs,
 };
@@ -8,6 +9,7 @@ use alloy_rlp::Encodable;
 use alloy_rpc_types_eth::Withdrawals;
 use reth_ethereum_primitives::{Block, Receipt, TransactionSigned};
 use reth_evm::{
+    EvmFactory,
     block::{BlockExecutionError, BlockExecutorFactory},
     execute::{BlockAssembler, BlockAssemblerInput},
 };
@@ -31,6 +33,7 @@ where
             Transaction = TransactionSigned,
             Receipt = Receipt,
         >,
+    F::EvmFactory: EvmFactory<Spec = TaikoSpecId>,
 {
     /// The block type produced by the assembler.
     type Block = Block;
@@ -62,10 +65,11 @@ where
         let withdrawals = Some(Withdrawals::default());
         let withdrawals_root = Some(EMPTY_WITHDRAWALS);
         let requests_hash = ctx.is_unzen_active.then_some(EMPTY_REQUESTS_HASH);
-        let difficulty = if ctx.is_unzen_active {
+        // Only a fork that meters zk gas (Unzen) commits it to the difficulty.
+        let difficulty = if schedule_for(evm_env.cfg_env.spec).is_some() {
             U256::from(ctx.finalized_block_zk_gas())
         } else {
-            block_env.difficulty()
+            U256::ZERO
         };
 
         let header = Header {

@@ -352,6 +352,25 @@ mod tests {
         }
         // The executor would run a lone well-formed blob transaction; only the type check fails it.
         assert_fails(&etna_block(&[blob]), "lone blob", "blob transaction");
+        // The prover helper writes a zero Etna difficulty whatever zk gas it is handed, and
+        // direct execution rejects any other.
+        let block = etna_block(&[valid.clone()]);
+        let outcome =
+            execute_derived_block(&config, &parent, &block, db_with_contracts(&accounts)).unwrap();
+        let filtered = assemble_filtered_block(
+            &config,
+            &parent,
+            &block,
+            outcome.committed_transactions,
+            &outcome.execution_result,
+            1,
+            B256::ZERO,
+        )
+        .unwrap();
+        assert_eq!(filtered.header().difficulty, U256::ZERO);
+        let (mut nonzero, senders) = block.split();
+        nonzero.header.difficulty = U256::from(1);
+        assert_fails(&RecoveredBlock::new_unhashed(nonzero, senders), "difficulty", "difficulty");
         let committed = execute_committed(&etna_block(&[valid])).expect("valid committed block");
         assert_eq!(committed.receipts.len(), 1);
     }

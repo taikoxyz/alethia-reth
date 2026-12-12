@@ -250,10 +250,7 @@ impl ConfigureEvm for TaikoEvmConfig {
             basefee_per_gas,
             extra_data: block.header().extra_data.clone(),
             is_unzen_active,
-            expected_difficulty: self
-                .chain_spec()
-                .commits_zk_gas_to_difficulty(block.header().timestamp)
-                .then_some(block.header().difficulty),
+            expected_difficulty: is_unzen_active.then_some(block.header().difficulty),
             finalized_block_zk_gas: Default::default(),
         })
     }

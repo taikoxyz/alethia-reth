@@ -381,7 +381,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn execute_provided_transactions_stops_on_zk_gas_error() {
+    fn execute_provided_transactions_stops_on_zk_gas_error_only_before_etna() {
         let chain_spec = Arc::new(unzen_chain_spec());
         let mut state = State::builder()
             .with_database(db_with_contracts(&[
@@ -416,6 +416,16 @@ pub(super) mod tests {
             ExecutionOutcome::Cancelled => panic!("selection should not cancel"),
         }
         assert_eq!(builder.executor.receipts().len(), 1);
+
+        // Etna meters no zk gas, so the same list runs to the end.
+        let mut builder = etna_builder(&[
+            (BENCH_SUCCESS_CALLER, 0),
+            (BENCH_LIMIT_CALLER, 0),
+            (BENCH_LATE_CALLER, 0),
+        ]);
+        execute_provided_transactions(&mut builder, &transactions, 0, None, &cancel)
+            .expect("an Etna build has no zk gas limit");
+        assert_eq!(builder.executor.receipts().len(), 3);
     }
 
     #[test]

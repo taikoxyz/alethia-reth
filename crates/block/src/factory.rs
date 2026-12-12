@@ -37,7 +37,8 @@ pub struct TaikoBlockExecutionCtx<'a> {
     pub basefee_per_gas: u64,
     /// Block extra data.
     pub extra_data: Bytes,
-    /// Whether Unzen-or-later zk gas rules are active for this block.
+    /// Whether Unzen-or-later header rules (zero blob gas, empty requests hash) apply to this
+    /// block.
     pub is_unzen_active: bool,
     /// Imported-header difficulty expected after recomputing finalized block zk gas.
     pub expected_difficulty: Option<U256>,

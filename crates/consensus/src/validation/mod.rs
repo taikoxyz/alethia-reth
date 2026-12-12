@@ -180,7 +180,9 @@ where
         }
 
         let is_unzen = self.chain_spec.is_unzen_active(header.timestamp());
-        if !is_unzen && !header.difficulty().is_zero() {
+        if !self.chain_spec.commits_zk_gas_to_difficulty(header.timestamp()) &&
+            !header.difficulty().is_zero()
+        {
             return Err(ConsensusError::TheMergeDifficultyIsNotZero);
         }
 

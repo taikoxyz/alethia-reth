@@ -40,7 +40,7 @@ use alethia_reth_block::{
         select_and_execute_pool_transactions, selection_state_seed,
     },
 };
-use alethia_reth_chainspec::{hardfork::TaikoHardforks, spec::TaikoChainSpec};
+use alethia_reth_chainspec::spec::TaikoChainSpec;
 use alethia_reth_db::model::{
     BatchToLastBlock, STORED_L1_HEAD_ORIGIN_KEY, StoredL1HeadOriginTable, StoredL1OriginTable,
 };
@@ -64,22 +64,14 @@ pub use types::{PreBuiltTxList, TxPoolContentParams, TxPoolContentWithMinTipPara
 const TX_POOL_ANCHOR_ZK_GAS_RESERVE: u64 = 2_000_000;
 
 /// Applies the anchor zk gas safety margin before tx-pool transaction simulation.
-///
-/// Keyed on the parent's fork, like the simulation itself: an Etna parent reserves nothing, and the
-/// first Etna block keeps a reserve that is then only conservative.
 fn reserve_anchor_zk_gas_for_tx_pool_selection<Evm, Spec, R>(
     executor: &mut TaikoBlockExecutor<'_, Evm, Spec, R>,
-    chain_spec: &TaikoChainSpec,
-    parent: &alloy_consensus::Header,
 ) -> Result<(), BlockExecutionError>
 where
     Evm: TaikoZkGasEvm,
     Spec: Clone,
     R: ReceiptBuilder,
 {
-    if chain_spec.is_etna_active(parent.timestamp()) {
-        return Ok(());
-    }
     executor.reserve_block_zk_gas(TX_POOL_ANCHOR_ZK_GAS_RESERVE)
 }
 
@@ -382,7 +374,6 @@ where
             .ok_or(EthApiError::HeaderNotFound(BlockId::Number(BlockNumberOrTag::Latest)))?;
         let sealed_parent = parent_block.seal();
         let parent = sealed_parent.sealed_header();
-        let chain_spec = self.evm_config.block_executor_factory().spec();
 
         let state_provider = self.provider.state_by_block_hash(parent.hash()).map_err(|_| {
             EthApiError::EvmCustom("Failed to initialize EVM state provider".to_string())
@@ -414,12 +405,8 @@ where
             EthApiError::EvmCustom("failed to create block builder from EVM config".to_string())
         })?;
 
-        reserve_anchor_zk_gas_for_tx_pool_selection(
-            builder.executor_mut(),
-            chain_spec.as_ref(),
-            parent,
-        )
-        .map_err(|err| EthApiError::Internal(err.into()))?;
+        reserve_anchor_zk_gas_for_tx_pool_selection(builder.executor_mut())
+            .map_err(|err| EthApiError::Internal(err.into()))?;
 
         info!(target: "taiko_rpc_payload_builder", ?base_fee, ?block_max_gas_limit, ?max_bytes_per_tx_list, ?locals, ?max_transactions_lists, "Building prebuilt transaction lists from the pool");
 

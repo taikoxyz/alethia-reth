@@ -160,9 +160,6 @@ impl TaikoEngineValidator {
             Some(osaka.parent_beacon_block_root),
         )
         .map_err(NewPayloadError::other)?;
-        if sidecar.header_difficulty.is_none() {
-            return Err(invalid("missing header difficulty"));
-        }
         let transactions = payload
             .execution_payload
             .transactions
@@ -240,7 +237,9 @@ where
         let expected_hash = execution_payload.block_hash;
         let is_unzen_active = self.chain_spec.is_unzen_active(execution_payload.timestamp);
 
-        if is_unzen_active && taiko_sidecar.header_difficulty.is_none() {
+        if self.chain_spec.commits_zk_gas_to_difficulty(execution_payload.timestamp) &&
+            taiko_sidecar.header_difficulty.is_none()
+        {
             return Err(NewPayloadError::other(
                 TaikoPayloadValidationError::MissingUnzenHeaderDifficulty,
             ));
@@ -262,11 +261,6 @@ where
                 excess_blob_gas: osaka.excess_blob_gas,
             };
             let mut block = v3.try_into_block()?;
-            block.header.difficulty = taiko_sidecar.header_difficulty.ok_or_else(|| {
-                NewPayloadError::other(TaikoPayloadValidationError::InvalidEtnaPayload(
-                    "missing header difficulty",
-                ))
-            })?;
             block.header.parent_beacon_block_root = Some(osaka.parent_beacon_block_root);
             block.header.requests_hash = Some(EMPTY_REQUESTS_HASH);
             if block.body.transactions.iter().any(|tx| !is_allowed_tx_type(tx)) {
@@ -302,11 +296,10 @@ where
 
         // Ensure the hash included in the payload matches the block hash
         if expected_hash != sealed_block.hash() {
-            return Err(PayloadError::BlockHash {
+            return Err(NewPayloadError::Eth(PayloadError::BlockHash {
                 execution: sealed_block.hash(),
                 consensus: expected_hash,
-            })
-            .map_err(|e| NewPayloadError::Other(e.into()));
+            }));
         }
 
         Ok(sealed_block)
@@ -367,9 +360,11 @@ where
                 return Err(EngineObjectValidationError::UnsupportedFork);
             }
         } else {
-            // The standard rules pair each version with its forks. Taiko activates Cancun, Prague
-            // and Osaka at Unzen, so earlier targets get -38005. `PayloadOrAttributes` is not
-            // `Copy`, so the check gets its own borrowed view.
+            // V3 and later serve Etna only, under the standard rules for each version.
+            // `PayloadOrAttributes` is not `Copy`, so the check gets its own borrowed view.
+            if !self.chain_spec.is_etna_active(payload_or_attrs.timestamp()) {
+                return Err(EngineObjectValidationError::UnsupportedFork);
+            }
             let standard = match &payload_or_attrs {
                 PayloadOrAttributes::ExecutionPayload(payload) => {
                     PayloadOrAttributes::from_execution_payload(*payload)
@@ -474,8 +469,8 @@ mod tests {
         TaikoEngineValidator::new(Arc::new(spec))
     }
 
-    fn etna_data(difficulty: U256) -> TaikoExecutionData {
-        let old = sample_unzen_execution_data(difficulty, Some(difficulty), Some(B256::ZERO));
+    fn etna_data() -> TaikoExecutionData {
+        let old = sample_unzen_execution_data(U256::ZERO, Some(U256::ZERO), Some(B256::ZERO));
         let mut block = convert_payload(old).unwrap().into_block();
         block.header.timestamp = 100;
         block.header.parent_beacon_block_root = Some(B256::with_last_byte(42));
@@ -548,28 +543,27 @@ mod tests {
 
     #[test]
     fn etna_invalid_sidecar_mutations_fail_rpc_and_direct_tree_validation() {
-        for case in 0..10 {
-            let mut data = etna_data(U256::ZERO);
+        for case in 0..9 {
+            let mut data = etna_data();
             match case {
                 0 => data.taiko_sidecar.osaka = None,
                 1 => {
                     data.taiko_sidecar.osaka.as_mut().unwrap().parent_beacon_block_root = B256::ZERO
                 }
-                2 => data.taiko_sidecar.header_difficulty = None,
-                3 => data.execution_payload.transactions = None,
-                4 => {
+                2 => data.execution_payload.transactions = None,
+                3 => {
                     data.taiko_sidecar.osaka.as_mut().unwrap().withdrawals.push(Default::default())
                 }
-                5 => data.taiko_sidecar.osaka.as_mut().unwrap().blob_gas_used = 1,
-                6 => data.taiko_sidecar.osaka.as_mut().unwrap().excess_blob_gas = 1,
-                7 => data
+                4 => data.taiko_sidecar.osaka.as_mut().unwrap().blob_gas_used = 1,
+                5 => data.taiko_sidecar.osaka.as_mut().unwrap().excess_blob_gas = 1,
+                6 => data
                     .taiko_sidecar
                     .osaka
                     .as_mut()
                     .unwrap()
                     .expected_blob_versioned_hashes
                     .push(B256::with_last_byte(1)),
-                8 => data
+                7 => data
                     .taiko_sidecar
                     .osaka
                     .as_mut()
@@ -581,24 +575,24 @@ mod tests {
             assert!(version_etna(&data).is_err(), "RPC accepted case {case}");
             assert!(convert_etna(data).is_err(), "direct tree accepted case {case}");
         }
-        let mut data = etna_data(U256::ZERO);
+        let mut data = etna_data();
         data.taiko_sidecar.withdrawals_hash = Some(B256::with_last_byte(1));
         assert!(version_etna(&data).is_err());
         assert!(convert_etna(data).is_err());
     }
 
     #[test]
-    fn etna_original_hash_is_checked_after_restoring_root_and_difficulty() {
-        let mut data = etna_data(U256::from(91));
+    fn etna_original_hash_is_checked_after_restoring_the_root() {
+        let mut data = etna_data();
         data.execution_payload.block_hash = B256::with_last_byte(1);
-        assert!(convert_etna(data).unwrap_err().to_string().contains("block hash"));
-        let mut data = etna_data(U256::from(91));
-        data.taiko_sidecar.header_difficulty = Some(U256::from(92));
-        assert!(convert_etna(data).is_err());
-        // A self-consistent declared difficulty survives conversion unchanged. Actual zk-gas
-        // equality belongs to the shared executor's post-execution validation, not this layer.
-        let data = etna_data(U256::from(92));
-        assert_eq!(convert_etna(data).unwrap().difficulty, U256::from(92));
+        assert!(convert_etna(data).unwrap_err().is_block_hash_mismatch());
+        // The block is rebuilt with zero difficulty, whatever the sidecar declares, so a hash
+        // committing to another difficulty fails.
+        let mut block = convert_etna(etna_data()).unwrap().into_block();
+        block.header.difficulty = U256::from(92);
+        let data = TaikoEngineTypes::block_to_payload(block.seal_slow(), None);
+        assert_eq!(data.taiko_sidecar.header_difficulty, Some(U256::from(92)));
+        assert!(convert_etna(data).unwrap_err().is_block_hash_mismatch());
     }
 
     #[test]
@@ -608,7 +602,7 @@ mod tests {
             alloy_consensus::TxEip4844::default().into(),
             alloy_primitives::Signature::new(U256::from(1), U256::from(2), false),
         );
-        let mut block = convert_etna(etna_data(U256::ZERO)).unwrap().into_block();
+        let mut block = convert_etna(etna_data()).unwrap().into_block();
         block.body.transactions.push(tx.clone());
         block.header.transactions_root =
             alloy_consensus::proofs::calculate_transaction_root(&block.body.transactions);
@@ -731,7 +725,7 @@ mod tests {
         // block access list into validation instead of silently dropping it.
         let bal = Bytes::from_static(&[0xc0]);
         // An Unzen block carries withdrawals and a zero root, so its BAL-free payload is a valid
-        // `newPayloadV4` input.
+        // `newPayloadV2` input.
         let block = convert_payload(sample_unzen_execution_data(
             U256::ZERO,
             Some(U256::ZERO),

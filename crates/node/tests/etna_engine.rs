@@ -77,14 +77,6 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
                 rpc_params![payload, Vec::<B256>::new(), activation.root, Vec::<Bytes>::new()],
             )
         };
-        let mut wrong = activation.block.clone().into_block();
-        wrong.header.difficulty += U256::from(1);
-        let mut payload = activation.payload.clone();
-        payload["headerDifficulty"] = u64::try_from(wrong.header.difficulty)?.into();
-        payload["blockHash"] = serde_json::to_value(wrong.header.hash_slow())?;
-        let status = v4(payload).await?;
-        assert!(status.status.is_invalid(), "{status:?}");
-        assert!(format!("{status:?}").contains("zk gas header difficulty mismatch"), "{status:?}");
         // A Shasta-shaped extraData and the old 13-byte layout without a miss bitmap are INVALID.
         for extra_data in [
             Bytes::from_static(&[0; 7]),
@@ -126,8 +118,11 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         let beneficiary = activation.block.beneficiary;
         let fee = gas * U256::from(activation.block.base_fee_per_gas.unwrap() + 7);
         assert_eq!(balance("pre", sender) - balance("post", sender), fee);
-        // Etna extraData[0] is 100, so the beneficiary also receives the whole base fee.
+        // Etna extraData[0] is 100, so the beneficiary also receives the whole base fee, and
+        // `blockValue` reports exactly that revenue. The block meters no zk gas.
         assert_eq!(balance("post", beneficiary) - balance("pre", beneficiary), fee);
+        assert_eq!(activation.block_value, fee);
+        assert_eq!(activation.block.difficulty, U256::ZERO);
         // A builds the alternative legacy branch, and both nodes reorg to it.
         fcu(&ca, genesis, genesis, None).await?;
         let alternative =
@@ -140,9 +135,8 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         for client in [&ca, &cb] {
             canonicalize(client, genesis, &forward).await?;
         }
-        // An empty Etna block runs EIP-2935/4788 without gas or zk gas.
+        // An empty Etna block runs EIP-2935/4788 without gas.
         assert_eq!((forward.block.gas_used, forward.block.difficulty), (0, U256::ZERO));
-        assert_eq!(forward.payload["headerDifficulty"], 0);
         let state = b.provider.latest()?;
         assert_eq!(
             state
@@ -314,8 +308,8 @@ fn first_staking_block_attributes() -> TaikoPayloadAttributes {
 }
 
 /// Every Etna block calls the staking mock with its own generation and miss bitmap, on the builder
-/// and on the importer. The call stays out of receipts, the logs bloom, gasUsed, zk gas and call
-/// traces, and leaves the system caller without nonce or balance.
+/// and on the importer. The call stays out of receipts, the logs bloom, gasUsed and call traces,
+/// and leaves the system caller without nonce or balance.
 #[test]
 fn etna_block_start_call_takes_its_arguments_from_each_block() -> eyre::Result<()> {
     run_live_test(async {
@@ -375,7 +369,7 @@ fn etna_block_start_call_takes_its_arguments_from_each_block() -> eyre::Result<(
             .await?;
         assert_eq!(traces.as_array().map(Vec::len), Some(1), "{traces}");
 
-        // An empty block still makes the call, with its own arguments and outside gas and zk gas.
+        // An empty block still makes the call, with its own arguments and outside gas.
         let block2 = build_on(
             &ca,
             spec.clone(),
@@ -477,14 +471,11 @@ fn failed_and_singleton_block_start_calls_keep_blocks_valid() -> eyre::Result<()
 }
 
 /// The first Etna block takes EIP-4396's 4 s target although its parent and grandparent are Unzen
-/// blocks, while the last Unzen block keeps 2 s, and `engine_newPayloadV4` rejects the other
+/// blocks, while the last Unzen block keeps 2 s, and `engine_newPayload` rejects the other
 /// target's result for each, as the spec's base-fee vectors for a switching chain require.
 #[test]
 fn first_etna_block_base_fee_uses_the_etna_target_at_import() -> eyre::Result<()> {
     run_live_test(async {
-        use alloy_primitives::Bytes;
-        use alloy_rpc_types_engine::PayloadStatus;
-        use jsonrpsee::{core::client::ClientT, rpc_params};
         let spec = fixture_chain_spec();
         let genesis = spec.genesis_hash();
         let node = launch_test_node(spec.clone()).await?;
@@ -514,12 +505,7 @@ fn first_etna_block_base_fee_uses_the_etna_target_at_import() -> eyre::Result<()
                 let mut payload = built.payload.clone();
                 payload["baseFeePerGas"] = format!("{other:#x}").into();
                 payload["blockHash"] = serde_json::to_value(header.hash_slow())?;
-                let status: PayloadStatus = client
-                    .request(
-                        "engine_newPayloadV4",
-                        rpc_params![payload, Vec::<B256>::new(), built.root, Vec::<Bytes>::new()],
-                    )
-                    .await?;
+                let status = new_payload(&client, &built, &payload).await?;
                 assert!(status.status.is_invalid(), "block at {timestamp}: {status:?}");
                 assert!(
                     format!("{status:?}").contains(&format!("got {other}, expected {base_fee}")),

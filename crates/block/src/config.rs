@@ -333,7 +333,10 @@ impl ConfigureEngineEvm<TaikoExecutionData> for TaikoEvmConfig {
         // execution must validate it against the sidecar value the same way block re-execution
         // does. Requiring the sidecar value keeps `engine_newPayload` fail-closed instead of
         // silently skipping the check.
-        let expected_difficulty = if is_unzen_active {
+        let expected_difficulty = if self
+            .chain_spec()
+            .commits_zk_gas_to_difficulty(payload.timestamp())
+        {
             Some(payload.taiko_sidecar.header_difficulty.ok_or_else(|| {
                 AnyError::new(MissingUnzenHeaderDifficulty { block_number: payload.block_number() })
             })?)
@@ -647,13 +650,20 @@ mod tests {
         }
 
         #[test]
-        fn pre_unzen_payload_ctx_has_no_expected_difficulty() {
-            let config = config_with_unzen_at(100);
-            let payload = sample_payload(Some(U256::from(42_u64)));
+        fn payload_ctx_expects_no_difficulty_outside_unzen() {
+            let mut spec = (*TAIKO_DEVNET).as_ref().clone();
+            spec.inner.hardforks.insert(TaikoHardfork::Unzen, ForkCondition::Timestamp(50));
+            spec.inner.hardforks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(100));
+            let config = TaikoEvmConfig::new(Arc::new(spec));
+            // An Etna payload carries no sidecar difficulty.
+            for (timestamp, header_difficulty) in [(49, Some(U256::from(42_u64))), (100, None)] {
+                let mut payload = sample_payload(header_difficulty);
+                payload.execution_payload.timestamp = timestamp;
 
-            let ctx = config.context_for_payload(&payload).expect("payload ctx should build");
+                let ctx = config.context_for_payload(&payload).expect("payload ctx should build");
 
-            assert_eq!(ctx.expected_difficulty, None);
+                assert_eq!(ctx.expected_difficulty, None, "timestamp {timestamp}");
+            }
         }
     }
 }

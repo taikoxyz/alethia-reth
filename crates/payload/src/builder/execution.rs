@@ -73,10 +73,9 @@ pub(super) struct PoolExecutionContext<'a> {
 ///
 /// Preserves legacy mode: validation errors are skipped, fatal errors abort
 /// the build, and cancellation short-circuits the loop.
-/// At Etna a transaction longer than the remaining `tx_bytes_budget` is skipped, and a zk gas
-/// overflow leaves its transaction out instead of ending the list.
+/// At Etna a transaction longer than the remaining `tx_bytes_budget` is skipped.
 pub(super) fn execute_provided_transactions(
-    builder: &mut impl BlockBuilder<Primitives = EthPrimitives, Executor: TxSelectionExecutor>,
+    builder: &mut impl BlockBuilder<Primitives = EthPrimitives>,
     transactions: &[Recovered<EthTransactionSigned>],
     base_fee: u64,
     tx_bytes_budget: Option<u64>,
@@ -105,17 +104,12 @@ pub(super) fn execute_provided_transactions(
         let gas_used = match builder.execute_transaction(recovered_tx) {
             Ok(gas_output) => gas_output.tx_gas_used(),
             Err(err) if is_zk_gas_limit_exceeded(&err) => {
-                if tx_bytes_budget.is_none() {
-                    debug!(
-                        target: "payload_builder",
-                        ?tx,
-                        "stopping legacy-mode payload after zk gas exhaustion"
-                    );
-                    break;
-                }
-                builder.executor_mut().clear_zk_gas_exhaustion();
-                trace!(target: "payload_builder", ?tx, "leaving out a transaction that overflowed the Etna zk gas budget");
-                continue;
+                debug!(
+                    target: "payload_builder",
+                    ?tx,
+                    "stopping legacy-mode payload after zk gas exhaustion"
+                );
+                break;
             }
             Err(BlockExecutionError::Validation(
                 BlockValidationError::InvalidTx { .. } |
@@ -387,7 +381,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn execute_provided_transactions_stops_on_zk_gas_error() {
+    fn execute_provided_transactions_stops_on_zk_gas_error_only_before_etna() {
         let chain_spec = Arc::new(unzen_chain_spec());
         let mut state = State::builder()
             .with_database(db_with_contracts(&[
@@ -422,35 +416,16 @@ pub(super) mod tests {
             ExecutionOutcome::Cancelled => panic!("selection should not cancel"),
         }
         assert_eq!(builder.executor.receipts().len(), 1);
-    }
 
-    #[test]
-    fn etna_given_list_leaves_out_a_zk_gas_overflow_and_runs_the_rest() {
+        // Etna meters no zk gas, so the same list runs to the end.
         let mut builder = etna_builder(&[
             (BENCH_SUCCESS_CALLER, 0),
             (BENCH_LIMIT_CALLER, 0),
             (BENCH_LATE_CALLER, 0),
         ]);
-        let transactions = [
-            recovered_tx(BENCH_SUCCESS_CALLER, BENCH_SUCCESS_TARGET, 0, 1),
-            recovered_tx(BENCH_LIMIT_CALLER, BENCH_LIMIT_TARGET, 0, 1),
-            recovered_tx(BENCH_LATE_CALLER, BENCH_SUCCESS_TARGET, 0, 1),
-        ];
-
-        let outcome = execute_provided_transactions(
-            &mut builder,
-            &transactions,
-            0,
-            Some(100_000),
-            &CancelOnDrop::default(),
-        )
-        .expect("an Etna zk gas overflow should be left out, not fail the build");
-
-        assert!(matches!(outcome, ExecutionOutcome::Completed(fees) if fees > U256::ZERO));
-        // Unlike the pre-Etna list above, the transaction after the overflow still executes.
-        assert_eq!(builder.executor.receipts().len(), 2);
-        assert_eq!(nonce_of(&mut builder, BENCH_LIMIT_CALLER), 0);
-        assert_eq!(nonce_of(&mut builder, BENCH_LATE_CALLER), 1);
+        execute_provided_transactions(&mut builder, &transactions, 0, None, &cancel)
+            .expect("an Etna build has no zk gas limit");
+        assert_eq!(builder.executor.receipts().len(), 3);
     }
 
     #[test]
@@ -749,29 +724,20 @@ pub(super) mod tests {
             assert_eq!(nonce_of(&mut builder, funded), 1);
         }
 
-        // A transaction-level failure (a nonce gap) and a zk overflow each leave the singleton
-        // build empty and complete.
-        let cases = [
-            ("nonce ahead of the account", recovered_tx(funded, BENCH_SUCCESS_TARGET, 1, 1)),
-            ("zk overflow", recovered_tx(funded, BENCH_LIMIT_TARGET, 0, 1)),
-        ];
-        for (case, tx) in cases {
-            let mut builder = etna_builder(&[(funded, 0)]);
-            let outcome = execute_provided_transactions(
-                &mut builder,
-                std::slice::from_ref(&tx),
-                0,
-                None,
-                &CancelOnDrop::default(),
-            )
-            .unwrap_or_else(|err| panic!("{case}: the build errored: {err}"));
-            assert!(
-                matches!(outcome, ExecutionOutcome::Completed(fees) if fees == U256::ZERO),
-                "{case}"
-            );
-            assert!(builder.executor.receipts().is_empty(), "{case}: left a receipt");
-            assert_eq!(nonce_of(&mut builder, funded), 0, "{case}: left state behind");
-        }
+        // A transaction-level failure (a nonce gap) leaves the singleton build empty and complete.
+        let nonce_gap = recovered_tx(funded, BENCH_SUCCESS_TARGET, 1, 1);
+        let mut builder = etna_builder(&[(funded, 0)]);
+        let outcome = execute_provided_transactions(
+            &mut builder,
+            std::slice::from_ref(&nonce_gap),
+            0,
+            None,
+            &CancelOnDrop::default(),
+        )
+        .expect("a transaction-level failure must not error the build");
+        assert!(matches!(outcome, ExecutionOutcome::Completed(fees) if fees == U256::ZERO));
+        assert!(builder.executor.receipts().is_empty());
+        assert_eq!(nonce_of(&mut builder, funded), 0);
     }
 
     #[test]
@@ -838,53 +804,5 @@ pub(super) mod tests {
         assert!(a_gas > c_gas, "{a_gas} {c_gas}");
         assert_eq!(total_fees, U256::from(a_gas + c_gas));
         assert_eq!(nonce_of(&mut builder, b_caller), 0);
-    }
-
-    #[test]
-    fn etna_pool_keeps_selecting_other_senders_after_a_zk_gas_overflow() {
-        let [l_caller, s_caller] = [0x60, 0x61].map(Address::with_last_byte);
-        // `l` pays the higher tip, so selection tries it first.
-        let l = recovered_tx(l_caller, BENCH_LIMIT_TARGET, 0, 20);
-        let s = recovered_tx(s_caller, BENCH_SUCCESS_TARGET, 0, 10);
-        let l_hash = *l.tx_hash();
-        let pool = testing_pool();
-        let rt = tokio::runtime::Builder::new_current_thread().build().expect("test runtime");
-        for tx in [l, s] {
-            rt.block_on(pool.add_consensus_transaction(tx, TransactionOrigin::External))
-                .expect("test tx should enter the pool");
-        }
-        let block_state_seed = B256::repeat_byte(0x66);
-        let overflows = ZkOverflowMemory::default();
-        let mut builder = etna_builder(&[(l_caller, 0), (s_caller, 0)]);
-
-        let outcome = execute_pool_transactions(
-            &mut builder,
-            &pool,
-            &test_client(etna_chain_spec()),
-            &PoolExecutionContext {
-                anchor_tx: None,
-                parent_header: &RethHeader::default(),
-                block_state_seed,
-                block_timestamp: 1,
-                payload_id: "etna-build".to_string(),
-                base_fee: 0,
-                gas_limit: 30_000_000,
-                zk_overflows: &overflows,
-                tx_bytes_budget: Some(100_000),
-            },
-            &CancelOnDrop::default(),
-        )
-        .expect("the Etna build should complete");
-        let ExecutionOutcome::Completed(total_fees) = outcome else {
-            panic!("the Etna build should not cancel")
-        };
-
-        // `l` overflowed and was left out; `s`, from another sender, was still selected.
-        let receipts = builder.executor.receipts().to_vec();
-        assert_eq!(receipts.len(), 1);
-        assert_eq!(total_fees, U256::from(10 * receipts[0].cumulative_gas_used));
-        assert_eq!(nonce_of(&mut builder, l_caller), 0);
-        assert_eq!(nonce_of(&mut builder, s_caller), 1);
-        assert_eq!(overflows.state(&l_hash), Some(block_state_seed));
     }
 }

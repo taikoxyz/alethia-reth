@@ -63,10 +63,9 @@ fn attributes_from_derived_block(
 
 /// Executes a candidate derived block in prover mode.
 ///
-/// Invalid non-anchor transactions are dropped. Before Etna zk gas exhaustion stops the list; at
-/// Etna the overflowing transaction is left out and the rest still runs. This does not validate a
-/// committed Etna block, whose transactions all execute unfiltered: use reth's `Executor::execute`
-/// for that.
+/// Invalid non-anchor transactions are dropped and zk gas exhaustion stops the list. This does not
+/// validate a committed Etna block, whose transactions all execute unfiltered: use reth's
+/// `Executor::execute` for that.
 pub fn execute_derived_block<DB>(
     evm_config: &TaikoEvmConfig,
     parent_header: &SealedHeader,
@@ -242,10 +241,7 @@ mod tests {
 
     #[test]
     fn etna_candidate_lists_filter_but_committed_blocks_fail_closed() {
-        use crate::{
-            executor::is_zk_gas_limit_exceeded,
-            testutil::{BENCH_LIMIT_TARGET, etna_chain_spec, recovered_tx_with_chain_id},
-        };
+        use crate::testutil::etna_chain_spec;
         use alloy_consensus::TxEip4844;
         use reth_evm::{block::BlockExecutor, execute::Executor};
         let config = TaikoEvmConfig::new(Arc::new(etna_chain_spec()));
@@ -271,7 +267,6 @@ mod tests {
             .into(),
             TEST_CALLER,
         );
-        let exhausted = recovered_tx_with_chain_id(TEST_CALLER, BENCH_LIMIT_TARGET, 0, 1, chain_id);
         let etna_block = |txs: &[Recovered<TransactionSigned>]| {
             RecoveredBlock::new_unhashed(
                 Block {
@@ -301,8 +296,7 @@ mod tests {
         let accounts = [(TEST_CALLER, 0), (Address::ZERO, 0)];
         let execute_committed = |block: &RecoveredBlock<Block>| {
             let mut state = State::builder().with_database(db_with_contracts(&accounts)).build();
-            let mut ctx = config.context_for_block(block.sealed_block()).unwrap();
-            ctx.expected_difficulty = None;
+            let ctx = config.context_for_block(block.sealed_block()).unwrap();
             let evm = config.evm_with_env(&mut state, config.evm_env(block.header()).unwrap());
             TaikoBlockExecutor::new(
                 evm,
@@ -318,12 +312,7 @@ mod tests {
                 [("execute_block", execute_committed(block).err()), ("execute", via_executor.err())]
             {
                 let error = result.unwrap_or_else(|| panic!("{path} {name} must fail closed"));
-                let matched = if expected == "zk" {
-                    is_zk_gas_limit_exceeded(&error)
-                } else {
-                    error.to_string().contains(expected)
-                };
-                assert!(matched, "{path} {name}: {error}");
+                assert!(error.to_string().contains(expected), "{path} {name}: {error}");
             }
         };
         // Every failing first transaction is left out and the valid one still runs.
@@ -332,7 +321,6 @@ mod tests {
             ("nonce", invalid_nonce, "nonce"),
             ("signature", invalid_signature, "no recoverable signer"),
             ("type", blob.clone(), "blob transaction"),
-            ("zk", exhausted, "zk"),
         ] {
             let block = etna_block(&[first, valid.clone()]);
             let outcome = execute_derived_block(
@@ -364,6 +352,25 @@ mod tests {
         }
         // The executor would run a lone well-formed blob transaction; only the type check fails it.
         assert_fails(&etna_block(&[blob]), "lone blob", "blob transaction");
+        // The prover helper writes a zero Etna difficulty whatever zk gas it is handed, and
+        // direct execution rejects any other.
+        let block = etna_block(&[valid.clone()]);
+        let outcome =
+            execute_derived_block(&config, &parent, &block, db_with_contracts(&accounts)).unwrap();
+        let filtered = assemble_filtered_block(
+            &config,
+            &parent,
+            &block,
+            outcome.committed_transactions,
+            &outcome.execution_result,
+            1,
+            B256::ZERO,
+        )
+        .unwrap();
+        assert_eq!(filtered.header().difficulty, U256::ZERO);
+        let (mut nonzero, senders) = block.split();
+        nonzero.header.difficulty = U256::from(1);
+        assert_fails(&RecoveredBlock::new_unhashed(nonzero, senders), "difficulty", "difficulty");
         let committed = execute_committed(&etna_block(&[valid])).expect("valid committed block");
         assert_eq!(committed.receipts.len(), 1);
     }

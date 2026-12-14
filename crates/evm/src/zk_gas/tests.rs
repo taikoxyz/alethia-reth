@@ -45,6 +45,7 @@ fn unzen_schedule_is_selected_only_for_unzen() {
         &UNZEN_ZK_GAS_SCHEDULE
     ));
     assert!(schedule_for(TaikoSpecId::SHASTA).is_none());
+    assert!(schedule_for(TaikoSpecId::ETNA).is_none());
 }
 
 #[test]
@@ -918,41 +919,6 @@ spawn_limit_test!(delegatecall_limit_rejection_prevents_child_dispatch, SpawnFam
 spawn_limit_test!(staticcall_limit_rejection_prevents_child_dispatch, SpawnFamily::StaticCall);
 spawn_limit_test!(create_limit_rejection_prevents_child_dispatch, SpawnFamily::Create);
 spawn_limit_test!(create2_limit_rejection_prevents_child_dispatch, SpawnFamily::Create2);
-
-#[test]
-fn etna_standalone_simulation_counts_intrinsic_against_the_limit() {
-    // Hashing 38,361 words costs about 99.8M zk gas, so only the intrinsic charge exceeds 100M.
-    // Unzen keeps its RPC accounting.
-    let code = Bytecode::new_raw(Bytes::from(vec![
-        opcode::PUSH3,
-        0x12,
-        0xbb,
-        0x20,
-        opcode::PUSH0,
-        opcode::KECCAK256,
-        opcode::STOP,
-    ]));
-    for spec in [TaikoSpecId::UNZEN, TaikoSpecId::ETNA] {
-        for inspected in [false, true] {
-            let mut evm = if inspected {
-                TaikoEvmFactory.create_evm_with_inspector(
-                    db_with_contract(code.clone()),
-                    evm_env(spec),
-                    NoOpInspector {},
-                )
-            } else {
-                TaikoEvmFactory.create_evm(db_with_contract(code.clone()), evm_env(spec))
-            };
-            let result = evm.transact(tx_env(4_000_000));
-            if spec == TaikoSpecId::ETNA {
-                let error = result.expect_err("the intrinsic charge exceeds the Etna budget");
-                assert!(error.to_string().contains(ZK_GAS_LIMIT_ERR), "{error}");
-            } else {
-                assert!(result.expect("Unzen simulation succeeds").result.is_success());
-            }
-        }
-    }
-}
 
 #[test]
 fn transact_meters_each_run_from_zero_on_a_reused_evm() {

@@ -3,17 +3,18 @@
 This guide defines alethia-reth's side of the anchorless `Etna` fork: the block rules the execution
 layer enforces and the Engine API wire contract drivers use. Every built-in network leaves Etna
 unscheduled (`ForkCondition::Never`). The rules follow taiko-mono's
-[Etna `SPEC.md`](https://github.com/taikoxyz/taiko-mono/blob/e740a4f64ca7d30d7119142cc520184440537470/packages/protocol/docs/etna/SPEC.md)
+[Etna `SPEC.md`](https://github.com/taikoxyz/taiko-mono/blob/b796a6ecdf7b70b7cdc2f36bc00925af59bef912/packages/protocol/docs/etna/SPEC.md)
 and
-[`ANCHORLESS.md`](https://github.com/taikoxyz/taiko-mono/blob/e740a4f64ca7d30d7119142cc520184440537470/packages/protocol/docs/etna/ANCHORLESS.md)
-at `e740a4f64`.
+[`ANCHORLESS.md`](https://github.com/taikoxyz/taiko-mono/blob/b796a6ecdf7b70b7cdc2f36bc00925af59bef912/packages/protocol/docs/etna/ANCHORLESS.md)
+at `b796a6ec`.
 
 ## Block rules
 
-Etna keeps Osaka execution, the Unzen zk-gas schedule, fee sharing, EIP-4396 base fees and strict
-post-Shasta timestamp ordering. It removes the anchor transaction: no transaction position is
-reserved, golden-touch transactions are ordinary, and a block may be empty. EIP-2935 and EIP-4788
-run in every block. Imports execute the complete committed body.
+Etna keeps Osaka execution, fee sharing, EIP-4396 base fees and strict post-Shasta timestamp
+ordering. It meters no zk gas: the EVM gas limit alone bounds a block. It removes the anchor
+transaction: no transaction position is reserved, golden-touch transactions are ordinary, and a
+block may be empty. EIP-2935 and EIP-4788 run in every block. Imports execute the complete committed
+body.
 
 ### Header commitments
 
@@ -24,7 +25,7 @@ run in every block. Imports execute the complete committed body.
 | `withdrawalsRoot`              | The empty withdrawals root; the body carries no withdrawals.                        |
 | `blobGasUsed`, `excessBlobGas` | `0`.                                                                                |
 | `requestsHash`                 | `sha256("")`.                                                                       |
-| `difficulty`                   | The block's zk gas (`0` for an empty block).                                        |
+| `difficulty`                   | `0`.                                                                                |
 
 Offsets are zero-based: byte 0 is `basefeeSharingPctg`, bytes 1–6 `generation`, bytes 7–12
 `anchorBlockNumber` and bytes 13–28 `missBitmap`. Integers are big-endian; in `missBitmap` seat s is
@@ -48,8 +49,7 @@ transaction.
 - A revert or exceptional halt discards the call's state and keeps the block valid. A call to an
   address without code succeeds and runs no code. A node storage fault during the call is an
   internal error, never a payload status.
-- The call is outside `gasUsed`, `difficulty`, receipts and `logsBloom`. Its reads enter the
-  execution witness.
+- The call is outside `gasUsed`, receipts and `logsBloom`. Its reads enter the execution witness.
 
 | Chain id                                  | `EtnaStaking` proxy address                                                       |
 | ----------------------------------------- | --------------------------------------------------------------------------------- |
@@ -67,67 +67,52 @@ Etna targets carry no 1,000,000-gas anchor reserve in `blockMetadata.gasLimit` o
 the child block's: 4 seconds for every Etna block, the first included, and 2 seconds before Etna.
 The builder uses the attributes' `baseFeePerGas`; import checks the EIP-4396 value.
 
-`eth_call` and `eth_estimateGas` on an Etna block charge the 243,000 intrinsic zk gas against the
-full block budget and answer `Revm error: zk gas limit exceeded` when it is exceeded.
-
-The zk-gas rules follow taiko-mono's `zk_gas_spec.md` at `f47f1f3bd`, checked in CI against
-[`zk-gas-vectors.ref`](../zk-gas-vectors.ref). Its values equal those of `ce31a49`, which SPEC.md
-section 3.1 pins.
-
 ## Engine API methods
 
-| Operation                                             | Before Etna                                                  | Etna                         |
-| ----------------------------------------------------- | ------------------------------------------------------------ | ---------------------------- |
-| Start a build, or set the head with `null` attributes | `engine_forkchoiceUpdatedV2` or `engine_forkchoiceUpdatedV3` | `engine_forkchoiceUpdatedV3` |
-| Read a build                                          | `engine_getPayloadV2` or `engine_getPayloadV5`               | `engine_getPayloadV5`        |
-| Import a payload                                      | `engine_newPayloadV2` or `engine_newPayloadV4`               | `engine_newPayloadV4`        |
+| Operation                           | Before Etna                                                  | Etna                                                         |
+| ----------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------ |
+| Start a build                       | `engine_forkchoiceUpdatedV2`                                 | `engine_forkchoiceUpdatedV3`                                 |
+| Set the head with `null` attributes | `engine_forkchoiceUpdatedV2` or `engine_forkchoiceUpdatedV3` | `engine_forkchoiceUpdatedV2` or `engine_forkchoiceUpdatedV3` |
+| Read a build                        | `engine_getPayloadV2`                                        | `engine_getPayloadV5`                                        |
+| Import a payload                    | `engine_newPayloadV2`                                        | `engine_newPayloadV4`                                        |
 
-V2 has no field for the Etna root, so it rejects Etna payloads and build attributes with `-38005`;
-a head-only FCUv2 still works. V3, V4 and V5 follow the standard Osaka rules; Taiko activates Osaka
-at Unzen, so they reject targets before Unzen.
+V2 has no field for the Etna root, so it rejects Etna payloads and build attributes with `-38005`.
+V3, V4 and V5 serve Etna only, so they reject earlier targets with `-38005`. `newPayloadV4` and
+`getPayloadV5` use the standard Osaka types; FCUv3 attributes keep Taiko's `baseFeePerGas`,
+`blockMetadata` and `l1Origin` (see [FCU attributes](#fcu-attributes)). A head-only FCU works on
+either version for any head. On Unzen, `getPayloadV2.blockValue` carries the header difficulty (the
+block's zk gas), and the `newPayloadV2` payload returns it as `headerDifficulty`.
 `getPayload` checks the built block's own timestamp. An ID stays retrievable only while reth's
 payload store retains it, which is until another build succeeds.
 
-Successful Unzen builds publish L1-origin and proposal metadata. Etna builds, including
-forced-inclusion singleton trials, leave those tables untouched. Non-`VALID` FCU results return
-their payload status.
+Successful Unzen builds publish L1-origin and proposal metadata. Etna builds leave those tables
+untouched. Non-`VALID` FCU results return their payload status.
 
 ### Payload IDs
 
-A pre-Etna ID uses version byte 2 and hashes no root, so a V2 request without a root keeps its
-earlier ID and an FCUv3 request with the zero root gets the same one.
+A pre-Etna ID uses version byte 2 and hashes no root, so a V2 request keeps its earlier ID with or
+without the zero root.
 An Etna ID uses the same preimage plus the nonzero `parentBeaconBlockRoot`, hashed between the
 withdrawals and the transaction-list hash. taiko-client-rs computes IDs with `payload_id_taiko`.
 
-### V5 normalization and V4 import
+### V4 import
 
-`getPayloadV5.blockValue` carries the block's zk gas. The V4 payload carries it as
-`headerDifficulty`, a required decimal JSON number:
-
-```text
-root := the root sent with the FCU that returned this payload ID
-payload := getPayloadV5.executionPayload
-payload.headerDifficulty := getPayloadV5.blockValue as a decimal JSON number, including 0
-newPayloadV4(payload, [], root, [])
-```
-
-The payload allows exactly the 17 standard V3 properties plus `headerDifficulty`; legacy Taiko
-properties such as `txHash`, `withdrawalsHash`, `taikoBlock` and `slotNumber` are rejected, even
-when `null`. The transaction array is required. Both side arrays must be empty. The V5 envelope has
-empty blob and request fields and does not include the root.
+An Etna import is `newPayloadV4(getPayloadV5.executionPayload, [], root, [])`, where `root` is the
+one sent with the FCU that returned the payload ID: the V5 envelope does not include it. Both side
+arrays must be empty. `getPayloadV5.blockValue` is the beneficiary's revenue: the priority fees plus
+`baseFeePerGas × gasUsed`, since Etna pays it every base fee.
 
 ### Error contract
 
 | Condition                                                                                                             | Response                            |
 | --------------------------------------------------------------------------------------------------------------------- | ----------------------------------- |
-| An Etna target on a V2 method, or a target before Unzen on V3, V4 or V5                                               | `-38005`                            |
+| An Etna target on a V2 method, or a target before Etna on V3, V4 or V5                                                | `-38005`                            |
 | Unknown or evicted payload ID, or `getPayload` for a failed build                                                     | `-38001`                            |
 | FCUv3 attributes without `withdrawals` or `parentBeaconBlockRoot`, or with `slotNumber`                               | `-38003`                            |
 | `targetGasLimit`, a `blockMetadata.timestamp` other than `payloadAttributes.timestamp`, or a nonzero root before Etna | `-32602`                            |
 | Invalid Etna attributes: a zero root, a bad `extraData`, or a `txList` that does not decode                           | `-32602`                            |
 | Malformed V4 arguments, or an Etna payload with a zero root, withdrawals, blob gas or nonempty side arrays            | `-32602`                            |
-| An Unzen payload with withdrawals, blob gas or nonempty side arrays                                                   | `INVALID`                           |
-| A bad Etna `extraData` on import, a block-hash mismatch, or Etna zk-gas exhaustion/mismatch                           | `INVALID`                           |
+| A bad Etna `extraData` on import, or a block-hash mismatch                                                            | `INVALID`                           |
 | Unzen zk-gas exhaustion or mismatch                                                                                   | `-32603`                            |
 | A block-start call that reverts, halts or finds no code                                                               | Not an error                        |
 | A node storage fault during the block-start call                                                                      | `-32603`                            |
@@ -140,9 +125,9 @@ retry. `getPayload` never answers it.
 ### FCU attributes
 
 Every FCU with attributes sends a `blockMetadata.timestamp` equal to `payloadAttributes.timestamp`.
-FCUv3 also sends `withdrawals: []` and a `parentBeaconBlockRoot`: zero before Etna, the anchor state
-root on Etna. An Etna target sends no `anchorTransaction` and the block's own 29-byte
-`blockMetadata.extraData` (Base64, as before).
+FCUv3 also sends `withdrawals: []` and the anchor state root as `parentBeaconBlockRoot`. An Etna
+target sends no `anchorTransaction` and the block's own 29-byte `blockMetadata.extraData` (Base64,
+as before).
 
 `blockMetadata.txList` selects the build mode: present (even empty) means a given-list build, absent
 means a pool build. A given list uses Ethereum's block-body encoding. On Etna it must be exactly one
@@ -150,32 +135,28 @@ complete RLP list; before Etna an undecodable list builds an empty block.
 
 ### Build modes
 
-Every Etna build, the forced-inclusion singleton included, starts after the block-start processing
-with the full gas, zk-gas and byte budgets. A left-out transaction leaves no state, receipt or fee
-behind; an ordinary revert or out-of-gas is included.
+Every Etna build starts after the block-start processing with the full gas and byte budgets. A
+left-out transaction leaves no state, receipt or fee behind; an ordinary revert or out-of-gas is
+included.
 
 - **Given list.** The list runs in order. A transaction is left out for a transaction-level reason:
   an unsupported type, the byte budget, nonce, balance, base fee, intrinsic gas, the remaining gas,
-  or the zk-gas limit. On Etna the rest of the list still runs; before Etna a zk-gas overflow ends
-  the list. A build of `[tx]` returns a block holding `tx` or an empty block.
-- **Pool.** The builder selects by effective tip within the budgets. A transaction above the
-  zk-gas limit is dropped with its sender's later nonces.
-
-The driver owns forced inclusion and sends `[FI, ordinary…]` as a given list. Only a completed empty
-build of `[FI]` alone on the same parent and attributes is skip evidence.
+  or, before Etna, the zk-gas limit. The rest of the list still runs, except that a zk-gas overflow
+  ends it. A build of `[tx]` returns a block holding `tx` or an empty block.
+- **Pool.** The builder selects by effective tip within the budgets. Before Etna, a transaction
+  above the zk-gas limit is dropped with its sender's later nonces.
 
 ### Byte limit
 
 Every Etna build keeps `rlp([header, [tx…]])` within 124,000 bytes (`ETNA_MAX_BLOCK_BYTES`), with
 every transaction counted as an RLP byte string of its EIP-2718 bytes (a legacy transaction also
 counts that string header). The builder reserves room for the largest header the job can seal, so a
-block may stop up to 16 bytes short; it never exceeds the bound.
+block may stop up to 8 bytes short; it never exceeds the bound.
 
 ## `taikoAuth` methods
 
 `taikoAuth_txPoolContent` and `taikoAuth_txPoolContentWithMinTip` simulate under the parent's fork
-rules without pre-execution system calls. On an Etna parent they drop the 2,000,000 zk-gas anchor
-reserve. Results are estimates and ignore the byte limit.
+rules without pre-execution system calls. Results are estimates and ignore the byte limit.
 
 `taikoAuth_etnaStakingAddress` takes no parameters and returns the built-in `EtnaStaking` proxy
 address, or `null` on a chain without one.

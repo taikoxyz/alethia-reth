@@ -25,7 +25,7 @@ use crate::{
     handler::{TaikoEvmHandler, get_treasury_address},
     spec::TaikoSpecId,
     zk_gas::{
-        adapter::{ZK_GAS_LIMIT_ERR, ZkGasInspector},
+        adapter::ZkGasInspector,
         meter::{ZkGasMeter, ZkGasOutcome},
     },
 };
@@ -93,7 +93,7 @@ impl<DB: Database, I, P> TaikoEvmWrapper<DB, I, P> {
     /// Returns a reference to the active zk gas meter, if metering is enabled.
     ///
     /// Returns `None` when the active spec/chain combination has no zk gas schedule
-    /// (pre-Unzen specs).
+    /// (every fork but Unzen).
     pub fn meter(&self) -> Option<&ZkGasMeter<'static>> {
         let evm = self.base_evm();
         evm.zk_gas_meter().or_else(|| evm.inner.inspector.meter())
@@ -102,7 +102,7 @@ impl<DB: Database, I, P> TaikoEvmWrapper<DB, I, P> {
     /// Returns a mutable reference to the active zk gas meter, if metering is enabled.
     ///
     /// Returns `None` when the active spec/chain combination has no zk gas schedule
-    /// (pre-Unzen specs).
+    /// (every fork but Unzen).
     pub fn meter_mut(&mut self) -> Option<&mut ZkGasMeter<'static>> {
         if self.base_evm().zk_gas_meter().is_some() {
             self.base_evm_mut().zk_gas_meter_mut()
@@ -195,7 +195,7 @@ pub trait TaikoZkGasEvm {
 
     /// Returns `true` when committing the current transaction's zk gas would exceed the block
     /// budget, i.e. when [`Self::commit_transaction_zk_gas`] would fail. Always `false` when no
-    /// meter is installed (pre-Unzen specs).
+    /// meter is installed (every fork but Unzen).
     fn transaction_zk_gas_commit_would_exceed(&self) -> bool;
 
     /// Returns the finalized block zk gas that has already been committed.
@@ -203,7 +203,7 @@ pub trait TaikoZkGasEvm {
 
     /// Returns `true` when the finalized block zk gas budget can still pay one more
     /// transaction's intrinsic charge (see [`Self::charge_tx_intrinsic_zk_gas`]). Always `true`
-    /// when no meter is installed (pre-Unzen specs).
+    /// when no meter is installed (every fork but Unzen).
     fn can_fit_tx_intrinsic_zk_gas(&self) -> bool;
 
     /// Reserves finalized block zk gas without executing a transaction.
@@ -213,7 +213,7 @@ pub trait TaikoZkGasEvm {
 
     /// Charges the fixed per-transaction intrinsic zk gas defined by the active schedule.
     ///
-    /// Returns `Ok(())` when the EVM has no meter installed (pre-Unzen specs).
+    /// Returns `Ok(())` when the EVM has no meter installed (every fork but Unzen).
     fn charge_tx_intrinsic_zk_gas(&mut self) -> Result<(), ZkGasOutcome>;
 }
 
@@ -287,7 +287,7 @@ where
 pub trait TaikoSystemCallEvm: Evm {
     /// Executes one uncommitted message call from `caller` to `contract` with exactly `gas_limit`
     /// gas and a transaction's warm set, but no intrinsic gas, EIP-7825 cap, fee, nonce or balance
-    /// change, inspector hook or zk gas metering. `Err` is a database or environment fault.
+    /// change or inspector hook. `Err` is a database or environment fault.
     fn transact_unmetered_system_call(
         &mut self,
         caller: Address,
@@ -303,7 +303,7 @@ where
     I: Inspector<TaikoEvmContext<DB>>,
     P: PrecompileProvider<TaikoEvmContext<DB>, Output = InterpreterResult>,
 {
-    /// Runs the call on revm's system-call handler path with the production zk gas meter removed.
+    /// Runs the call on revm's system-call handler path.
     fn transact_unmetered_system_call(
         &mut self,
         caller: Address,
@@ -311,8 +311,6 @@ where
         data: Bytes,
         gas_limit: u64,
     ) -> Result<ResultAndState<Self::HaltReason>, Self::Error> {
-        // Inspector-built EVMs keep their meter in the inspector, which this path never calls.
-        let meter = self.base_evm_mut().take_zk_gas_meter();
         self.ctx_mut().set_tx(TxEnv {
             caller,
             kind: TxKind::Call(contract),
@@ -334,10 +332,9 @@ where
             TaikoEvmHandler::<_, EVMError<DB::Error>, EthFrame<EthInterpreter>>::new(None)
                 .run_system_call(&mut self.inner)
         });
-        // Finalize and restore on every path before an error propagates, so the next execution
-        // starts from an empty journal with its meter in place.
+        // Finalize on every path before an error propagates, so the next execution starts from an
+        // empty journal.
         let state = self.ctx_mut().journal_mut().finalize();
-        self.base_evm_mut().restore_zk_gas_meter(meter);
         Ok(ResultAndState::new(result?, state))
     }
 }
@@ -442,12 +439,6 @@ where
         // reach the meter through the block executor.
         if self.reset_zk_gas_per_transact {
             self.reset_transaction_zk_gas();
-            // Etna standalone simulations charge the intrinsic zk gas as block execution does.
-            if self.cfg.spec.is_enabled_in(TaikoSpecId::ETNA) &&
-                let Err(ZkGasOutcome::LimitExceeded) = self.charge_tx_intrinsic_zk_gas()
-            {
-                return Err(EVMError::Custom(ZK_GAS_LIMIT_ERR.to_string()));
-            }
         }
         self.maybe_derive_anchor_execution_ctx(&tx)?;
         self.ctx_mut().set_tx(tx);
@@ -1194,7 +1185,7 @@ mod tests {
     }
 
     #[test]
-    fn unmetered_system_call_bypasses_the_inspector_and_its_meter() {
+    fn unmetered_system_call_bypasses_the_inspector() {
         let sender = Address::with_last_byte(0xA1);
         let db = || {
             let mut db = InMemoryDB::default();
@@ -1232,8 +1223,7 @@ mod tests {
         assert!(inspected.result.is_success(), "{:?}", inspected.result);
         assert_eq!(inspected.state[&PROBE].storage, plain.state[&PROBE].storage);
         assert_eq!((evm.inspector().calls, evm.inspector().steps), (0, 0));
-        assert_eq!(evm.meter().expect("the inspector meter").tx_zk_gas_used(), 0);
-        // A transaction on the same EVM reaches the inspector and its meter.
+        // A transaction on the same EVM reaches the inspector.
         let tx = TxEnv::builder()
             .caller(sender)
             .kind(TxKind::Call(PROBE))
@@ -1244,6 +1234,5 @@ mod tests {
             .expect("valid tx env");
         assert!(evm.transact(tx).expect("the transaction must execute").result.is_success());
         assert!(evm.inspector().calls > 0 && evm.inspector().steps > 0);
-        assert!(evm.meter().expect("the inspector meter").tx_zk_gas_used() > 0);
     }
 }

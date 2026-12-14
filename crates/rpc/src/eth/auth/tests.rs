@@ -258,16 +258,8 @@ fn reserves_anchor_zk_gas_for_tx_pool_selection() {
         TAIKO_DEVNET.clone(),
         RethReceiptBuilder::default(),
     );
-    let mut chain_spec = (*TAIKO_DEVNET).as_ref().clone();
-    chain_spec.inner.hardforks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(100));
 
-    // An Etna parent is followed by no anchor, so preselection reserves nothing.
-    let parent = |timestamp| Header { timestamp, ..Default::default() };
-    super::reserve_anchor_zk_gas_for_tx_pool_selection(&mut executor, &chain_spec, &parent(100))
-        .expect("an Etna parent reserves nothing");
-    assert_eq!(ctx.finalized_block_zk_gas(), 0);
-
-    super::reserve_anchor_zk_gas_for_tx_pool_selection(&mut executor, &chain_spec, &parent(99))
+    super::reserve_anchor_zk_gas_for_tx_pool_selection(&mut executor)
         .expect("tx-pool anchor reserve should fit");
 
     assert_eq!(ctx.finalized_block_zk_gas(), super::TX_POOL_ANCHOR_ZK_GAS_RESERVE);

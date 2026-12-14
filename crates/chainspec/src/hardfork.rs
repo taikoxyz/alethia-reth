@@ -63,6 +63,12 @@ pub trait TaikoHardforks: EthereumHardforks {
     fn is_etna_active(&self, timestamp: u64) -> bool {
         self.taiko_fork_activation(TaikoHardfork::Etna).active_at_timestamp(timestamp)
     }
+
+    /// Returns whether the block at `timestamp` commits its finalized zk gas into
+    /// `header.difficulty`. Only Unzen meters zk gas; every other fork's difficulty is zero.
+    fn commits_zk_gas_to_difficulty(&self, timestamp: u64) -> bool {
+        self.is_unzen_active(timestamp) && !self.is_etna_active(timestamp)
+    }
 }
 
 impl TaikoHardforks for TaikoChainSpec {

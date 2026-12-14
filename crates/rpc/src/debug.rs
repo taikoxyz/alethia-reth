@@ -330,7 +330,7 @@ where
 }
 
 /// Replays a candidate tx list into `state` and merges its transitions for the witness record. The
-/// replay stops at the first zk gas overflow, so an Etna witness needs the committed transactions.
+/// replay stops at the first zk gas overflow.
 fn record_tx_list_witness<E, DB>(
     evm_config: &E,
     state: &mut State<DB>,

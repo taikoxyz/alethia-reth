@@ -486,7 +486,6 @@ mod tests {
         parent: &SealedHeader,
         attributes: &TaikoPayloadBuilderAttributes,
         gas_used: u64,
-        zk_gas: u64,
     ) -> reth_ethereum::Block {
         let evm_config = TaikoEvmConfig::new(Arc::new(etna_chain_spec()));
         let env_attributes = next_block_env_attributes(attributes);
@@ -495,7 +494,6 @@ mod tests {
         let ctx = evm_config
             .context_for_next_block(parent, env_attributes)
             .expect("the Etna execution context builds");
-        ctx.set_finalized_block_zk_gas(zk_gas);
         let tx: TransactionSigned = Signed::new_unhashed(
             TxLegacy {
                 chain_id: Some(167),
@@ -547,15 +545,14 @@ mod tests {
 
         // The reserve is exactly the length of the largest header this job can seal: every
         // assembler field is covered and nothing is counted twice.
-        let maximal = assemble_etna_block(&parent, &attrs, 45_000_000, u64::MAX).header;
+        let maximal = assemble_etna_block(&parent, &attrs, 45_000_000).header;
         assert_eq!(maximal.length(), reserve);
     }
 
     #[test]
     fn ensure_within_max_block_bytes_is_exact() {
         let (parent, attrs) = etna_job();
-        let block =
-            SealedBlock::seal_slow(assemble_etna_block(&parent, &attrs, 21_000, 100_000_000));
+        let block = SealedBlock::seal_slow(assemble_etna_block(&parent, &attrs, 21_000));
         let exact = execution_block_length(block.header(), &block.body().transactions) as u64;
 
         assert!(ensure_within_max_block_bytes(&block, exact).is_ok());

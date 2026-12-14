@@ -135,18 +135,6 @@ pub fn recovered_tx_with_input(
     legacy_recovered_tx(caller, to, nonce, gas_price, 167, input)
 }
 
-/// Builds a recovered legacy transaction targeting `to` from `caller` with an explicit chain id,
-/// so tests can submit transactions against chain ids other than the default.
-pub fn recovered_tx_with_chain_id(
-    caller: Address,
-    to: Address,
-    nonce: u64,
-    gas_price: u64,
-    chain_id: u64,
-) -> Recovered<TransactionSigned> {
-    legacy_recovered_tx(caller, to, nonce, gas_price, chain_id, Bytes::default())
-}
-
 /// Builds a recovered legacy transaction like [`recovered_tx`], with an explicit gas limit.
 pub fn recovered_tx_with_gas_limit(
     caller: Address,

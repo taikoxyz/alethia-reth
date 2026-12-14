@@ -1098,8 +1098,8 @@ impl StateProofProvider for VectorStateProvider {
 
     fn multiproof_v2(
         &self,
-        _input: TrieInput,
         _targets: MultiProofTargetsV2,
+        _requires_masks: bool,
     ) -> ProviderResult<DecodedMultiProofV2> {
         unreachable!("the block vector runner reads no proofs")
     }

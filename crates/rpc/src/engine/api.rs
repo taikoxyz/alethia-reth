@@ -571,7 +571,7 @@ mod tests {
         tokio::spawn(async move {
             while let Some(message) = engine_rx.recv().await {
                 match message {
-                    BeaconEngineMessage::ForkchoiceUpdated { state, payload_attrs, tx } => {
+                    BeaconEngineMessage::ForkchoiceUpdated { state, payload_attrs, tx, .. } => {
                         let status = PayloadStatus::from_status(PayloadStatusEnum::Valid);
                         let response = if state.head_block_hash == B256::with_last_byte(200) {
                             OnForkChoiceUpdated::valid(PayloadStatus::from_status(
@@ -597,7 +597,7 @@ mod tests {
                         };
                         tx.send(Ok(response)).ok();
                     }
-                    BeaconEngineMessage::NewPayload { payload, tx } => {
+                    BeaconEngineMessage::NewPayload { payload, tx, .. } => {
                         let result = <crate::engine::validator::TaikoEngineValidator as reth_node_api::PayloadValidator<TaikoEngineTypes>>::convert_payload_to_block(
                             &crate::engine::validator::TaikoEngineValidator::new(spec.clone()), payload,
                         );

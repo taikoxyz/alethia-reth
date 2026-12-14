@@ -161,6 +161,12 @@ impl ConfigureEvm for TaikoEvmConfig {
         &self.block_assembler
     }
 
+    /// Always run the Taiko executor. Speculative results lack the block's anchor context
+    /// and the per-transaction zk gas checks required before committing state.
+    fn reuses_prewarm_results(&self) -> bool {
+        false
+    }
+
     /// Creates a new [`EvmEnv`] for the given header.
     fn evm_env(&self, header: &Header) -> Result<EvmEnvFor<Self>, Self::Error> {
         let spec = taiko_revm_spec(&self.chain_spec().inner, header);
@@ -466,6 +472,11 @@ mod tests {
             .hardforks
             .insert(TaikoHardfork::Unzen, ForkCondition::Timestamp(timestamp));
         TaikoEvmConfig::new(Arc::new(chain_spec))
+    }
+
+    #[test]
+    fn engine_must_execute_taiko_transactions_even_when_prewarmed() {
+        assert!(!TaikoEvmConfig::new(TAIKO_DEVNET.clone()).reuses_prewarm_results());
     }
 
     #[test]

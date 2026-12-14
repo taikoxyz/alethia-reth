@@ -1,6 +1,6 @@
 //! State-root strategy for Taiko engine-tree validation.
 //!
-//! reth v2.6 has no storage wipe marker: [`HashedPostState::from_bundle_state`] carries only the
+//! reth v2.8.1 has no storage wipe marker. [`HashedPostState::from_bundle_state`] carries only the
 //! slots a block wrote, and the state providers' [`HashedPostStateProvider::hashed_post_state`]
 //! writes explicit zeroes for a destroyed account's parent slots instead. reth's synchronous
 //! state-root job still roots the engine validator's lazy hashed state, which is the raw bundle
@@ -271,7 +271,7 @@ mod tests {
         state::AccountInfo,
     };
     use reth_trie_common::{
-        ComputedTrieData, HashedPostState, HashedStorage, KeccakKeyHasher, updates::TrieUpdates,
+        HashedPostState, HashedStorage, KeccakKeyHasher, SortedTrieData, updates::TrieUpdates,
     };
 
     /// Externally owned account that keeps the state trie non-trivial.
@@ -354,7 +354,7 @@ mod tests {
             self.overlay_manager.insert_block(ExecutedBlock::new(
                 Arc::new(block.clone()),
                 Arc::default(),
-                ComputedTrieData::new(
+                SortedTrieData::new(
                     Arc::new(hashed_state.into_sorted()),
                     Arc::new(trie_updates.into_sorted()),
                 ),

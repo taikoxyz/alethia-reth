@@ -10,7 +10,7 @@ use alloy_eips::{BlockNumHash, NumHash, eip1898::BlockWithParent};
 use reth_evm::{ConfigureEvm, execute::Executor};
 use reth_optimism_trie::{
     BlockStateDiff, OpProofsStorage, OpProofsStorageError, OpProofsStore,
-    api::{OpProofsProviderRO, OpProofsProviderRw, OperationDurations},
+    api::{OpProofsProviderRO, OpProofsProviderRw},
     provider::OpProofsStateProviderRef,
 };
 use reth_primitives_traits::{AlloyBlockHeader, BlockTy, RecoveredBlock};
@@ -60,44 +60,24 @@ where
     Provider: StateReader + DatabaseProviderFactory + StateProviderFactory,
     Store: 'tx + OpProofsStore + Clone + 'static,
 {
-    /// Execute a block and store the updates in the storage.
+    /// Re-executes a direct child of the stored tip and appends its updates only if the root
+    /// matches the header. Returns `OutOfOrder` before execution for any other block.
     pub fn execute_and_store_block_updates(
         &self,
         block: &RecoveredBlock<BlockTy<Evm::Primitives>>,
     ) -> Result<(), OpProofsStorageError> {
-        let mut operation_durations = OperationDurations::default();
-
         let start = Instant::now();
-        // ensure that we have the state of the parent block
         let provider_ro = self.storage.provider_ro()?;
-        // Errors with `NoBlocksFound` when the proof window is empty.
-        let window = provider_ro.get_proof_window()?;
-        let (earliest, latest) = (window.earliest.number, window.latest.number);
-
-        // Genesis has no parent state to execute against.
-        let parent_block_number =
-            block.number().checked_sub(1).ok_or(OpProofsStorageError::UnknownParent)?;
-        if parent_block_number < earliest {
-            return Err(OpProofsStorageError::UnknownParent);
-        }
-
-        if parent_block_number > latest {
-            return Err(OpProofsStorageError::MissingParentBlock {
-                block_number: block.number(),
-                parent_block_number,
-                latest_block_number: latest,
-            });
-        }
-
-        // The storage only accepts appends on top of its latest block (`store_trie_updates`
-        // re-checks this at write time), so require the parent to be the stored tip before
-        // paying for execution and state-root collection: a reorg race would otherwise surface
-        // late as a confusing state-root mismatch, and even a matching root could not be stored.
-        if parent_block_number != latest || block.parent_hash() != window.latest.hash {
+        let latest = provider_ro.get_proof_window()?.latest;
+        // Check the height as well as the hash against the same snapshot used for execution.
+        // The store rechecks the hash when writing in case a reorg moved the tip.
+        if block.number().checked_sub(1) != Some(latest.number) ||
+            block.parent_hash() != latest.hash
+        {
             return Err(OpProofsStorageError::OutOfOrder {
                 block_number: block.number(),
                 parent_block_hash: block.parent_hash(),
-                latest_block_hash: window.latest.hash,
+                latest_block_hash: latest.hash,
             });
         }
 
@@ -106,8 +86,8 @@ where
 
         let state_provider = OpProofsStateProviderRef::new(
             self.provider.state_by_block_hash(block.parent_hash())?,
-            self.storage.provider_ro()?,
-            parent_block_number,
+            provider_ro,
+            latest.number,
         );
 
         let db = StateProviderDatabase::new((&state_provider).into_evm_state_provider());
@@ -115,16 +95,13 @@ where
 
         let execution_result = block_executor.execute(&(*block).clone())?;
 
-        operation_durations.execution_duration_seconds = start.elapsed();
+        let executed = Instant::now();
 
         // Hashing reads proof-history parent state (to zero a destroyed account's slots), so it is
         // fallible.
         let hashed_state = state_provider.hashed_post_state(&execution_result.state)?;
         let (state_root, trie_updates) =
             state_provider.state_root_with_updates(hashed_state.clone())?;
-
-        operation_durations.state_root_duration_seconds =
-            start.elapsed() - operation_durations.execution_duration_seconds;
 
         if state_root != block.state_root() {
             return Err(OpProofsStorageError::StateRootMismatch {
@@ -134,6 +111,7 @@ where
             });
         }
 
+        let rooted = Instant::now();
         let provider_rw = self.storage.provider_rw()?;
         let update_result = provider_rw.store_trie_updates(
             block_ref,
@@ -144,14 +122,13 @@ where
         )?;
         provider_rw.commit()?;
 
-        operation_durations.total_duration_seconds = start.elapsed();
-        operation_durations.write_duration_seconds = operation_durations.total_duration_seconds -
-            operation_durations.state_root_duration_seconds -
-            operation_durations.execution_duration_seconds;
-
+        let written = Instant::now();
         info!(
             block_number = block.number(),
-            ?operation_durations,
+            execution_duration = ?executed.duration_since(start),
+            state_root_duration = ?rooted.duration_since(executed),
+            write_duration = ?written.duration_since(rooted),
+            total_duration = ?written.duration_since(start),
             ?update_result,
             "Block executed and trie updates stored successfully",
         );
@@ -167,20 +144,15 @@ where
         sorted_post_state: HashedPostStateSorted,
     ) -> Result<(), OpProofsStorageError> {
         let start = Instant::now();
-        let mut operation_durations = OperationDurations::default();
 
         let provider_rw = self.storage.provider_rw()?;
         let storage_result = provider_rw
             .store_trie_updates(block, BlockStateDiff { sorted_trie_updates, sorted_post_state })?;
         provider_rw.commit()?;
 
-        let write_duration = start.elapsed();
-        operation_durations.total_duration_seconds = write_duration;
-        operation_durations.write_duration_seconds = write_duration;
-
         info!(
             block_number = block.block.number,
-            ?operation_durations,
+            write_duration = ?start.elapsed(),
             ?storage_result,
             "Trie updates stored successfully",
         );
@@ -210,7 +182,6 @@ where
         }
 
         let start = Instant::now();
-        let mut operation_durations = OperationDurations::default();
         let first = &block_updates[0].0;
         let latest_common_block =
             BlockNumHash::new(first.block.number.saturating_sub(1), first.parent);
@@ -257,14 +228,10 @@ where
             provider_rw.replace_updates(latest_common_block, block_trie_updates)?;
         }
         provider_rw.commit()?;
-        let write_duration = start.elapsed();
-        operation_durations.total_duration_seconds = write_duration;
-        operation_durations.write_duration_seconds = write_duration;
-
         info!(
             start_block_number = block_updates.first().map(|(b, _, _)| b.block.number),
             end_block_number = block_updates.last().map(|(b, _, _)| b.block.number),
-            ?operation_durations,
+            write_duration = ?start.elapsed(),
             "Trie updates rewound and stored successfully",
         );
         Ok(())
@@ -377,10 +344,12 @@ mod tests {
         let collector =
             LiveTrieCollector::new(EthEvmConfig::ethereum(chain_spec.clone()), provider, &storage);
 
-        // Parent 2 is past the window (storage only holds genesis), so collection must refuse.
-        let block = empty_block(3, B256::repeat_byte(0x11), B256::ZERO);
+        // Even a matching parent hash and state root cannot justify skipping heights.
+        let block =
+            empty_block(3, chain_spec.genesis_hash(), chain_spec.genesis_header().state_root);
         let err = collector.execute_and_store_block_updates(&block).unwrap_err();
-        assert!(matches!(err, OpProofsStorageError::MissingParentBlock { .. }), "got {err:?}");
+        assert!(matches!(err, OpProofsStorageError::OutOfOrder { .. }), "got {err:?}");
+        assert_eq!(stored_latest(&storage), NumHash::new(0, chain_spec.genesis_hash()));
     }
 
     #[test]
@@ -390,11 +359,12 @@ mod tests {
         let collector =
             LiveTrieCollector::new(EthEvmConfig::ethereum(chain_spec.clone()), provider, &storage);
 
-        // Block zero has no parent: the parent-height subtraction must not wrap into a window
-        // probe.
-        let block = empty_block(0, B256::ZERO, chain_spec.genesis_header().state_root);
+        // Block zero has no parent, even when its parent hash matches the stored tip.
+        let block =
+            empty_block(0, chain_spec.genesis_hash(), chain_spec.genesis_header().state_root);
         let err = collector.execute_and_store_block_updates(&block).unwrap_err();
-        assert!(matches!(err, OpProofsStorageError::UnknownParent), "got {err:?}");
+        assert!(matches!(err, OpProofsStorageError::OutOfOrder { .. }), "got {err:?}");
+        assert_eq!(stored_latest(&storage), NumHash::new(0, chain_spec.genesis_hash()));
     }
 
     #[test]

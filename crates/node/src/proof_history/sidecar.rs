@@ -974,7 +974,7 @@ where
             let Some(block) = chain.blocks().get(&block_number) &&
             let Some(trie_data) = chain.trie_data_at(block_number)
         {
-            let SortedTrieData { hashed_state, trie_updates } = &trie_data.get().sorted;
+            let SortedTrieData { hashed_state, trie_updates } = trie_data.get();
             collector.store_block_updates(
                 block.block_with_parent(),
                 (**trie_updates).clone(),
@@ -1036,7 +1036,7 @@ where
                 // Missing trie data on at least one new block.
                 return self.reorg_by_unwind_and_reprocess(old, new, collector);
             };
-            let SortedTrieData { hashed_state, trie_updates } = &trie_data.get().sorted;
+            let SortedTrieData { hashed_state, trie_updates } = trie_data.get();
             block_updates.push((
                 block.block_with_parent(),
                 trie_updates.clone(),

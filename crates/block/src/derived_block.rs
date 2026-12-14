@@ -1,7 +1,8 @@
 //! Prover helpers for executing derived candidate blocks.
 
+use alethia_reth_chainspec::spec::TaikoChainSpec;
 use alloy_consensus::transaction::Recovered;
-use reth_ethereum_primitives::{Block, Receipt, TransactionSigned};
+use reth_ethereum_primitives::{Block, EthPrimitives, Receipt, TransactionSigned};
 use reth_evm::{
     ConfigureEvm,
     block::BlockExecutionError,
@@ -125,7 +126,10 @@ pub fn assemble_filtered_block(
         .map_err(BlockExecutionError::other)?;
     execution_ctx.set_finalized_block_zk_gas(finalized_block_zk_gas);
     let bundle_state = BundleState::default();
-    let state_provider = NoopProvider::default();
+    // `NoopProvider::default()` builds the Ethereum mainnet chain spec, parsing its genesis and
+    // hashing its state, which a zkVM guest would pay for on every proof.
+    let state_provider =
+        NoopProvider::<TaikoChainSpec, EthPrimitives>::new(evm_config.chain_spec().clone());
 
     let senders = committed_transactions.iter().map(Recovered::signer).collect();
     let transactions = committed_transactions.into_iter().map(Recovered::into_inner).collect();

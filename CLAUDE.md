@@ -9,7 +9,7 @@ Alethia-Reth is a Rust execution client for the Taiko protocol, built atop Parad
 ## Key Technologies
 
 - Language: Rust (`1.99.0` toolchain via `rust-toolchain.toml` / `justfile`)
-- Framework: Reth v2.7.x APIs (`reth_node_builder`, `reth_rpc`, `reth_engine_primitives`, etc.)
+- Framework: Reth v2.8.1 APIs from the OP fork pinned by `op-reth/v2.12.0`
 - Target protocol: Taiko rollup networks
 - Build & dependency manager: Cargo + `just`
 

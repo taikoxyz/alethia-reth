@@ -359,8 +359,7 @@ mod tests {
         let collector =
             LiveTrieCollector::new(EthEvmConfig::ethereum(chain_spec.clone()), provider, &storage);
 
-        // Block zero has no parent: the parent-height subtraction must not wrap into a window
-        // probe.
+        // Block zero has no parent, even when its parent hash matches the stored tip.
         let block =
             empty_block(0, chain_spec.genesis_hash(), chain_spec.genesis_header().state_root);
         let err = collector.execute_and_store_block_updates(&block).unwrap_err();
@@ -483,9 +482,10 @@ mod tests {
     }
 
     #[test]
-    fn collector_preserves_historical_nonces_across_a_shard_boundary_reorg() {
+    fn collector_preserves_account_and_storage_history_across_a_shard_boundary_reorg() {
+        use alloy_primitives::U256;
         use reth_primitives_traits::Account;
-        use reth_trie::{HashedPostState, hashed_cursor::HashedCursor};
+        use reth_trie::{HashedPostState, HashedStorage, hashed_cursor::HashedCursor};
 
         let spec = test_chain_spec();
         let (provider, storage) = genesis_fixture(&spec);
@@ -493,11 +493,13 @@ mod tests {
         let collector = LiveTrieCollector::new(EthEvmConfig::ethereum(spec), provider, &storage);
 
         // Cross OP's 2,000-entry shard boundary, then replace the last 300 blocks. A stale
-        // shard key can cause historical reads to return the tip's nonce (optimism#23334).
+        // shard key can cause historical reads to return the tip's values (optimism#23334).
         let address = B256::repeat_byte(0xa1);
+        let slot = B256::repeat_byte(0x11);
         let state = |nonce| {
             let mut state = HashedPostState::default();
             state.accounts.insert(address, Some(Account { nonce, ..Default::default() }));
+            state.storages.insert(address, HashedStorage::from_iter([(slot, U256::from(nonce))]));
             state.into_sorted()
         };
         let hash = |n: u64| B256::left_padding_from(&n.to_be_bytes());
@@ -524,10 +526,17 @@ mod tests {
 
         let reader = storage.provider_ro().unwrap();
         for n in [1799, 1800, 1801, 1999, 2000, 2001, 2100] {
+            let expected = if n <= 1800 { n } else { n + 10_000 };
             let mut cursor = reader.account_hashed_cursor(n).unwrap();
             let (key, account) = cursor.seek(address).unwrap().unwrap();
             assert_eq!(key, address);
-            assert_eq!(account.nonce, if n <= 1800 { n } else { n + 10_000 }, "block {n}");
+            assert_eq!(account.nonce, expected, "account at block {n}");
+            let mut slots = reader.storage_hashed_cursor(address, n).unwrap();
+            assert_eq!(
+                slots.seek(slot).unwrap(),
+                Some((slot, U256::from(expected))),
+                "storage at block {n}"
+            );
         }
     }
 

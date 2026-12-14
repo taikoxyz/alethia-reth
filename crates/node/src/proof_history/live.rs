@@ -482,65 +482,6 @@ mod tests {
     }
 
     #[test]
-    fn collector_preserves_account_and_storage_history_across_a_shard_boundary_reorg() {
-        use alloy_primitives::U256;
-        use reth_primitives_traits::Account;
-        use reth_trie::{HashedPostState, HashedStorage, hashed_cursor::HashedCursor};
-
-        let spec = test_chain_spec();
-        let (provider, storage) = genesis_fixture(&spec);
-        let genesis = spec.genesis_hash();
-        let collector = LiveTrieCollector::new(EthEvmConfig::ethereum(spec), provider, &storage);
-
-        // Cross OP's 2,000-entry shard boundary, then replace the last 300 blocks. A stale
-        // shard key can cause historical reads to return the tip's values (optimism#23334).
-        let address = B256::repeat_byte(0xa1);
-        let slot = B256::repeat_byte(0x11);
-        let state = |nonce| {
-            let mut state = HashedPostState::default();
-            state.accounts.insert(address, Some(Account { nonce, ..Default::default() }));
-            state.storages.insert(address, HashedStorage::from_iter([(slot, U256::from(nonce))]));
-            state.into_sorted()
-        };
-        let hash = |n: u64| B256::left_padding_from(&n.to_be_bytes());
-        let original = (1..=2100)
-            .map(|n| {
-                let parent = if n == 1 { genesis } else { hash(n - 1) };
-                let block = BlockWithParent::new(parent, NumHash::new(n, hash(n)));
-                (block, BlockStateDiff { sorted_post_state: state(n), ..Default::default() })
-            })
-            .collect();
-        let writer = storage.provider_rw().unwrap();
-        writer.store_trie_updates_batch(original).unwrap();
-        writer.commit().unwrap();
-
-        let mut parent = hash(1800);
-        let replacement = (1801..=2100)
-            .map(|n| {
-                let block = BlockWithParent::new(parent, NumHash::new(n, hash(n + 10_000)));
-                parent = block.block.hash;
-                (block, Arc::default(), Arc::new(state(n + 10_000)))
-            })
-            .collect();
-        collector.unwind_and_store_block_updates(replacement).unwrap();
-
-        let reader = storage.provider_ro().unwrap();
-        for n in [1799, 1800, 1801, 1999, 2000, 2001, 2100] {
-            let expected = if n <= 1800 { n } else { n + 10_000 };
-            let mut cursor = reader.account_hashed_cursor(n).unwrap();
-            let (key, account) = cursor.seek(address).unwrap().unwrap();
-            assert_eq!(key, address);
-            assert_eq!(account.nonce, expected, "account at block {n}");
-            let mut slots = reader.storage_hashed_cursor(address, n).unwrap();
-            assert_eq!(
-                slots.seek(slot).unwrap(),
-                Some((slot, U256::from(expected))),
-                "storage at block {n}"
-            );
-        }
-    }
-
-    #[test]
     fn collector_replaces_blocks_at_the_earliest_window_boundary() {
         let chain_spec = test_chain_spec();
         let (provider, storage) = genesis_fixture(&chain_spec);

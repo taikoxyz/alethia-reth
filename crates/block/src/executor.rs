@@ -933,7 +933,7 @@ mod test {
 
         let (mut state, _) = run_etna_block(db, ctx, &[]);
 
-        // Slot 0: the whole 30,000,000 less the GAS opcode's 2. Slots 7 and 9: success flags of
+        // Slot 0: the whole 40,000,000 less the GAS opcode's 2. Slots 7 and 9: success flags of
         // reading back the beacon root and the parent hash, so both system writes ran before the
         // call.
         let recorded: Vec<U256> = (0..11u64)
@@ -942,7 +942,7 @@ mod test {
         assert_eq!(
             recorded,
             [
-                U256::from(29_999_998u64),
+                U256::from(39_999_998u64),
                 address_word(ETNA_SYSTEM_CALLER),
                 address_word(ETNA_SYSTEM_CALLER),
                 U256::from(68u64),
@@ -956,6 +956,24 @@ mod test {
             ]
         );
         assert_eq!(state.basic(ETNA_SYSTEM_CALLER).expect("db read"), None);
+    }
+
+    #[test]
+    fn etna_block_start_can_spend_more_than_30m_on_fresh_storage() {
+        let staking = etna_test_staking_address();
+        let mut db = db_with_contracts(&[]);
+        // 300 cold zero-to-nonzero writes cost about 33M under Amsterdam.
+        let mut code = Vec::new();
+        for slot in 0..300u16 {
+            code.extend([opcode::PUSH1, 1, opcode::PUSH2]);
+            code.extend(slot.to_be_bytes());
+            code.push(opcode::SSTORE);
+        }
+        insert_contract(&mut db, staking, Bytecode::new_raw(code.into()));
+        let (mut state, block) = run_etna_block(db, etna_execution_ctx(BLOCK_START_ROOT), &[]);
+        assert_eq!(state.storage(staking, U256::from(299)).unwrap(), U256::ONE);
+        assert_eq!(block.gas_used, 0);
+        assert!(block.receipts.is_empty());
     }
 
     #[test]
@@ -1034,13 +1052,13 @@ mod test {
                 "1048576",
             ),
             ("invalid opcode", &[opcode::INVALID], "halted", "reason", "InvalidFEOpcode"),
-            // Loops at offset 5 until the 30,000,000 gas run out.
+            // Loops at offset 5 until the frame runs out of gas.
             (
                 "out of gas",
                 &[opcode::JUMPDEST, opcode::PUSH1, 5, opcode::JUMP],
                 "halted",
                 "gas_used",
-                "30000000",
+                "40000000",
             ),
         ];
         let recorder = EventRecorder::default();

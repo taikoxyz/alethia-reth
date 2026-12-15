@@ -3,10 +3,10 @@
 This guide defines alethia-reth's side of the anchorless `Etna` fork: the block rules the execution
 layer enforces and the Engine API wire contract drivers use. Every built-in network leaves Etna
 unscheduled (`ForkCondition::Never`). The rules follow taiko-mono's
-[Etna `SPEC.md`](https://github.com/taikoxyz/taiko-mono/blob/b796a6ecdf7b70b7cdc2f36bc00925af59bef912/packages/protocol/docs/etna/SPEC.md)
+[Etna `SPEC.md`](https://github.com/taikoxyz/taiko-mono/blob/c2c150be52a3e67cb744e4deff838f2131a52321/packages/protocol/docs/etna/SPEC.md)
 and
-[`ANCHORLESS.md`](https://github.com/taikoxyz/taiko-mono/blob/b796a6ecdf7b70b7cdc2f36bc00925af59bef912/packages/protocol/docs/etna/ANCHORLESS.md)
-at `b796a6ec`.
+[`ANCHORLESS.md`](https://github.com/taikoxyz/taiko-mono/blob/c2c150be52a3e67cb744e4deff838f2131a52321/packages/protocol/docs/etna/ANCHORLESS.md)
+at `c2c150be`.
 
 ## Block rules
 
@@ -45,7 +45,7 @@ transaction.
 
 - The caller is `0xfffffffffffffffffffffffffffffffffffffffe`. The calldata is the selector
   `0xea987592` and the two values from the block's `extraData` as 32-byte words (68 bytes).
-- The frame gets 30,000,000 gas, with no intrinsic gas, EIP-7825 cap, fee, nonce or balance change.
+- The frame gets 40,000,000 gas, with no intrinsic gas, EIP-7825 cap, fee, nonce or balance change.
 - Transient storage starts empty. The caller, the proxy, active precompiles and the coinbase start
   warm; what the call touches is cold again for the first transaction.
 - A revert or exceptional halt discards the call's state and keeps the block valid. A call to an

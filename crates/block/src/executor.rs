@@ -2,7 +2,7 @@
 use alloy_consensus::{Transaction, TransactionEnvelope, TxReceipt};
 #[cfg(feature = "prover")]
 use alloy_consensus::{Typed2718, transaction::Recovered};
-use alloy_eips::{Encodable2718, eip7685::Requests};
+use alloy_eips::{Encodable2718, eip7685::Requests, eip7825::MAX_TX_GAS_LIMIT_OSAKA};
 use alloy_evm::{
     FromRecoveredTx, FromTxWithEncoded, RecoveredTx,
     block::GasOutput,
@@ -117,6 +117,40 @@ pub fn is_recoverable_non_anchor_tx_error(error: &BlockExecutionError) -> bool {
         )
 }
 
+/// Gas committed to a block or a transaction list. Receipts track the sender's charge separately.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BlockGas {
+    /// Gas charged before Etna, then execution gas before refunds with the calldata floor.
+    execution: u64,
+    /// Net state creation gas. Only Etna reserves this second dimension.
+    state: Option<u64>,
+}
+
+impl BlockGas {
+    /// Gas reported in the header or the pool's list estimate.
+    pub fn used(self) -> u64 {
+        self.execution.max(self.state.unwrap_or_default())
+    }
+
+    /// Largest transaction gas limit that fits both reservations (EIP-8037).
+    pub(crate) fn available(self, limit: u64) -> u64 {
+        let execution = limit - self.execution;
+        let Some(state) = self.state else { return execution };
+        // Only the execution reservation is capped. State must cover the full transaction limit.
+        let state = limit - state;
+        if execution >= MAX_TX_GAS_LIMIT_OSAKA { state } else { execution.min(state) }
+    }
+
+    /// Isolates the current list when one executor simulates several consecutive lists.
+    #[cfg(feature = "net")]
+    pub(crate) fn since(self, start: Self) -> Self {
+        Self {
+            execution: self.execution - start.execution,
+            state: self.state.zip(start.state).map(|(end, start)| end - start),
+        }
+    }
+}
+
 /// Block executor for Taiko network.
 pub struct TaikoBlockExecutor<'a, Evm, Spec, R: ReceiptBuilder> {
     /// Reference to the specification object.
@@ -133,8 +167,8 @@ pub struct TaikoBlockExecutor<'a, Evm, Spec, R: ReceiptBuilder> {
 
     /// Receipts of executed transactions.
     receipts: Vec<R::Receipt>,
-    /// Total gas used by transactions in this block.
-    gas_used: u64,
+    /// Committed block gas for admission and the header (CONS-3.1-16).
+    gas: BlockGas,
     /// Flag indicating that zk gas exhausted the block and later transactions must not run.
     zk_gas_exhausted: bool,
     /// Whether `apply_pre_execution_changes` already ran its once-per-block step: the Etna
@@ -155,7 +189,7 @@ where
         receipt_builder: R,
     ) -> Self
     where
-        Evm: TaikoAnchorEvm + TaikoZkGasEvm,
+        Evm: alloy_evm::Evm + TaikoAnchorEvm + TaikoZkGasEvm,
     {
         // The executor installs the authoritative anchor context through the anchor system
         // call in `apply_pre_execution_changes`; replay-only derivation must stay off so a
@@ -165,11 +199,12 @@ where
         // commit) in `execute_transaction_without_commit`; the wrapper's per-transact entry
         // reset must stay off or it would wipe the intrinsic charged before `transact` runs.
         evm.set_per_transact_zk_gas_reset_enabled(false);
+        let state = evm.cfg_env().enable_amsterdam_eip8037.then_some(0);
         Self {
             evm,
             ctx,
             receipts: Vec::new(),
-            gas_used: 0,
+            gas: BlockGas { execution: 0, state },
             zk_gas_exhausted: false,
             system_caller: SystemCaller::new(spec.clone()),
             spec,
@@ -259,6 +294,9 @@ where
 /// Block import, sealing and prover execution never use these hooks, so they keep stopping at the
 /// first zk gas overflow.
 pub trait TxSelectionExecutor {
+    /// Snapshots committed gas so each list can enforce its own reservations.
+    fn block_gas(&self) -> BlockGas;
+
     /// Clears the zk gas exhaustion an overflowed transaction left, so the next candidate can run.
     /// Only transaction selection may call this; block execution must keep stopping at the first
     /// overflow. Call it only between transactions, after an overflow error: it discards the
@@ -273,6 +311,11 @@ pub trait TxSelectionExecutor {
 impl<Evm: TaikoZkGasEvm, Spec: Clone, R: ReceiptBuilder> TxSelectionExecutor
     for TaikoBlockExecutor<'_, Evm, Spec, R>
 {
+    /// Returns gas committed so far, excluding discarded candidates.
+    fn block_gas(&self) -> BlockGas {
+        self.gas
+    }
+
     /// Drops the sticky exhaustion flag and discards the overflowed transaction's in-flight zk
     /// gas, keeping the committed block total.
     fn clear_zk_gas_exhaustion(&mut self) {
@@ -567,10 +610,7 @@ where
             }
         }
 
-        // The sum of the transaction's gas limit, Tg, and the gas utilized in this block prior,
-        // must be no greater than the block's gasLimit.
-        let block_available_gas = self.evm.block().gas_limit() - self.gas_used;
-
+        let block_available_gas = self.gas.available(self.evm.block().gas_limit());
         if tx.tx().gas_limit() > block_available_gas {
             return Err(BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
                 transaction_gas_limit: tx.tx().gas_limit(),
@@ -635,11 +675,18 @@ where
     fn commit_transaction(&mut self, output: Self::Result) -> GasOutput {
         let EthTxResult { result: ResultAndState { result, state }, tx_type, .. } = output;
 
-        let gas_used = result.tx_gas_used();
+        let gas =
+            GasOutput::with_state_gas(result.tx_gas_used(), result.gas().block_state_gas_used());
         self.commit_current_transaction_zk_gas();
 
-        // append gas used
-        self.gas_used += gas_used;
+        if let Some(state_gas) = &mut self.gas.state {
+            self.gas.execution += result.gas().block_regular_gas_used();
+            *state_gas += gas.state_gas_used();
+        } else {
+            self.gas.execution += gas.tx_gas_used();
+        }
+        let cumulative_gas_used =
+            self.receipts.last().map_or(0, TxReceipt::cumulative_gas_used) + gas.tx_gas_used();
 
         // Push transaction changeset and calculate header bloom filter for receipt.
         self.receipts.push(self.receipt_builder.build_receipt(ReceiptBuilderCtx {
@@ -647,13 +694,13 @@ where
             evm: &self.evm,
             result,
             state: &state,
-            cumulative_gas_used: self.gas_used,
+            cumulative_gas_used,
         }));
 
         // Commit the state changes.
         self.evm.db_mut().commit(state);
 
-        GasOutput::new(gas_used)
+        gas
     }
 
     /// Applies any necessary changes after executing the block's transactions, completes execution
@@ -666,7 +713,7 @@ where
             BlockExecutionResult {
                 receipts: self.receipts,
                 requests: Requests::default(),
-                gas_used: self.gas_used,
+                gas_used: self.gas.used(),
                 blob_gas_used: 0,
             },
         ))
@@ -773,8 +820,8 @@ mod test {
         testutil::{
             BENCH_LIMIT_TARGET, BENCH_SUCCESS_TARGET, FailingStorageDb, db_with_contracts,
             etna_chain_spec, etna_evm_env, etna_execution_ctx, etna_test_staking_address,
-            insert_contract, insert_system_contracts, recovered_tx, slot_recorder_bytecode,
-            unzen_chain_spec, unzen_evm_env, unzen_execution_ctx,
+            insert_contract, insert_system_contracts, recovered_tx, recovered_tx_with_gas_limit,
+            slot_recorder_bytecode, unzen_chain_spec, unzen_evm_env, unzen_execution_ctx,
         },
     };
     use alethia_reth_chainspec::spec::TaikoChainSpec;
@@ -933,7 +980,7 @@ mod test {
 
         let (mut state, _) = run_etna_block(db, ctx, &[]);
 
-        // Slot 0: the whole 30,000,000 less the GAS opcode's 2. Slots 7 and 9: success flags of
+        // Slot 0: the whole 40,000,000 less the GAS opcode's 2. Slots 7 and 9: success flags of
         // reading back the beacon root and the parent hash, so both system writes ran before the
         // call.
         let recorded: Vec<U256> = (0..11u64)
@@ -942,7 +989,7 @@ mod test {
         assert_eq!(
             recorded,
             [
-                U256::from(29_999_998u64),
+                U256::from(39_999_998u64),
                 address_word(ETNA_SYSTEM_CALLER),
                 address_word(ETNA_SYSTEM_CALLER),
                 U256::from(68u64),
@@ -956,6 +1003,24 @@ mod test {
             ]
         );
         assert_eq!(state.basic(ETNA_SYSTEM_CALLER).expect("db read"), None);
+    }
+
+    #[test]
+    fn etna_block_start_can_spend_more_than_30m_on_fresh_storage() {
+        let staking = etna_test_staking_address();
+        let mut db = db_with_contracts(&[]);
+        // 300 cold zero-to-nonzero writes cost about 33M under Amsterdam.
+        let mut code = Vec::new();
+        for slot in 0..300u16 {
+            code.extend([opcode::PUSH1, 1, opcode::PUSH2]);
+            code.extend(slot.to_be_bytes());
+            code.push(opcode::SSTORE);
+        }
+        insert_contract(&mut db, staking, Bytecode::new_raw(code.into()));
+        let (mut state, block) = run_etna_block(db, etna_execution_ctx(BLOCK_START_ROOT), &[]);
+        assert_eq!(state.storage(staking, U256::from(299)).unwrap(), U256::ONE);
+        assert_eq!(block.gas_used, 0);
+        assert!(block.receipts.is_empty());
     }
 
     #[test]
@@ -1034,13 +1099,13 @@ mod test {
                 "1048576",
             ),
             ("invalid opcode", &[opcode::INVALID], "halted", "reason", "InvalidFEOpcode"),
-            // Loops at offset 5 until the 30,000,000 gas run out.
+            // Loops at offset 5 until the frame runs out of gas.
             (
                 "out of gas",
                 &[opcode::JUMPDEST, opcode::PUSH1, 5, opcode::JUMP],
                 "halted",
                 "gas_used",
-                "30000000",
+                "40000000",
             ),
         ];
         let recorder = EventRecorder::default();
@@ -1208,7 +1273,7 @@ mod test {
         let caller = Address::with_last_byte(0x31);
         let probe = Address::with_last_byte(0xC0);
         // Stores the gas difference around `PUSH20 staking BALANCE POP GAS`, which is the BALANCE
-        // cost plus 7: 107 for a warm address and 2,607 for a cold one.
+        // cost plus 7: 107 for a warm address and 3,007 for a cold one.
         let mut balance_cost = vec![opcode::GAS, opcode::PUSH20];
         balance_cost.extend_from_slice(staking.as_slice());
         balance_cost.extend_from_slice(&[
@@ -1229,7 +1294,7 @@ mod test {
         );
 
         assert_eq!(state.storage(staking, U256::ZERO).expect("db read"), U256::from(1u64));
-        assert_eq!(state.storage(probe, U256::ZERO).expect("db read"), U256::from(2_607u64));
+        assert_eq!(state.storage(probe, U256::ZERO).expect("db read"), U256::from(3_007u64));
     }
 
     #[test]
@@ -1319,10 +1384,63 @@ mod test {
     }
 
     #[test]
+    fn etna_caps_only_the_execution_reservation() {
+        let limit = 45_000_000;
+        let cap = MAX_TX_GAS_LIMIT_OSAKA;
+        let gas = |remaining| BlockGas { execution: limit - remaining, state: Some(183_600) };
+        assert_eq!(gas(cap).available(limit), limit - 183_600);
+        assert_eq!(gas(cap - 1).available(limit), cap - 1);
+    }
+
+    #[test]
+    fn etna_header_counts_the_dominant_dimension_and_receipts_count_both() {
+        let probe = Address::with_last_byte(0xc0);
+        let mut db = db_with_contracts(&[(BENCH_CALLER, 0)]);
+        // A Taiko header has no slot number. Store one only if SLOTNUM returns zero.
+        insert_contract(
+            &mut db,
+            probe,
+            slot_recorder_bytecode(&[&[opcode::SLOTNUM, opcode::ISZERO]]),
+        );
+        let mut state = State::builder().with_database(db).build();
+        let state_gas = 64 * 1_530;
+        let mut env = etna_evm_env();
+        env.block_env.gas_limit = 5_000_000 + state_gas;
+        let evm = TaikoEvmFactory.create_evm(&mut state, env);
+        let mut executor = TaikoBlockExecutor::new(
+            evm,
+            etna_execution_ctx(BLOCK_START_ROOT),
+            Arc::new(etna_chain_spec()),
+            RethReceiptBuilder::default(),
+        );
+        executor.apply_pre_execution_changes().unwrap();
+        let gas = executor.execute_transaction(recovered_tx(BENCH_CALLER, probe, 0, 1)).unwrap();
+        // The second transaction must reserve its entire limit in the state dimension.
+        let second =
+            |limit| recovered_tx_with_gas_limit(BENCH_CALLER, BENCH_SUCCESS_TARGET, 1, 1, limit);
+        assert!(matches!(
+            executor.execute_transaction(second(5_000_001)),
+            Err(BlockExecutionError::Validation(
+                BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
+                    block_available_gas: 5_000_000,
+                    ..
+                }
+            ))
+        ));
+        let next = executor.execute_transaction(second(5_000_000)).unwrap();
+        let (_, block) = executor.finish().unwrap();
+
+        let charged = 15_000 + 2 + 3 + 3 + 2_100 + 10_000 + state_gas;
+        assert_eq!(gas.state_gas_used(), state_gas);
+        assert_eq!(gas.tx_gas_used(), charged);
+        assert_eq!(block.receipts[0].cumulative_gas_used, charged);
+        assert_eq!(next.tx_gas_used(), 15_009);
+        assert_eq!(block.receipts[1].cumulative_gas_used, charged + 15_009);
+        assert_eq!(block.gas_used, state_gas);
+    }
+
+    #[test]
     fn etna_pre_execution_shares_fees_without_anchor_exemption() {
-        // The factory's fee context gives the beneficiary the whole base fee (21_000 * 10 =
-        // 210_000, treasury 0), and without the anchor marker a golden-touch call to the treasury
-        // pays fees.
         let golden = Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS);
         let treasury = get_treasury_address(167);
         let mut state = State::builder().with_database(db_with_contracts(&[(golden, 0)])).build();
@@ -1341,15 +1459,15 @@ mod test {
         let result = executor
             .execute_transaction_without_commit(recovered_tx(golden, treasury, 0, 10))
             .unwrap();
-        assert_eq!(result.result.result.tx_gas_used(), 21_000);
+        assert_eq!(result.result.result.tx_gas_used(), 15_000);
         assert_eq!(
             result.result.state[&golden].info.balance,
-            U256::from(10_000_000_000u64 - 210_000)
+            U256::from(10_000_000_000u64 - 150_000)
         );
         assert_eq!(result.result.state[&treasury].info.balance, U256::ZERO);
         assert_eq!(
             result.result.state[&Address::with_last_byte(0xBB)].info.balance,
-            U256::from(210_000)
+            U256::from(150_000)
         );
     }
 

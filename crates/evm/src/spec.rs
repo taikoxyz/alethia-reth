@@ -19,7 +19,7 @@ pub enum TaikoSpecId {
     SHASTA,
     /// Unzen hard fork for the Taiko network
     UNZEN,
-    /// Etna anchorless Osaka hard fork.
+    /// Etna anchorless hard fork with Amsterdam EVM rules.
     ETNA,
 }
 
@@ -28,7 +28,8 @@ impl TaikoSpecId {
     pub const fn into_eth_spec(self) -> SpecId {
         match self {
             Self::GENESIS | Self::ONTAKE | Self::PACAYA | Self::SHASTA => SpecId::SHANGHAI,
-            Self::UNZEN | Self::ETNA => SpecId::OSAKA,
+            Self::UNZEN => SpecId::OSAKA,
+            Self::ETNA => SpecId::AMSTERDAM,
         }
     }
 
@@ -154,6 +155,6 @@ mod tests {
     fn test_etna_spec_id_mappings() {
         assert_eq!(TaikoSpecId::from_str(name::ETNA).unwrap(), TaikoSpecId::ETNA);
         assert_eq!(<&str>::from(TaikoSpecId::ETNA), name::ETNA);
-        assert_eq!(SpecId::from(TaikoSpecId::ETNA), SpecId::OSAKA);
+        assert_eq!(SpecId::from(TaikoSpecId::ETNA), SpecId::AMSTERDAM);
     }
 }

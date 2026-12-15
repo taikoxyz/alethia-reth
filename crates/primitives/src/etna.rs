@@ -26,7 +26,7 @@ pub const ETNA_BLOCK_START_CALLDATA_LEN: usize = 68;
 
 /// Gas the block-start call's frame gets, exactly: no intrinsic gas is charged and no transaction
 /// gas cap applies.
-pub const ETNA_BLOCK_START_CALL_GAS: u64 = 30_000_000;
+pub const ETNA_BLOCK_START_CALL_GAS: u64 = 40_000_000;
 
 /// Caller of the block-start call, the system address the EIP-4788 and EIP-2935 writes also use.
 pub const ETNA_SYSTEM_CALLER: Address = address!("0xfffffffffffffffffffffffffffffffffffffffe");

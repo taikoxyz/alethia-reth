@@ -1,11 +1,19 @@
-//! Reth component builders (executor, network, consensus) for Taiko node composition.
-use std::{fmt::Debug, future, sync::Arc};
+//! Reth component builders for the Taiko node.
+use std::{
+    fmt::Debug,
+    future,
+    sync::{Arc, atomic::Ordering},
+};
 
 use alethia_reth_block::config::TaikoEvmConfig;
-use alethia_reth_chainspec::spec::TaikoChainSpec;
+use alethia_reth_chainspec::{
+    hardfork::{TaikoHardfork, TaikoHardforks},
+    spec::TaikoChainSpec,
+};
 use alethia_reth_consensus::validation::{TaikoBeaconConsensus, TaikoBlockReader};
 use alethia_reth_primitives::engine::TaikoEngineTypes;
 use alloy_primitives::B256;
+use futures_util::StreamExt;
 use reth::{
     args::JitArgs,
     network::{EthNetworkPrimitives, NetworkHandle, PeersInfo},
@@ -15,10 +23,11 @@ use reth_ethereum::{EthPrimitives, PooledTransactionVariant};
 use reth_node_api::{FullNodeTypes, NodeTypes, TxTy};
 use reth_node_builder::{
     BuilderContext,
-    components::{ConsensusBuilder, ExecutorBuilder, NetworkBuilder},
+    components::{ConsensusBuilder, ExecutorBuilder, NetworkBuilder, PoolBuilder},
 };
+use reth_node_ethereum::node::EthereumPoolBuilder;
 use reth_primitives_traits::{AlloyBlockHeader, Block};
-use reth_provider::BlockReader;
+use reth_provider::{BlockReader, BlockReaderIdExt, CanonStateSubscriptions};
 use tracing::info;
 
 /// A builder for the Taiko block executor.
@@ -59,6 +68,53 @@ where
         future::ready(
             reject_jit_args(&ctx.config().jit).map(|()| TaikoEvmConfig::new(ctx.chain_spec())),
         )
+    }
+}
+
+/// Uses Etna activation for the pool's Amsterdam intrinsic gas check. The Ethereum
+/// hardfork stays unscheduled because it would also require block access lists.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TaikoPoolBuilder;
+
+impl<Node> PoolBuilder<Node, TaikoEvmConfig> for TaikoPoolBuilder
+where
+    Node: FullNodeTypes<Types: NodeTypes<ChainSpec = TaikoChainSpec, Primitives = EthPrimitives>>,
+{
+    /// The standard Ethereum transaction pool and validator.
+    type Pool = <EthereumPoolBuilder as PoolBuilder<Node, TaikoEvmConfig>>::Pool;
+
+    /// Initializes the pool at the current tip and follows canonical changes across Etna.
+    async fn build_pool(
+        self,
+        ctx: &BuilderContext<Node>,
+        evm_config: TaikoEvmConfig,
+    ) -> eyre::Result<Self::Pool> {
+        let pool = EthereumPoolBuilder::default().build_pool(ctx, evm_config).await?;
+        let etna = ctx.chain_spec().taiko_fork_activation(TaikoHardfork::Etna);
+        let Some(activation) = etna.as_timestamp() else { return Ok(pool) };
+
+        let validator = Arc::clone(&pool.validator().validator);
+        let tracker = validator.fork_tracker();
+        tracker.amsterdam.store(tracker.tip_timestamp() >= activation, Ordering::Relaxed);
+        if activation == 0 {
+            return Ok(pool);
+        }
+
+        let mut updates = ctx.provider().canonical_state_stream();
+        ctx.task_executor().spawn_task(async move {
+            let tracker = validator.fork_tracker();
+            while let Some(update) = updates.next().await {
+                let timestamp = match update.tip_checked() {
+                    Some(tip) => tip.timestamp(),
+                    None => {
+                        let Ok(Some(head)) = validator.client().latest_header() else { continue };
+                        head.timestamp
+                    }
+                };
+                tracker.amsterdam.store(timestamp >= activation, Ordering::Relaxed);
+            }
+        });
+        Ok(pool)
     }
 }
 

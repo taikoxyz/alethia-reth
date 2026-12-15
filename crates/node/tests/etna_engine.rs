@@ -4,6 +4,20 @@ use alloy_primitives::B256;
 use reth_chainspec::EthChainSpec;
 use support::*;
 
+// Fork choice can return before the pool processes the canonical head notification.
+async fn wait_for_pool_fork(node: &TestNode, etna: bool) -> eyre::Result<()> {
+    use tokio::time::{Duration, sleep, timeout};
+
+    let tracker = node.pool.validator().validator.fork_tracker();
+    timeout(Duration::from_secs(5), async {
+        while tracker.is_amsterdam_activated() != etna {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
 #[test]
 fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
     run_live_test(async {
@@ -50,6 +64,17 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         assert!(recovered.status.is_valid(), "honest hash was poisoned: {recovered:?}");
         canonicalize(&cb, genesis, &legacy).await?;
         let http = a.rpc_server_handle().http_client().unwrap();
+        let transfer = sign_eip1559(
+            POOL_SENDER_KEY,
+            0,
+            7,
+            15_000,
+            0,
+            Address::with_last_byte(0x99),
+            Bytes::new(),
+        );
+        let err = send_raw(&http, &transfer).await.unwrap_err();
+        assert!(err.to_string().contains("intrinsic gas too low"), "{err}");
         // A pending Etna child of the seven-byte legacy parent has no L1 root: null, not an error.
         assert_eq!(
             http.request::<serde_json::Value, _>(
@@ -65,11 +90,21 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
             legacy.block.header(),
             with_txs(
                 fixture_attributes(100),
-                &[signed_tx(1, false, Address::with_last_byte(0x21), Bytes::new())],
+                &[sign_eip1559(
+                    GOLDEN_TOUCH_KEY,
+                    1,
+                    7,
+                    204_600,
+                    1,
+                    Address::with_last_byte(0x98),
+                    Bytes::new(),
+                )],
             ),
         )
         .await?;
         assert_eq!(activation.block.extra_data, activation.attrs.block_metadata.extra_data);
+        // The new account costs 120 state bytes. The receipt also charges 21,000 execution gas.
+        assert_eq!(activation.block.gas_used, 183_600);
         // A has not seen `activation`: forged commitments are INVALID statuses, not RPC errors.
         let v4 = |payload: serde_json::Value| {
             ca.request::<PayloadStatus, _>(
@@ -77,6 +112,15 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
                 rpc_params![payload, Vec::<B256>::new(), activation.root, Vec::<Bytes>::new()],
             )
         };
+        // Even a self-consistent hash must be rejected if it uses receipt gas in the header.
+        let mut wrong = activation.block.clone().into_block();
+        wrong.header.gas_used = 204_600;
+        let mut payload = activation.payload.clone();
+        payload["gasUsed"] =
+            serde_json::to_value(alloy_primitives::U64::from(wrong.header.gas_used))?;
+        payload["blockHash"] = serde_json::to_value(wrong.header.hash_slow())?;
+        let status = v4(payload).await?;
+        assert!(status.status.is_invalid(), "{status:?}");
         // A Shasta-shaped extraData and the old 13-byte layout without a miss bitmap are INVALID.
         for extra_data in [
             Bytes::from_static(&[0; 7]),
@@ -106,6 +150,7 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
             )
             .await?;
         let receipts = a.provider.receipts_by_block(activation.block.hash().into())?.unwrap();
+        assert_eq!(receipts[0].cumulative_gas_used, 204_600);
         let gas = U256::from(receipts[0].cumulative_gas_used);
         let result = &traces[0]["result"];
         let balance = |section: &str, address: Address| -> U256 {
@@ -117,12 +162,15 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         let sender = Address::from(alethia_reth_primitives::addresses::TAIKO_GOLDEN_TOUCH_ADDRESS);
         let beneficiary = activation.block.beneficiary;
         let fee = gas * U256::from(activation.block.base_fee_per_gas.unwrap() + 7);
-        assert_eq!(balance("pre", sender) - balance("post", sender), fee);
+        assert_eq!(balance("pre", sender) - balance("post", sender), fee + U256::ONE);
         // Etna extraData[0] is 100, so the beneficiary also receives the whole base fee, and
         // `blockValue` reports exactly that revenue. The block meters no zk gas.
         assert_eq!(balance("post", beneficiary) - balance("pre", beneficiary), fee);
         assert_eq!(activation.block_value, fee);
         assert_eq!(activation.block.difficulty, U256::ZERO);
+        wait_for_pool_fork(&a, true).await?;
+        assert_eq!(send_raw(&http, &transfer).await?, *transfer.tx_hash());
+        wait_for_pool_fork(&b, true).await?;
         // A builds the alternative legacy branch, and both nodes reorg to it.
         fcu(&ca, genesis, genesis, None).await?;
         let alternative =
@@ -130,6 +178,10 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         for client in [&ca, &cb] {
             canonicalize(client, genesis, &alternative).await?;
         }
+        let http_b = b.rpc_server_handle().http_client().unwrap();
+        wait_for_pool_fork(&b, false).await?;
+        let err = send_raw(&http_b, &transfer).await.unwrap_err();
+        assert!(err.to_string().contains("intrinsic gas too low"), "{err}");
         let forward =
             build(&ca, spec.clone(), alternative.block.header(), fixture_attributes(101)).await?;
         for client in [&ca, &cb] {
@@ -149,6 +201,50 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
             Some(U256::from(1))
         );
         assert_execution_parity(&b, &forward).await?;
+        wait_for_pool_fork(&b, true).await?;
+        assert_eq!(send_raw(&http_b, &transfer).await?, *transfer.tx_hash());
+        Ok(())
+    })
+}
+
+/// CONS-3.1-16.l/n: at 45M the 245th transfer cannot reserve 204,600 in the 201,600 left.
+#[test]
+fn etna_receipts_can_exceed_the_block_limit() -> eyre::Result<()> {
+    run_live_test(async {
+        use alloy_primitives::{Address, Bytes, U256};
+        use reth_storage_api::ReceiptProvider;
+        let spec = fixture_chain_spec();
+        let node = launch_test_node(spec.clone()).await?;
+        let client = node.auth_server_handle().http_client();
+        let genesis = spec.genesis_hash();
+        fcu(&client, genesis, genesis, None).await?;
+        let txs: Vec<_> = (1..=245u8)
+            .map(|i| {
+                sign_eip1559(
+                    POOL_SENDER_KEY,
+                    u64::from(i - 1),
+                    7,
+                    204_600,
+                    1,
+                    Address::repeat_byte(i),
+                    Bytes::new(),
+                )
+            })
+            .collect();
+        let mut attrs = with_txs(fixture_attributes(100), &txs);
+        attrs.block_metadata.gas_limit = 45_000_000;
+        let built = build(&client, spec.clone(), spec.genesis_header(), attrs).await?;
+        assert_eq!(built.block.body().transactions.len(), 244);
+        assert_eq!(built.block.gas_used, 244 * 183_600);
+        canonicalize(&client, genesis, &built).await?;
+        let receipts = node.provider.receipts_by_block(built.block.hash().into())?.unwrap();
+        let charged = receipts.last().unwrap().cumulative_gas_used;
+        assert_eq!(charged, 244 * 204_600);
+        assert_eq!(
+            built.block_value,
+            U256::from(charged) * U256::from(built.block.base_fee_per_gas.unwrap() + 7)
+        );
+        assert_execution_parity(&node, &built).await?;
         Ok(())
     })
 }
@@ -187,7 +283,7 @@ fn devnet_etna_genesis_serves_preselection_and_pending_simulation() -> eyre::Res
         );
         assert_eq!(
             http.request::<Value, _>("eth_estimateGas", rpc_params![&tx, "pending"]).await?,
-            json!("0x5208")
+            json!("0x3a98")
         );
         // No authoritative L1 root exists for a local pending block, so it stays null.
         assert_eq!(
@@ -289,7 +385,7 @@ fn etna_given_list_preserves_driver_order_and_obeys_the_byte_limit() -> eyre::Re
         // A transaction that would take the block past the Etna byte bound is left out, though
         // its gas limit covers the calldata floor.
         let calldata = Bytes::from(vec![0; ETNA_MAX_BLOCK_BYTES as usize]);
-        let oversized = sign_eip1559(POOL_SENDER_KEY, 0, 7, 2_000_000, target, calldata);
+        let oversized = sign_eip1559(POOL_SENDER_KEY, 0, 7, 2_000_000, 0, target, calldata);
         let bounded = build_on_genesis(with_txs(attrs.clone(), &[fi, oversized])).await?;
         assert_eq!(hashes(&bounded), [fi_hash]);
 

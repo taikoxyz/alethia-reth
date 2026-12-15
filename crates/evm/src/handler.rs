@@ -77,6 +77,7 @@ where
             .map_err(From::from)
     }
 
+    /// Returns unused gas to fee-paying callers, including any EIP-8037 reservoir.
     #[inline]
     fn reimburse_caller(
         &self,
@@ -145,14 +146,11 @@ fn reward_beneficiary<CTX: ContextTr>(
     // transaction.
     let tx_caller: Address = context.tx().caller();
     let tx_nonce = context.tx().nonce();
-    // Reward beneficiary.
-    context.journal_mut().balance_incr(
-        beneficiary,
-        U256::from(
-            coinbase_gas_price *
-                gas.total_gas_spent().saturating_sub(gas.refunded() as u64) as u128,
-        ),
-    )?;
+    // The EIP-8037 reservoir is unused gas. Exclude it from both tip and base fee.
+    let charged_gas = u128::from(gas.used().saturating_sub(gas.reservoir()));
+    context
+        .journal_mut()
+        .balance_incr(beneficiary, U256::from(coinbase_gas_price * charged_gas))?;
 
     // If the extra execution context is provided, which means we are building an L2 block,
     // we share the base fee income with the coinbase and treasury.
@@ -175,10 +173,7 @@ fn reward_beneficiary<CTX: ContextTr>(
             get_treasury_address(context.cfg().chain_id()),
         ) {
             if ctx.has_authoritative_fee_context() {
-                // Total base fee income; guard against underflow if refunded exceeds spent.
-                let spent_minus_refund =
-                    gas.total_gas_spent().saturating_sub(gas.refunded() as u64);
-                let total_fee = U256::from(basefee.saturating_mul(spent_minus_refund as u128));
+                let total_fee = U256::from(basefee.saturating_mul(charged_gas));
 
                 // Share the base fee income with the coinbase and treasury.
                 let fee_coinbase = total_fee.saturating_mul(U256::from(ctx.base_fee_share_pctg())) /
@@ -326,12 +321,11 @@ pub fn reimburse_caller<CTX: ContextTr>(
         additional_refund
     );
 
-    // Return balance of not spend gas.
+    let reimbursable = gas.remaining() + gas.reservoir() + gas.refunded() as u64;
     context.journal_mut().balance_incr(
         caller,
-        U256::from(
-            effective_gas_price.saturating_mul((gas.remaining() + gas.refunded() as u64) as u128),
-        ) + additional_refund,
+        U256::from(effective_gas_price.saturating_mul(u128::from(reimbursable))) +
+            additional_refund,
     )?;
 
     Ok(())

@@ -446,7 +446,7 @@ where
                             .collect::<Result<Vec<_>, _>>()?;
                         Ok(PreBuiltTxList {
                             tx_list,
-                            estimated_gas_used: list.total_gas_used,
+                            estimated_gas_used: list.gas.used(),
                             bytes_length: list.total_da_bytes,
                         })
                     })

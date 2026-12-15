@@ -376,6 +376,7 @@ pub fn sign_eip1559(
     nonce: u64,
     tip: u128,
     gas_limit: u64,
+    value: u64,
     target: Address,
     input: Bytes,
 ) -> reth_ethereum_primitives::TransactionSigned {
@@ -389,7 +390,7 @@ pub fn sign_eip1559(
         max_fee_per_gas: 1_000_000_000,
         max_priority_fee_per_gas: tip,
         to: target.into(),
-        value: U256::ZERO,
+        value: U256::from(value),
         access_list: Default::default(),
         input,
     };
@@ -403,7 +404,7 @@ pub fn signed_tx(
     target: Address,
     input: Bytes,
 ) -> reth_ethereum_primitives::TransactionSigned {
-    sign_eip1559(GOLDEN_TOUCH_KEY, nonce, if anchor { 0 } else { 7 }, 1_000_000, target, input)
+    sign_eip1559(GOLDEN_TOUCH_KEY, nonce, if anchor { 0 } else { 7 }, 1_000_000, 0, target, input)
 }
 
 /// An EIP-1559 transaction with tip 7 signed by `key`.
@@ -413,7 +414,7 @@ pub fn signed_tx_with_key(
     target: Address,
     input: Bytes,
 ) -> reth_ethereum_primitives::TransactionSigned {
-    sign_eip1559(key, nonce, 7, 1_000_000, target, input)
+    sign_eip1559(key, nonce, 7, 1_000_000, 0, target, input)
 }
 
 /// Submits `tx` to the node's pool through `eth_sendRawTransaction`.

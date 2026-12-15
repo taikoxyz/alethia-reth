@@ -3,10 +3,10 @@
 This guide defines alethia-reth's side of the anchorless `Etna` fork: the block rules the execution
 layer enforces and the Engine API wire contract drivers use. Every built-in network leaves Etna
 unscheduled (`ForkCondition::Never`). The rules follow taiko-mono's
-[Etna `SPEC.md`](https://github.com/taikoxyz/taiko-mono/blob/c2c150be52a3e67cb744e4deff838f2131a52321/packages/protocol/docs/etna/SPEC.md)
+[Etna `SPEC.md`](https://github.com/taikoxyz/taiko-mono/blob/9249033e66bf2cf9737e9df0d5cd4c6ce8b63cf7/packages/protocol/docs/etna/SPEC.md)
 and
-[`ANCHORLESS.md`](https://github.com/taikoxyz/taiko-mono/blob/c2c150be52a3e67cb744e4deff838f2131a52321/packages/protocol/docs/etna/ANCHORLESS.md)
-at `c2c150be`.
+[`ANCHORLESS.md`](https://github.com/taikoxyz/taiko-mono/blob/9249033e66bf2cf9737e9df0d5cd4c6ce8b63cf7/packages/protocol/docs/etna/ANCHORLESS.md)
+at `9249033e`.
 
 ## Block rules
 
@@ -45,7 +45,8 @@ transaction.
 
 - The caller is `0xfffffffffffffffffffffffffffffffffffffffe`. The calldata is the selector
   `0xea987592` and the two values from the block's `extraData` as 32-byte words (68 bytes).
-- The frame gets 40,000,000 gas, with no intrinsic gas, EIP-7825 cap, fee, nonce or balance change.
+- Execution and state share 40,000,000 gas. The reservoir starts empty. The call has no intrinsic
+  gas, EIP-7825 cap, fee, nonce or balance change.
 - Transient storage starts empty. The caller, the proxy, active precompiles and the coinbase start
   warm; what the call touches is cold again for the first transaction.
 - A revert or exceptional halt discards the call's state and keeps the block valid. A call to an
@@ -64,9 +65,15 @@ address.
 
 ### Gas limits and base fee
 
-Etna uses Amsterdam transaction gas costs and refunds unused state gas. The header's `gasUsed`
-remains the sum of gas charged to included transactions (CONS-3.1-16). This is also the final
-cumulative receipt gas and the basis for the fee recipient's revenue in `getPayloadV5`.
+Etna tracks execution and state gas separately (CONS-3.1-16, EIP-8037 and EIP-7778). Both start
+at zero. A transaction with gas limit `L` must fit `min(L, 2^24)` in the remaining execution budget
+and all of `L` in the remaining state budget. Each budget starts at the block gas limit.
+
+Execution gas counts the greater of pre-refund execution cost and the calldata floor. State gas
+counts net state creation after refills. The header's `gasUsed` is the larger of the two block
+totals. Receipts accumulate gas charged after refunds and the calldata floor. Their cumulative
+gas can exceed the block gas limit. For example, a transfer creating an account costs 21,000
+execution gas and 183,600 state gas. Alone it gives a header of 183,600 and a receipt of 204,600.
 
 Etna targets carry no 1,000,000-gas anchor reserve in `blockMetadata.gasLimit` or `taikoAuth`'s
 `blockMaxGasLimit`. EIP-4396 uses the raw parent `gasLimit` and `gasUsed`. The block-time target is
@@ -105,8 +112,8 @@ withdrawals and the transaction-list hash. taiko-client-rs computes IDs with `pa
 
 An Etna import is `newPayloadV4(getPayloadV5.executionPayload, [], root, [])`, where `root` is the
 one sent with the FCU that returned the payload ID: the V5 envelope does not include it. Both side
-arrays must be empty. `getPayloadV5.blockValue` is the beneficiary's revenue: the priority fees plus
-`baseFeePerGas × gasUsed`, since Etna pays it every base fee.
+arrays must be empty. `getPayloadV5.blockValue` sums the priority fees and the full base fees
+charged on receipt gas. An empty block pays zero.
 
 ### Error contract
 

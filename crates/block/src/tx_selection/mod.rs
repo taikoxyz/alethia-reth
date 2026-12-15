@@ -27,7 +27,7 @@ use self::{
     },
     overflow::ZkGasBudgetExceeded,
 };
-use crate::executor::{TxSelectionExecutor, is_zk_gas_limit_exceeded};
+use crate::executor::{BlockGas, TxSelectionExecutor, is_zk_gas_limit_exceeded};
 
 /// DA-limit checking and adaptive zlib sizing helpers.
 mod limits;
@@ -106,8 +106,8 @@ pub struct ExecutedTx {
 pub struct ExecutedTxList {
     /// The executed transactions in this list.
     pub transactions: Vec<ExecutedTx>,
-    /// Total gas used by all transactions in this list.
-    pub total_gas_used: u64,
+    /// Block gas attributable to this list alone.
+    pub gas: BlockGas,
     /// Total DA bytes used by all transactions in this list.
     pub total_da_bytes: u64,
     /// Summed [`etna_tx_length`] of this list's transactions.
@@ -202,6 +202,7 @@ where
     let mut best_txs = pool
         .best_transactions_with_attributes(BestTransactionsAttributes::new(config.base_fee, None));
 
+    let mut list_start = builder.executor().block_gas();
     let mut lists = vec![ExecutedTxList::default()];
     // Per-list state for adaptive DA size calibration.
     let mut da_guard_states = vec![DaRatioState::default()];
@@ -313,6 +314,7 @@ where
                 continue;
             }
             // Start a new list
+            list_start = builder.executor().block_gas();
             lists.push(ExecutedTxList::default());
             da_guard_states.push(DaRatioState::default());
 
@@ -397,7 +399,7 @@ where
             overflows.forget(&tx_hash);
         }
         let current = lists.last_mut().ok_or_else(lists_empty_error)?;
-        current.total_gas_used += gas_used;
+        current.gas = builder.executor().block_gas().since(list_start);
         current.total_da_bytes += da_size;
         current.total_tx_bytes += tx_bytes;
         current.transactions.push(ExecutedTx { tx, gas_used, da_size });
@@ -434,8 +436,9 @@ mod tests {
         testutil::{
             BENCH_LIMIT_TARGET, BENCH_NEAR_LIMIT_TARGET, BENCH_SMALL_LIMIT_TARGET,
             BENCH_SUCCESS_TARGET, BENCH_SWITCH_TARGET, ExecutorBackedBuilder, db_with_contracts,
-            recovered_tx, recovered_tx_with_gas_limit, recovered_tx_with_input, unzen_chain_spec,
-            unzen_evm_env, unzen_execution_ctx,
+            etna_chain_spec, etna_evm_env, etna_execution_ctx, recovered_tx,
+            recovered_tx_with_gas_limit, recovered_tx_with_input, unzen_chain_spec, unzen_evm_env,
+            unzen_execution_ctx,
         },
     };
     use alethia_reth_evm::{
@@ -651,6 +654,45 @@ mod tests {
         };
         assert!(with_reserve[0].transactions.is_empty());
         assert_eq!(with_reserve_zk_gas, 2_000_000);
+    }
+
+    #[test]
+    fn etna_pool_reserves_state_gas_per_list_and_restarts_both_totals() {
+        let caller = BENCH_INCLUDED_CALLER;
+        let pool = testing_pool();
+        let write =
+            recovered_tx_with_input(caller, BENCH_SWITCH_TARGET, 0, 10, Bytes::from_static(&[1]));
+        let fits = recovered_tx(caller, BENCH_SUCCESS_TARGET, 1, 10);
+        let next = recovered_tx_with_gas_limit(caller, BENCH_SUCCESS_TARGET, 2, 10, 5_000_001);
+        add_to_pool(&pool, [write, fits, next]);
+
+        let mut state = State::builder().with_database(db_with_contracts(&[(caller, 0)])).build();
+        let evm = TaikoEvmFactory.create_evm(&mut state, etna_evm_env());
+        let executor = TaikoBlockExecutor::new(
+            evm,
+            etna_execution_ctx(B256::ZERO),
+            Arc::new(etna_chain_spec()),
+            RethReceiptBuilder::default(),
+        );
+        let mut builder = ExecutorBackedBuilder { executor };
+        let config = TxSelectionConfig {
+            gas_limit_per_list: 5_000_000 + 97_920,
+            ..overflow_test_config(2, B256::ZERO)
+        };
+        let outcome = select_and_execute_pool_transactions(
+            &mut builder,
+            &pool,
+            &config,
+            &ZkOverflowMemory::default(),
+            || false,
+        )
+        .unwrap();
+        let SelectionOutcome::Completed(lists) = outcome else { panic!("selection cancelled") };
+        assert_eq!(lists.len(), 2);
+        assert_eq!(lists[0].transactions.len(), 2);
+        assert_eq!(lists[0].gas.used(), 97_920);
+        assert_eq!(lists[1].transactions.len(), 1);
+        assert_eq!(lists[1].gas.used(), 15_009);
     }
 
     #[test]

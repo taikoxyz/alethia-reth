@@ -249,7 +249,7 @@ pub(super) fn exceeds_list_limits(
     state: &mut DaRatioState,
     config: &TxSelectionConfig,
 ) -> ListLimitCheck {
-    let exceeds_gas = list.total_gas_used.saturating_add(tx_gas_limit) > config.gas_limit_per_list;
+    let exceeds_gas = tx_gas_limit > list.gas.available(config.gas_limit_per_list);
     let exceeds_da = exceeds_da_limit(list, tx, tx_da_estimated, state, config);
     let bytes_after = list.total_tx_bytes.saturating_add(tx_bytes);
     let exceeds_bytes =

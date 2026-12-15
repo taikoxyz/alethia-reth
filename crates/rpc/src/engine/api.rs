@@ -6,7 +6,7 @@ use alethia_reth_primitives::{
     payload::attributes::TaikoPayloadAttributes,
 };
 use alloy_hardforks::EthereumHardforks;
-use alloy_primitives::{B256, BlockNumber, Bytes, U256};
+use alloy_primitives::{B256, BlockNumber, Bytes};
 use alloy_rpc_types_engine::{
     ExecutionPayloadEnvelopeV2, ExecutionPayloadEnvelopeV5, ExecutionPayloadV3, ForkchoiceState,
     ForkchoiceUpdated, PayloadId, PayloadStatus,
@@ -408,14 +408,9 @@ where
         if !self.chain_spec.is_etna_active(built_payload.block().timestamp) {
             return Err(EngineApiError::from(EngineObjectValidationError::UnsupportedFork).into());
         }
-        let block = built_payload.block();
-        let base_fees =
-            U256::from(block.base_fee_per_gas.unwrap_or_default()) * U256::from(block.gas_used);
-        let mut envelope = built_payload
+        built_payload
             .try_into_v5()
-            .map_err(|error| EngineApiError::Internal(Box::new(error)))?;
-        envelope.block_value = envelope.block_value.saturating_add(base_fees);
-        Ok(envelope)
+            .map_err(|error| EngineApiError::Internal(Box::new(error)).into())
     }
 
     /// Exchanges supported Engine API methods with the driver, returning this node's list.

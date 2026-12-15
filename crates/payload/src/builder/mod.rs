@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use alloy_hardforks::EthereumHardforks;
+use alloy_primitives::U256;
 use reth_basic_payload_builder::{
     BuildArguments, BuildOutcome, MissingPayloadBehaviour, PayloadBuilder, PayloadConfig,
 };
@@ -312,7 +313,7 @@ where
 
     let base_fee = builder.evm_mut().block.basefee;
 
-    let total_fees = match &attributes.transactions {
+    let mut total_fees = match &attributes.transactions {
         Some(transactions) => {
             debug!(target: "payload_builder", id=%payload_id, tx_count=transactions.len(), "using provided transaction list");
             match execute_provided_transactions(
@@ -377,7 +378,7 @@ where
     // The Amsterdam guard above rejects these builds up front, and this builder never wires a
     // BAL builder into the `State`, so the list is always absent here. The named discard is a
     // backstop against either of those changing.
-    let BlockBuilderOutcome { execution_result: _, block, block_access_list, .. } = outcome;
+    let BlockBuilderOutcome { execution_result, block, block_access_list, .. } = outcome;
     debug_assert!(
         block_access_list.is_none(),
         "unexpected EIP-7928 block access list for a Taiko block"
@@ -387,6 +388,10 @@ where
 
     if is_etna {
         ensure_within_max_block_bytes(block.sealed_block(), ETNA_MAX_BLOCK_BYTES)?;
+        // Etna pays the beneficiary all base fees. Only receipts measure what senders paid.
+        if let Some(last) = execution_result.receipts.last() {
+            total_fees += U256::from(base_fee) * U256::from(last.cumulative_gas_used);
+        }
     }
 
     Ok(BuildOutcome::Freeze(EthBuiltPayload::new(Arc::new(block), total_fees, None, None)))

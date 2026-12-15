@@ -133,7 +133,7 @@ pub struct TaikoBlockExecutor<'a, Evm, Spec, R: ReceiptBuilder> {
 
     /// Receipts of executed transactions.
     receipts: Vec<R::Receipt>,
-    /// Total gas used by transactions in this block.
+    /// Sum of transaction gas charged, also used for the Etna header (CONS-3.1-16).
     gas_used: u64,
     /// Flag indicating that zk gas exhausted the block and later transactions must not run.
     zk_gas_exhausted: bool,
@@ -635,11 +635,11 @@ where
     fn commit_transaction(&mut self, output: Self::Result) -> GasOutput {
         let EthTxResult { result: ResultAndState { result, state }, tx_type, .. } = output;
 
-        let gas_used = result.tx_gas_used();
+        let gas =
+            GasOutput::with_state_gas(result.tx_gas_used(), result.gas().block_state_gas_used());
         self.commit_current_transaction_zk_gas();
 
-        // append gas used
-        self.gas_used += gas_used;
+        self.gas_used += gas.tx_gas_used();
 
         // Push transaction changeset and calculate header bloom filter for receipt.
         self.receipts.push(self.receipt_builder.build_receipt(ReceiptBuilderCtx {
@@ -653,7 +653,7 @@ where
         // Commit the state changes.
         self.evm.db_mut().commit(state);
 
-        GasOutput::new(gas_used)
+        gas
     }
 
     /// Applies any necessary changes after executing the block's transactions, completes execution
@@ -1208,7 +1208,7 @@ mod test {
         let caller = Address::with_last_byte(0x31);
         let probe = Address::with_last_byte(0xC0);
         // Stores the gas difference around `PUSH20 staking BALANCE POP GAS`, which is the BALANCE
-        // cost plus 7: 107 for a warm address and 2,607 for a cold one.
+        // cost plus 7: 107 for a warm address and 3,007 for a cold one.
         let mut balance_cost = vec![opcode::GAS, opcode::PUSH20];
         balance_cost.extend_from_slice(staking.as_slice());
         balance_cost.extend_from_slice(&[
@@ -1229,7 +1229,7 @@ mod test {
         );
 
         assert_eq!(state.storage(staking, U256::ZERO).expect("db read"), U256::from(1u64));
-        assert_eq!(state.storage(probe, U256::ZERO).expect("db read"), U256::from(2_607u64));
+        assert_eq!(state.storage(probe, U256::ZERO).expect("db read"), U256::from(3_007u64));
     }
 
     #[test]
@@ -1319,10 +1319,37 @@ mod test {
     }
 
     #[test]
+    fn etna_charges_state_gas_once_in_receipts_and_header() {
+        let probe = Address::with_last_byte(0xc0);
+        let mut db = db_with_contracts(&[(BENCH_CALLER, 0)]);
+        // A Taiko header has no slot number. Store one only if SLOTNUM returns zero.
+        insert_contract(
+            &mut db,
+            probe,
+            slot_recorder_bytecode(&[&[opcode::SLOTNUM, opcode::ISZERO]]),
+        );
+        let mut state = State::builder().with_database(db).build();
+        let evm = TaikoEvmFactory.create_evm(&mut state, etna_evm_env());
+        let mut executor = TaikoBlockExecutor::new(
+            evm,
+            etna_execution_ctx(BLOCK_START_ROOT),
+            Arc::new(etna_chain_spec()),
+            RethReceiptBuilder::default(),
+        );
+        executor.apply_pre_execution_changes().unwrap();
+        let gas = executor.execute_transaction(recovered_tx(BENCH_CALLER, probe, 0, 1)).unwrap();
+        let (_, block) = executor.finish().unwrap();
+
+        let state_gas = 64 * 1_530;
+        let charged = 15_000 + 2 + 3 + 3 + 2_100 + 10_000 + state_gas;
+        assert_eq!(gas.state_gas_used(), state_gas);
+        assert_eq!(gas.tx_gas_used(), charged);
+        assert_eq!(block.receipts[0].cumulative_gas_used, charged);
+        assert_eq!(block.gas_used, charged);
+    }
+
+    #[test]
     fn etna_pre_execution_shares_fees_without_anchor_exemption() {
-        // The factory's fee context gives the beneficiary the whole base fee (21_000 * 10 =
-        // 210_000, treasury 0), and without the anchor marker a golden-touch call to the treasury
-        // pays fees.
         let golden = Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS);
         let treasury = get_treasury_address(167);
         let mut state = State::builder().with_database(db_with_contracts(&[(golden, 0)])).build();
@@ -1341,15 +1368,15 @@ mod test {
         let result = executor
             .execute_transaction_without_commit(recovered_tx(golden, treasury, 0, 10))
             .unwrap();
-        assert_eq!(result.result.result.tx_gas_used(), 21_000);
+        assert_eq!(result.result.result.tx_gas_used(), 15_000);
         assert_eq!(
             result.result.state[&golden].info.balance,
-            U256::from(10_000_000_000u64 - 210_000)
+            U256::from(10_000_000_000u64 - 150_000)
         );
         assert_eq!(result.result.state[&treasury].info.balance, U256::ZERO);
         assert_eq!(
             result.result.state[&Address::with_last_byte(0xBB)].info.balance,
-            U256::from(210_000)
+            U256::from(150_000)
         );
     }
 

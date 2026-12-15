@@ -815,7 +815,7 @@ mod tests {
         let golden = Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS);
         for inspected in [false, true] {
             let mut env = replay_env(chain_id);
-            env.cfg_env.spec = TaikoSpecId::ETNA;
+            env.cfg_env = env.cfg_env.with_spec_and_mainnet_gas_params(TaikoSpecId::ETNA);
             let mut evm = if inspected {
                 TaikoEvmFactory.create_evm_with_inspector(
                     replay_db(7, treasury),
@@ -838,44 +838,48 @@ mod tests {
     }
 
     #[test]
-    fn etna_funded_golden_touch_pays_gas_and_receives_normal_refund() {
+    fn etna_funded_golden_touch_pays_fees_only_on_used_gas() {
         let chain_id = 167_000;
         let golden = Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS);
         let treasury = get_treasury_address(chain_id);
         let beneficiary = Address::with_last_byte(0xBB);
-        let balance = U256::from(100_000_000_000_000u64);
-        // Share 100: of the base fee 21_000 * 10_000_000 = 210_000_000_000 wei the beneficiary gets
-        // all and the treasury 0.
-        let (treasury_fee, beneficiary_fee) = (0u64, 210_000_000_000u64);
+        let balance = U256::from(1_000_000_000_000_000u64);
+        let mut tx = anchor_tx(treasury, 7);
+        tx.gas_limit = 20_000_000;
+        tx.gas_price += 1;
+        let mut env = replay_env(chain_id);
+        env.cfg_env = env.cfg_env.with_spec_and_mainnet_gas_params(TaikoSpecId::UNZEN);
+        let mut db = replay_db(7, treasury);
+        db.insert_account_info(golden, AccountInfo { balance, nonce: 7, ..Default::default() });
+        let mut unzen = TaikoEvmFactory.create_evm(db.clone(), env);
+        assert!(matches!(
+            unzen.transact(tx.clone()),
+            Err(EVMError::Transaction(InvalidTransaction::TxGasLimitGreaterThanCap { .. }))
+        ));
+
+        // At Etna the excess above the regular cap goes into the state gas reservoir.
+        // This zero-value call only pays the sender base and cold recipient access.
+        let fee = U256::from(15_000 * tx.gas_price);
         let mut outcomes = Vec::new();
         for inspected in [false, true] {
             let mut env = replay_env(chain_id);
-            env.cfg_env.spec = TaikoSpecId::ETNA;
+            env.cfg_env = env.cfg_env.with_spec_and_mainnet_gas_params(TaikoSpecId::ETNA);
             env.block_env.beneficiary = beneficiary;
-            let mut db = replay_db(7, treasury);
-            db.insert_account_info(golden, AccountInfo { balance, nonce: 7, ..Default::default() });
             let mut evm = if inspected {
                 TaikoEvmFactory.create_evm_with_inspector(
-                    db,
+                    db.clone(),
                     env,
                     reth_revm::inspector::NoOpInspector {},
                 )
             } else {
-                TaikoEvmFactory.create_evm(db, env)
+                TaikoEvmFactory.create_evm(db.clone(), env)
             };
-            let result = evm.transact(anchor_tx(treasury, 7)).expect("funded ordinary call");
+            let result = evm.transact(tx.clone()).expect("funded ordinary call");
             assert!(result.result.is_success());
-            assert_eq!(result.result.tx_gas_used(), 21_000);
-            // Upfront debit is 1e13 wei; 979,000 unused gas must be reimbursed.
-            assert_eq!(
-                result.state[&golden].info.balance,
-                balance - U256::from(210_000_000_000u64)
-            );
-            assert_eq!(result.state[&treasury].info.balance, U256::from(treasury_fee));
-            assert_eq!(
-                result.state.get(&beneficiary).map_or(U256::ZERO, |a| a.info.balance),
-                U256::from(beneficiary_fee)
-            );
+            assert_eq!(result.result.tx_gas_used(), 15_000);
+            assert_eq!(result.state[&golden].info.balance, balance - fee);
+            assert_eq!(result.state[&treasury].info.balance, U256::ZERO);
+            assert_eq!(result.state[&beneficiary].info.balance, fee);
             outcomes.push(result);
         }
         assert_eq!(outcomes[0], outcomes[1]);
@@ -1046,7 +1050,7 @@ mod tests {
 
     fn etna_env() -> EvmEnv<TaikoSpecId> {
         let mut env = replay_env(167_001);
-        env.cfg_env.spec = TaikoSpecId::ETNA;
+        env.cfg_env = env.cfg_env.with_spec_and_mainnet_gas_params(TaikoSpecId::ETNA);
         env
     }
 
@@ -1096,7 +1100,7 @@ mod tests {
             Address::with_last_byte(0x99),
         ];
         // For each address, stores the gas difference around `PUSH20 a BALANCE POP GAS`, which
-        // is the BALANCE cost plus 7: 107 for a warm address and 2,607 for a cold one.
+        // is the BALANCE cost plus 7: 107 for a warm address and 3,007 for a cold one.
         let mut code = Vec::new();
         for (slot, address) in (0u8..).zip(accessed) {
             code.extend_from_slice(&[opcode::GAS, opcode::PUSH20]);
@@ -1139,7 +1143,7 @@ mod tests {
         assert!(result.result.is_success(), "{:?}", result.result);
         let costs: Vec<_> =
             (0..accessed.len() as u64).map(|slot| slot_value(&result, PROBE, slot)).collect();
-        assert_eq!(costs, [107u64, 107, 107, 107, 2_607, 2_607, 2_607].map(U256::from));
+        assert_eq!(costs, [107u64, 107, 107, 107, 3_007, 3_007, 3_007].map(U256::from));
     }
 
     #[test]
@@ -1227,7 +1231,7 @@ mod tests {
         let tx = TxEnv::builder()
             .caller(sender)
             .kind(TxKind::Call(PROBE))
-            .gas_limit(100_000)
+            .gas_limit(200_000)
             .gas_price(u128::from(REPLAY_BASEFEE))
             .chain_id(None)
             .build()

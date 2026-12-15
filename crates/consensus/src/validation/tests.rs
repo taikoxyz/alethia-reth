@@ -314,8 +314,6 @@ fn pre_amsterdam_header_rejects_slot_number() {
 
 #[test]
 fn shipped_taiko_specs_never_activate_amsterdam() {
-    // Unzen, Taiko's latest fork, activates Osaka-level execution rules only. No shipped spec
-    // may ever schedule Amsterdam, or `validate_header` would reject every block at import.
     for (name, spec) in [
         ("mainnet", &**TAIKO_MAINNET),
         ("taiko-hoodi", &**TAIKO_HOODI),

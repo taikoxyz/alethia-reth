@@ -10,11 +10,13 @@ at `b796a6ec`.
 
 ## Block rules
 
-Etna keeps Osaka execution, fee sharing, EIP-4396 base fees and strict post-Shasta timestamp
-ordering. It meters no zk gas: the EVM gas limit alone bounds a block. It removes the anchor
-transaction: no transaction position is reserved, golden-touch transactions are ordinary, and a
-block may be empty. EIP-2935 and EIP-4788 run in every block. Imports execute the complete committed
-body.
+Etna switches the EVM from Osaka to Amsterdam, the execution layer of Glamsterdam. It keeps
+the Osaka header and Engine API payload types. Blocks carry no block access list or slot number,
+so `SLOTNUM` returns zero. Unzen continues to use Osaka.
+
+Etna keeps fee sharing, EIP-4396 base fees and strict post-Shasta timestamp ordering. It removes
+zk gas metering and the anchor transaction. Golden-touch transactions are ordinary and a block
+may be empty. EIP-2935 and EIP-4788 run in every block. Imports execute the complete committed body.
 
 ### Header commitments
 
@@ -61,6 +63,10 @@ transaction.
 address.
 
 ### Gas limits and base fee
+
+Etna uses Amsterdam transaction gas costs and refunds unused state gas. The header's `gasUsed`
+remains the sum of gas charged to included transactions (CONS-3.1-16). This is also the final
+cumulative receipt gas and the basis for the fee recipient's revenue in `getPayloadV5`.
 
 Etna targets carry no 1,000,000-gas anchor reserve in `blockMetadata.gasLimit` or `taikoAuth`'s
 `blockMaxGasLimit`. EIP-4396 uses the raw parent `gasLimit` and `gasUsed`. The block-time target is

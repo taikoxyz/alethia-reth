@@ -92,7 +92,7 @@ pub fn etna_chain_spec() -> TaikoChainSpec {
 /// Returns an [`EvmEnv`] configured for Etna execution.
 pub fn etna_evm_env() -> EvmEnv<TaikoSpecId> {
     let mut env = unzen_evm_env();
-    env.cfg_env.spec = TaikoSpecId::ETNA;
+    env.cfg_env = env.cfg_env.with_spec_and_mainnet_gas_params(TaikoSpecId::ETNA);
     env
 }
 

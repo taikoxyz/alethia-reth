@@ -212,13 +212,7 @@ where
             )));
         }
 
-        // Taiko schedules no Amsterdam fork — Unzen, the latest fork, activates Osaka-level
-        // execution rules only — so nothing in this client builds or verifies EIP-7928 block
-        // access lists, and reth's post-execution validation skips the access-list comparison
-        // whenever the executor supplies no computed hash (always, here). Import is otherwise
-        // fail-open where payload building already fails closed (`ensure_amsterdam_inactive`),
-        // so reject the fork at the chokepoint every import path routes through: the engine
-        // `newPayload` flow and staged sync both call `validate_header`.
+        // Etna uses Amsterdam EVM rules but keeps the Osaka header without a block access list.
         if self.chain_spec.is_amsterdam_active_at_timestamp(header.timestamp()) {
             return Err(ConsensusError::msg(
                 "cannot validate a Taiko header with the Amsterdam fork active: EIP-7928 block access lists are unsupported",

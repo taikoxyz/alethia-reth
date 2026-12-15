@@ -4,6 +4,20 @@ use alloy_primitives::B256;
 use reth_chainspec::EthChainSpec;
 use support::*;
 
+// Fork choice can return before the pool processes the canonical head notification.
+async fn wait_for_pool_fork(node: &TestNode, etna: bool) -> eyre::Result<()> {
+    use tokio::time::{Duration, sleep, timeout};
+
+    let tracker = node.pool.validator().validator.fork_tracker();
+    timeout(Duration::from_secs(5), async {
+        while tracker.is_amsterdam_activated() != etna {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
 #[test]
 fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
     run_live_test(async {
@@ -50,6 +64,16 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         assert!(recovered.status.is_valid(), "honest hash was poisoned: {recovered:?}");
         canonicalize(&cb, genesis, &legacy).await?;
         let http = a.rpc_server_handle().http_client().unwrap();
+        let transfer = sign_eip1559(
+            POOL_SENDER_KEY,
+            0,
+            7,
+            15_000,
+            Address::with_last_byte(0x99),
+            Bytes::new(),
+        );
+        let err = send_raw(&http, &transfer).await.unwrap_err();
+        assert!(err.to_string().contains("intrinsic gas too low"), "{err}");
         // A pending Etna child of the seven-byte legacy parent has no L1 root: null, not an error.
         assert_eq!(
             http.request::<serde_json::Value, _>(
@@ -70,6 +94,8 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         )
         .await?;
         assert_eq!(activation.block.extra_data, activation.attrs.block_metadata.extra_data);
+        // The fixture executes PUSH1, PUSH1, ADD and STOP after the EIP-2780 intrinsic charge.
+        assert_eq!(activation.block.gas_used, 15_009);
         // A has not seen `activation`: forged commitments are INVALID statuses, not RPC errors.
         let v4 = |payload: serde_json::Value| {
             ca.request::<PayloadStatus, _>(
@@ -123,6 +149,9 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         assert_eq!(balance("post", beneficiary) - balance("pre", beneficiary), fee);
         assert_eq!(activation.block_value, fee);
         assert_eq!(activation.block.difficulty, U256::ZERO);
+        wait_for_pool_fork(&a, true).await?;
+        assert_eq!(send_raw(&http, &transfer).await?, *transfer.tx_hash());
+        wait_for_pool_fork(&b, true).await?;
         // A builds the alternative legacy branch, and both nodes reorg to it.
         fcu(&ca, genesis, genesis, None).await?;
         let alternative =
@@ -130,6 +159,10 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         for client in [&ca, &cb] {
             canonicalize(client, genesis, &alternative).await?;
         }
+        let http_b = b.rpc_server_handle().http_client().unwrap();
+        wait_for_pool_fork(&b, false).await?;
+        let err = send_raw(&http_b, &transfer).await.unwrap_err();
+        assert!(err.to_string().contains("intrinsic gas too low"), "{err}");
         let forward =
             build(&ca, spec.clone(), alternative.block.header(), fixture_attributes(101)).await?;
         for client in [&ca, &cb] {
@@ -149,6 +182,8 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
             Some(U256::from(1))
         );
         assert_execution_parity(&b, &forward).await?;
+        wait_for_pool_fork(&b, true).await?;
+        assert_eq!(send_raw(&http_b, &transfer).await?, *transfer.tx_hash());
         Ok(())
     })
 }
@@ -187,7 +222,7 @@ fn devnet_etna_genesis_serves_preselection_and_pending_simulation() -> eyre::Res
         );
         assert_eq!(
             http.request::<Value, _>("eth_estimateGas", rpc_params![&tx, "pending"]).await?,
-            json!("0x5208")
+            json!("0x3a98")
         );
         // No authoritative L1 root exists for a local pending block, so it stays null.
         assert_eq!(

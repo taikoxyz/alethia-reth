@@ -17,6 +17,7 @@ use reth_revm::{
         Gas, InitialAndFloorGas, InterpreterResult, interpreter::EthInterpreter,
         interpreter_action::FrameInit,
     },
+    revm::primitives::hardfork::SpecId,
     state::EvmState,
 };
 use tracing::debug;
@@ -182,8 +183,12 @@ fn reward_beneficiary<CTX: ContextTr>(
 
                 context.journal_mut().balance_incr(beneficiary, fee_coinbase)?;
 
-                let chain_id = context.cfg().chain_id();
-                context.journal_mut().balance_incr(get_treasury_address(chain_id), fee_treasury)?;
+                // A zero credit would add the treasury to Etna's block access list.
+                let spec: SpecId = context.cfg().spec().into();
+                if !fee_treasury.is_zero() || spec < SpecId::AMSTERDAM {
+                    let treasury = get_treasury_address(context.cfg().chain_id());
+                    context.journal_mut().balance_incr(treasury, fee_treasury)?;
+                }
 
                 debug!(
                     target: "taiko_evm",

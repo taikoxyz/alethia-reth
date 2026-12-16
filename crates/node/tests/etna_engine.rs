@@ -124,6 +124,8 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
             legacy.block.block_access_list_hash.is_none() && legacy.block.slot_number.is_none()
         );
         let bal = block_access_list(&activation);
+        let treasury = alethia_reth_primitives::addresses::get_treasury_address(spec.chain().id());
+        assert!(!bal.iter().any(|entry| entry.address == treasury), "zero treasury share");
         assert!(
             !bal.iter()
                 .any(|entry| entry.address == alethia_reth_primitives::etna::ETNA_SYSTEM_CALLER)
@@ -229,6 +231,14 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         }
         // An empty Etna block runs EIP-2935/4788 without gas.
         assert_eq!((forward.block.gas_used, forward.block.difficulty), (0, U256::ZERO));
+        assert!(forward.block.body().transactions.is_empty());
+        let empty_bal = block_access_list(&forward);
+        for queue in [
+            alloy_eips::eip7002::WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
+            alloy_eips::eip7251::CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS,
+        ] {
+            assert!(!empty_bal.iter().any(|entry| entry.address == queue));
+        }
         let state = b.provider.latest()?;
         assert_eq!(
             state

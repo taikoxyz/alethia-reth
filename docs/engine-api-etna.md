@@ -3,10 +3,10 @@
 This guide defines alethia-reth's side of the anchorless `Etna` fork: the block rules the execution
 layer enforces and the Engine API wire contract drivers use. Every built-in network leaves Etna
 unscheduled (`ForkCondition::Never`). The rules follow taiko-mono's
-[Etna `SPEC.md`](https://github.com/taikoxyz/taiko-mono/blob/c12c37aba1ae5a369caa69ee36dd943068232d92/packages/protocol/docs/etna/SPEC.md)
+[Etna `SPEC.md`](https://github.com/taikoxyz/taiko-mono/blob/4984e9ced7e4de816eeb26de03ef1768083ac4f5/packages/protocol/docs/etna/SPEC.md)
 and
-[`ANCHORLESS.md`](https://github.com/taikoxyz/taiko-mono/blob/c12c37aba1ae5a369caa69ee36dd943068232d92/packages/protocol/docs/etna/ANCHORLESS.md)
-at `c12c37ab`.
+[`ANCHORLESS.md`](https://github.com/taikoxyz/taiko-mono/blob/4984e9ced7e4de816eeb26de03ef1768083ac4f5/packages/protocol/docs/etna/ANCHORLESS.md)
+at `4984e9ce`.
 
 ## Block rules
 
@@ -14,7 +14,7 @@ Etna activates Amsterdam execution, headers and payloads together. Unzen keeps O
 The last Unzen block, or the genesis header on a new chain, keeps its original hash.
 `SLOTNUM` returns the absolute L2 height even across a change of generation.
 
-Etna keeps fee sharing, EIP-4396 base fees and strict post-Shasta timestamp ordering. It removes
+Etna keeps EIP-4396 base fees and strict post-Shasta timestamp ordering. It removes
 zk gas metering and the anchor transaction. Golden-touch transactions are ordinary and a block
 may be empty. EIP-2935 and EIP-4788 run in every block. Imports execute the complete committed body.
 
@@ -128,6 +128,10 @@ For `reth_newPayload` block RLP imports, supply the list alongside the block in 
 index 1 to the first included transaction. The list, including system accesses, is limited to
 `gasLimit / 2000` items. The block's 124,000-byte limit counts the hash and slot in the header
 and excludes the list itself.
+
+The beneficiary receives all base fees and tips. Fee accounting skips the zero treasury credit.
+Etna skips the EIP-7002 and EIP-7251 request calls after transactions, even for an empty block.
+The list includes the treasury or either queue only if execution otherwise accesses it.
 
 ### Error contract
 

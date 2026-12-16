@@ -3,6 +3,7 @@
 use alloy_consensus::Transaction;
 use alloy_eips::eip4844::BYTES_PER_BLOB;
 use alloy_primitives::B256;
+use alloy_rlp::Encodable;
 use reth::{
     providers::{ChainSpecProvider, StateProviderFactory},
     revm::primitives::U256,
@@ -11,11 +12,13 @@ use reth::{
 use reth_errors::RethError;
 use reth_ethereum::{EthPrimitives, TransactionSigned as EthTransactionSigned};
 use reth_evm::{
-    block::{BlockExecutionError, BlockValidationError},
+    Evm,
+    block::{BlockExecutionError, BlockValidationError, CommitChanges, TxResult},
     execute::BlockBuilder,
 };
 use reth_payload_builder_primitives::PayloadBuilderError;
 use reth_primitives_traits::{Header as RethHeader, NodePrimitives, Recovered};
+use reth_revm::context::Block as _;
 use tracing::{debug, trace, warn};
 
 use alethia_reth_block::{
@@ -73,16 +76,19 @@ pub(super) struct PoolExecutionContext<'a> {
 ///
 /// Preserves legacy mode: validation errors are skipped, fatal errors abort
 /// the build, and cancellation short-circuits the loop.
-/// At Etna a transaction longer than the remaining `tx_bytes_budget` is skipped.
+/// Etna replay counts the actual `gasUsed` width before committing each transaction.
 pub(super) fn execute_provided_transactions(
-    builder: &mut impl BlockBuilder<Primitives = EthPrimitives>,
+    builder: &mut impl BlockBuilder<Primitives = EthPrimitives, Executor: TxSelectionExecutor>,
     transactions: &[Recovered<EthTransactionSigned>],
     base_fee: u64,
     tx_bytes_budget: Option<u64>,
     cancel: &CancelOnDrop,
 ) -> Result<ExecutionOutcome, PayloadBuilderError> {
     let mut total_fees = U256::ZERO;
-    let mut remaining_tx_bytes = tx_bytes_budget;
+    // Only gasUsed can change the header length. At 124,000 bytes the RLP list prefixes
+    // stay the same width, so gasUsed and the transaction items can share one budget.
+    let mut remaining =
+        tx_bytes_budget.map(|bytes| bytes + builder.evm_mut().block().gas_limit().length() as u64);
 
     for tx in transactions {
         if cancel.is_cancelled() {
@@ -95,14 +101,24 @@ pub(super) fn execute_provided_transactions(
         }
 
         let tx_bytes = etna_tx_length(tx.inner()) as u64;
-        if remaining_tx_bytes.is_some_and(|remaining| tx_bytes > remaining) {
-            trace!(target: "payload_builder", ?tx, tx_bytes, "skipping transaction larger than the remaining byte budget");
+        let gas = builder.executor().block_gas();
+        if remaining.is_some_and(|left| tx_bytes + gas.used().length() as u64 > left) {
             continue;
         }
 
         let recovered_tx: Recovered<<EthPrimitives as NodePrimitives>::SignedTx> = tx.clone();
-        let gas_used = match builder.execute_transaction(recovered_tx) {
-            Ok(gas_output) => gas_output.tx_gas_used(),
+        let executed = builder.execute_transaction_with_commit_condition(recovered_tx, |output| {
+            if let Some(left) = remaining {
+                let used = gas.with_transaction(output.result().result.gas()).used();
+                if tx_bytes + used.length() as u64 > left {
+                    return CommitChanges::No;
+                }
+            }
+            CommitChanges::Yes
+        });
+        let gas_used = match executed {
+            Ok(Some(gas_output)) => gas_output.tx_gas_used(),
+            Ok(None) => continue,
             Err(err) if is_zk_gas_limit_exceeded(&err) => {
                 debug!(
                     target: "payload_builder",
@@ -129,7 +145,7 @@ pub(super) fn execute_provided_transactions(
         let miner_fee =
             tx.effective_tip_per_gas(base_fee).ok_or_else(|| missing_tip_error(base_fee))?;
         total_fees += U256::from(miner_fee) * U256::from(gas_used);
-        remaining_tx_bytes = remaining_tx_bytes.map(|left| left.saturating_sub(tx_bytes));
+        remaining = remaining.map(|left| left - tx_bytes);
     }
 
     Ok(ExecutionOutcome::Completed(total_fees))

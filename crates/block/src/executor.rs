@@ -23,7 +23,7 @@ use reth_evm::{
 use reth_execution_types::BlockExecutionResult;
 use reth_revm::context::{
     Block as _,
-    result::{ExecutionResult, ResultAndState},
+    result::{ExecutionResult, ResultAndState, ResultGas},
 };
 use revm_database_interface::{Database, DatabaseCommit};
 
@@ -132,6 +132,17 @@ impl BlockGas {
     /// Gas reported in the header or the pool's list estimate.
     pub fn used(self) -> u64 {
         self.execution.max(self.state.unwrap_or_default())
+    }
+
+    /// Projects the header gas counters if this transaction is committed.
+    pub fn with_transaction(mut self, gas: &ResultGas) -> Self {
+        if let Some(state) = &mut self.state {
+            self.execution += gas.block_regular_gas_used();
+            *state += gas.block_state_gas_used();
+        } else {
+            self.execution += gas.tx_gas_used();
+        }
+        self
     }
 
     /// Largest transaction gas limit that fits both reservations (EIP-8037).
@@ -686,12 +697,7 @@ where
             GasOutput::with_state_gas(result.tx_gas_used(), result.gas().block_state_gas_used());
         self.commit_current_transaction_zk_gas();
 
-        if let Some(state_gas) = &mut self.gas.state {
-            self.gas.execution += result.gas().block_regular_gas_used();
-            *state_gas += gas.state_gas_used();
-        } else {
-            self.gas.execution += gas.tx_gas_used();
-        }
+        self.gas = self.gas.with_transaction(result.gas());
         let cumulative_gas_used =
             self.receipts.last().map_or(0, TxReceipt::cumulative_gas_used) + gas.tx_gas_used();
 

@@ -183,8 +183,10 @@ included.
 
 Every Etna build keeps `rlp([header, [tx…]])` within 124,000 bytes (`ETNA_MAX_BLOCK_BYTES`), with
 every transaction counted as an RLP byte string of its EIP-2718 bytes (a legacy transaction also
-counts that string header). The builder reserves room for the largest header the job can seal, so a
-block may stop up to 8 bytes short; it never exceeds the bound.
+counts that string header). Pool selection reserves the largest header the job can seal and may stop
+up to 8 bytes short. A given-list build counts the actual encoded `gasUsed` before committing each
+transaction, so BAL replay preserves a block that fills all 124,000 bytes. Both modes check the
+completed block against the same limit.
 
 ## `taikoAuth` methods
 

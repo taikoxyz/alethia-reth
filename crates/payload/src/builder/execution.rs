@@ -774,6 +774,34 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn etna_given_list_reclaims_only_the_unused_gas_used_byte() {
+        let caller = Address::with_last_byte(0x53);
+        let tx = recovered_tx_with_input(
+            caller,
+            BENCH_SUCCESS_TARGET,
+            0,
+            1,
+            Bytes::from(vec![0; 15_000]),
+        );
+        let len = etna_tx_length(tx.inner()) as u64;
+        for (budget, included) in [(len - 1, true), (len - 2, false)] {
+            let mut builder = etna_builder(&[(caller, 0)]);
+            let outcome = execute_provided_transactions(
+                &mut builder,
+                std::slice::from_ref(&tx),
+                0,
+                Some(budget),
+                &CancelOnDrop::default(),
+            )
+            .unwrap();
+            let ExecutionOutcome::Completed(fees) = outcome else { panic!("cancelled") };
+            assert_eq!(builder.executor.receipts().len(), usize::from(included));
+            assert_eq!(nonce_of(&mut builder, caller), u64::from(included));
+            assert_eq!(fees > U256::ZERO, included);
+        }
+    }
+
+    #[test]
     fn etna_given_list_skips_transactions_beyond_the_byte_budget() {
         let [a_caller, b_caller, c_caller] = [0x53, 0x54, 0x55].map(Address::with_last_byte);
         let large_input = Bytes::from(vec![0_u8; 2_958]);

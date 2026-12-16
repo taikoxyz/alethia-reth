@@ -71,8 +71,8 @@ where
     }
 }
 
-/// Uses Etna activation for the pool's Amsterdam intrinsic gas check. The Ethereum
-/// hardfork stays unscheduled because it would also require block access lists.
+/// Builds the Ethereum pool and clears its Amsterdam flag on a reorg back to Unzen.
+/// Reth only sets the flag on activation.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TaikoPoolBuilder;
 

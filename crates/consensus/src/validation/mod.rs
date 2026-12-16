@@ -152,7 +152,7 @@ impl<B: Block> Consensus<B> for TaikoBeaconConsensus {
         validate_no_blob_transactions(block.body().transactions())?;
 
         // Etna execution never applies body withdrawals, so a body carrying them would otherwise
-        // import unchanged on paths that skip `newPayloadV4` conversion.
+        // import unchanged on paths that skip `newPayloadV5` conversion.
         if self.chain_spec.is_etna_active(block.header().timestamp()) &&
             block.body().withdrawals().is_some_and(|withdrawals| !withdrawals.is_empty())
         {
@@ -212,19 +212,20 @@ where
             )));
         }
 
-        // Etna uses Amsterdam EVM rules but keeps the Osaka header without a block access list.
-        if self.chain_spec.is_amsterdam_active_at_timestamp(header.timestamp()) {
-            return Err(ConsensusError::msg(
-                "cannot validate a Taiko header with the Amsterdam fork active: EIP-7928 block access lists are unsupported",
-            ));
+        if self.chain_spec.is_amsterdam_active_at_timestamp(header.timestamp()) != is_etna_active {
+            return Err(ConsensusError::msg("Amsterdam and Etna must activate together"));
         }
-
-        // Upstream `EthBeaconConsensus` parity: pre-Amsterdam headers must not carry the
-        // EIP-7928 header fields.
-        if header.block_access_list_hash().is_some() {
+        if is_etna_active && header.number() != 0 {
+            if header.block_access_list_hash().is_none() {
+                return Err(ConsensusError::BlockAccessListHashMissing);
+            }
+            let slot = header.slot_number().ok_or(ConsensusError::SlotNumberMissing)?;
+            if slot != header.number() {
+                return Err(ConsensusError::msg("Etna slot number must equal block number"));
+            }
+        } else if header.block_access_list_hash().is_some() {
             return Err(ConsensusError::BlockAccessListHashUnexpected);
-        }
-        if header.slot_number().is_some() {
+        } else if header.slot_number().is_some() {
             return Err(ConsensusError::SlotNumberUnexpected);
         }
 
@@ -352,7 +353,7 @@ where
     )))
 }
 
-/// Requires a non-genesis Etna header to commit to empty withdrawals, as `engine_newPayloadV4`
+/// Requires a non-genesis Etna header to commit to empty withdrawals, as `engine_newPayloadV5`
 /// does, for imports that skip that conversion (P2P, backfill, staged sync).
 fn validate_etna_withdrawals_root(header: &impl BlockHeader) -> Result<(), ConsensusError> {
     if header.withdrawals_root() != Some(EMPTY_WITHDRAWALS) {

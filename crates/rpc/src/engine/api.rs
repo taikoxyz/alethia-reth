@@ -6,9 +6,9 @@ use alethia_reth_primitives::{
     payload::attributes::TaikoPayloadAttributes,
 };
 use alloy_hardforks::EthereumHardforks;
-use alloy_primitives::{B256, BlockNumber, Bytes};
+use alloy_primitives::{B256, BlockNumber, Bytes, keccak256};
 use alloy_rpc_types_engine::{
-    ExecutionPayloadEnvelopeV2, ExecutionPayloadEnvelopeV5, ExecutionPayloadV3, ForkchoiceState,
+    ExecutionPayloadEnvelopeV2, ExecutionPayloadEnvelopeV6, ExecutionPayloadV4, ForkchoiceState,
     ForkchoiceUpdated, PayloadId, PayloadStatus,
 };
 use async_trait::async_trait;
@@ -23,7 +23,9 @@ use reth_db_api::transaction::DbTxMut;
 use reth_engine_primitives::EngineApiValidator;
 use reth_ethereum_engine_primitives::EthBuiltPayload;
 use reth_node_api::{EngineTypes, PayloadTypes};
-use reth_payload_primitives::{EngineApiMessageVersion, EngineObjectValidationError, PayloadKind};
+use reth_payload_primitives::{
+    BuiltPayload, EngineApiMessageVersion, EngineObjectValidationError, PayloadKind,
+};
 use reth_provider::{
     BalProvider, BlockReader, DBProvider, DatabaseProviderFactory, HeaderProvider,
     StateProviderFactory,
@@ -46,9 +48,9 @@ pub const TAIKO_ENGINE_CAPABILITIES: &[&str] = &[
     "engine_forkchoiceUpdatedV2",
     "engine_getPayloadV2",
     "engine_newPayloadV2",
-    "engine_forkchoiceUpdatedV3",
-    "engine_getPayloadV5",
-    "engine_newPayloadV4",
+    "engine_forkchoiceUpdatedV4",
+    "engine_getPayloadV6",
+    "engine_newPayloadV5",
 ];
 
 /// Returns the Engine API capabilities advertised by the Taiko engine endpoint.
@@ -82,30 +84,30 @@ pub trait TaikoEngineApi<Engine: EngineTypes> {
         payload_id: PayloadId,
     ) -> RpcResult<Engine::ExecutionPayloadEnvelopeV2>;
 
-    /// Submit a new execution payload and return validation status.
-    #[method(name = "newPayloadV4")]
-    async fn new_payload_v4(
+    /// Submit a new Etna execution payload and return validation status.
+    #[method(name = "newPayloadV5")]
+    async fn new_payload_v5(
         &self,
-        payload: ExecutionPayloadV3,
+        payload: ExecutionPayloadV4,
         expected_blob_versioned_hashes: Vec<B256>,
         parent_beacon_block_root: B256,
         execution_requests: Vec<Bytes>,
     ) -> RpcResult<PayloadStatus>;
 
-    /// Update fork choice and optionally start payload building.
-    #[method(name = "forkchoiceUpdatedV3")]
-    async fn fork_choice_updated_v3(
+    /// Update fork choice and optionally start an Etna payload build.
+    #[method(name = "forkchoiceUpdatedV4")]
+    async fn fork_choice_updated_v4(
         &self,
         fork_choice_state: ForkchoiceState,
         payload_attributes: Option<Engine::PayloadAttributes>,
     ) -> RpcResult<ForkchoiceUpdated>;
 
-    /// Fetch a previously built payload by ID.
-    #[method(name = "getPayloadV5")]
-    async fn get_payload_v5(
+    /// Fetch a previously built Etna payload by ID.
+    #[method(name = "getPayloadV6")]
+    async fn get_payload_v6(
         &self,
         payload_id: PayloadId,
-    ) -> RpcResult<Engine::ExecutionPayloadEnvelopeV5>;
+    ) -> RpcResult<Engine::ExecutionPayloadEnvelopeV6>;
 
     /// Exchange the list of supported Engine API methods with the connected driver.
     #[method(name = "exchangeCapabilities")]
@@ -167,7 +169,7 @@ where
             PayloadAttributes = TaikoPayloadAttributes,
             BuiltPayload = EthBuiltPayload,
             ExecutionPayloadEnvelopeV2 = ExecutionPayloadEnvelopeV2,
-            ExecutionPayloadEnvelopeV5 = ExecutionPayloadEnvelopeV5,
+            ExecutionPayloadEnvelopeV6 = ExecutionPayloadEnvelopeV6,
         >,
     Pool: TransactionPool + 'static,
     Validator: EngineApiValidator<EngineT>,
@@ -270,7 +272,12 @@ where
             EngineApiMessageVersion::V2 => {
                 self.inner.fork_choice_updated_v2(fork_choice_state, payload_attributes).await?
             }
-            _ => self.inner.fork_choice_updated_v3(fork_choice_state, payload_attributes).await?,
+            // Taiko has no blobs, so no custody columns.
+            _ => {
+                self.inner
+                    .fork_choice_updated_v4(fork_choice_state, payload_attributes, None)
+                    .await?
+            }
         };
 
         // A non-VALID outcome starts no build: return the upstream status without writing origin or
@@ -334,7 +341,7 @@ where
             PayloadAttributes = TaikoPayloadAttributes,
             BuiltPayload = EthBuiltPayload,
             ExecutionPayloadEnvelopeV2 = ExecutionPayloadEnvelopeV2,
-            ExecutionPayloadEnvelopeV5 = ExecutionPayloadEnvelopeV5,
+            ExecutionPayloadEnvelopeV6 = ExecutionPayloadEnvelopeV6,
         >,
     Pool: TransactionPool + 'static,
     Validator: EngineApiValidator<EngineT>,
@@ -350,13 +357,13 @@ where
             .await
     }
 
-    /// Updates the fork choice with the given state and payload attributes.
-    async fn fork_choice_updated_v3(
+    /// Updates the fork choice with the given state and Etna payload attributes.
+    async fn fork_choice_updated_v4(
         &self,
         fork_choice_state: ForkchoiceState,
         payload_attributes: Option<EngineT::PayloadAttributes>,
     ) -> RpcResult<ForkchoiceUpdated> {
-        self.fork_choice_updated(EngineApiMessageVersion::V3, fork_choice_state, payload_attributes)
+        self.fork_choice_updated(EngineApiMessageVersion::V4, fork_choice_state, payload_attributes)
             .await
     }
 
@@ -366,20 +373,20 @@ where
     }
 
     /// Normalizes all four wire arguments before forwarding the internal data to Reth.
-    async fn new_payload_v4(
+    async fn new_payload_v5(
         &self,
-        payload: ExecutionPayloadV3,
+        payload: ExecutionPayloadV4,
         expected_blob_versioned_hashes: Vec<B256>,
         parent_beacon_block_root: B256,
         execution_requests: Vec<Bytes>,
     ) -> RpcResult<PayloadStatus> {
-        let data = TaikoExecutionData::from_new_payload_v4(
+        let data = TaikoExecutionData::from_new_payload_v5(
             payload,
             expected_blob_versioned_hashes,
             parent_beacon_block_root,
             execution_requests,
         );
-        self.inner.new_payload_v4(data).await.map_err(Into::into)
+        self.inner.new_payload_v5(data).await.map_err(Into::into)
     }
 
     /// Retrieves the execution payload by its ID.
@@ -396,21 +403,19 @@ where
         Ok(self.convert_built_payload_to_execution_payload_envelope_v2(built_payload))
     }
 
-    /// Retrieves the execution payload by its ID. `blockValue` is the fee recipient's revenue: Etna
-    /// pays it every base fee (`ETNA_BASEFEE_SHARING_PCTG` is 100) on top of the priority fees.
-    async fn get_payload_v5(
+    /// Returns the Etna payload with tips and the full base fees charged on receipt gas.
+    async fn get_payload_v6(
         &self,
         payload_id: PayloadId,
-    ) -> RpcResult<EngineT::ExecutionPayloadEnvelopeV5> {
+    ) -> RpcResult<EngineT::ExecutionPayloadEnvelopeV6> {
         let built_payload =
             self.wait_for_built_payload(payload_id).await.map_err(ErrorObjectOwned::from)?;
-        // V5 serves Etna only.
+        // V6 serves Etna only.
         if !self.chain_spec.is_etna_active(built_payload.block().timestamp) {
             return Err(EngineApiError::from(EngineObjectValidationError::UnsupportedFork).into());
         }
-        built_payload
-            .try_into_v5()
-            .map_err(|error| EngineApiError::Internal(Box::new(error)).into())
+        convert_built_payload_to_execution_payload_envelope_v6(built_payload)
+            .map_err(|error| EngineApiError::Internal(error).into())
     }
 
     /// Exchanges supported Engine API methods with the driver, returning this node's list.
@@ -454,6 +459,24 @@ fn convert_built_payload_to_execution_payload_envelope_v2(
     }
 
     envelope
+}
+
+/// Converts a built Etna payload into the V6 envelope, refusing a block whose header does not
+/// commit to the builder's access list and to its own number as the slot: `newPayloadV5` would
+/// reject that payload.
+fn convert_built_payload_to_execution_payload_envelope_v6(
+    built_payload: EthBuiltPayload,
+) -> Result<ExecutionPayloadEnvelopeV6, Box<dyn std::error::Error + Send + Sync>> {
+    let header = built_payload.block().header();
+    let block_access_list =
+        built_payload.block_access_list().ok_or("built Etna payload has no block access list")?;
+    if header.block_access_list_hash != Some(keccak256(block_access_list)) {
+        return Err("built Etna header does not commit to its block access list".into());
+    }
+    if header.slot_number != Some(header.number) {
+        return Err("built Etna header slot number is not its block number".into());
+    }
+    Ok(built_payload.try_into_v6()?)
 }
 
 #[cfg(test)]
@@ -512,7 +535,9 @@ mod tests {
                         tx.send(Some(failed)).ok();
                     }
                     PayloadServiceCommand::Resolve(id, _, tx) => {
-                        let timestamp = [49_u8, 99, 100]
+                        // 102 is an Etna build without an access list, 103 one whose header
+                        // slot is not its number.
+                        let timestamp = [49_u8, 99, 100, 102, 103]
                             .into_iter()
                             .find(|timestamp| id == PayloadId::new([*timestamp; 8]))
                             .map(u64::from);
@@ -522,9 +547,15 @@ mod tests {
                             block.header.excess_blob_gas = Some(0);
                             block.header.requests_hash =
                                 Some(alloy_eips::eip7685::EMPTY_REQUESTS_HASH);
-                            if timestamp == 100 {
+                            let mut block_access_list = None;
+                            if timestamp >= 100 {
                                 block.header.parent_beacon_block_root =
                                     Some(B256::with_last_byte(42));
+                                block.header.block_access_list_hash =
+                                    Some(alloy_primitives::keccak256(&EMPTY_BAL));
+                                block.header.slot_number =
+                                    Some(block.header.number + u64::from(timestamp == 103));
+                                block_access_list = (timestamp != 102).then_some(EMPTY_BAL);
                             }
                             let built = EthBuiltPayload::new(
                                 Arc::new(reth_primitives_traits::RecoveredBlock::new_unhashed(
@@ -533,7 +564,7 @@ mod tests {
                                 )),
                                 U256::from(999),
                                 None,
-                                None,
+                                block_access_list,
                             );
                             Box::pin(async move { Ok(built) }) as Resolved
                         });
@@ -620,6 +651,9 @@ mod tests {
         (TaikoEngineApi::new(inner, blockchain, api_spec, store).into_rpc_module(), provider, jobs)
     }
 
+    /// RLP of an empty EIP-7928 block access list.
+    const EMPTY_BAL: Bytes = Bytes::from_static(&[0xc0]);
+
     async fn rpc_call(
         module: &RpcModule<()>,
         method: &str,
@@ -651,11 +685,11 @@ mod tests {
             capabilities,
             vec![
                 "engine_forkchoiceUpdatedV2",
-                "engine_forkchoiceUpdatedV3",
+                "engine_forkchoiceUpdatedV4",
                 "engine_getPayloadV2",
-                "engine_getPayloadV5",
+                "engine_getPayloadV6",
                 "engine_newPayloadV2",
-                "engine_newPayloadV4"
+                "engine_newPayloadV5"
             ]
         );
     }
@@ -715,6 +749,11 @@ mod tests {
         served.push("engine_exchangeCapabilities".into());
         served.sort();
         assert_eq!(methods, served);
+        // The Osaka methods that served Etna before are gone.
+        for method in ["engine_forkchoiceUpdatedV3", "engine_getPayloadV5", "engine_newPayloadV4"] {
+            let response = rpc_call(&module, method, serde_json::json!([])).await;
+            assert_eq!(response["error"]["code"], -32601, "{method}: {response}");
+        }
         for timestamp in [49_u8, 99, 100] {
             // The fixture head stays at timestamp 0, so a head-based fork check would fail 99/100.
             let id = serde_json::json!([PayloadId::new([timestamp; 8])]);
@@ -727,17 +766,25 @@ mod tests {
                     format!("0x{timestamp:x}")
                 );
             }
-            let response = rpc_call(&module, "engine_getPayloadV5", id).await;
+            let response = rpc_call(&module, "engine_getPayloadV6", id).await;
             if timestamp != 100 {
                 assert_eq!(response["error"]["code"], -38005, "{response}");
                 continue;
             }
-            let result = &response["result"];
-            assert_eq!(result["executionPayload"]["timestamp"], format!("0x{timestamp:x}"));
+            let payload = &response["result"]["executionPayload"];
+            assert_eq!(payload["timestamp"], format!("0x{timestamp:x}"));
+            assert_eq!(payload["blockAccessList"], "0xc0");
+            assert_eq!(payload["slotNumber"], "0x1");
             // The block's fees, not its difficulty.
-            assert_eq!(result["blockValue"], "0x3e7");
+            assert_eq!(response["result"]["blockValue"], "0x3e7");
         }
-        for method in ["engine_getPayloadV2", "engine_getPayloadV5"] {
+        // An Etna build that `newPayloadV5` would reject is not served.
+        for timestamp in [102_u8, 103] {
+            let id = serde_json::json!([PayloadId::new([timestamp; 8])]);
+            let response = rpc_call(&module, "engine_getPayloadV6", id).await;
+            assert_eq!(response["error"]["code"], -32603, "{timestamp}: {response}");
+        }
+        for method in ["engine_getPayloadV2", "engine_getPayloadV6"] {
             let response =
                 rpc_call(&module, method, serde_json::json!([PayloadId::new([0; 8])])).await;
             assert_eq!(response["error"]["code"], -38001, "{method}");
@@ -758,8 +805,8 @@ mod tests {
                 } else {
                     B256::ZERO
                 }),
-                slot_number: None,
-                target_gas_limit: None,
+                slot_number: (timestamp >= 100).then_some(1),
+                target_gas_limit: (timestamp >= 100).then_some(30_000_000),
             },
             base_fee_per_gas: U256::from(1),
             block_metadata: TaikoBlockMetadata {
@@ -791,7 +838,7 @@ mod tests {
     #[tokio::test]
     async fn fcu_fork_checks_and_origin_persistence() {
         for (method, timestamp) in [49, 99, 100].into_iter().flat_map(|timestamp| {
-            [("engine_forkchoiceUpdatedV2", timestamp), ("engine_forkchoiceUpdatedV3", timestamp)]
+            [("engine_forkchoiceUpdatedV2", timestamp), ("engine_forkchoiceUpdatedV4", timestamp)]
         }) {
             for preconf in [false, true] {
                 let (module, provider, jobs) = rpc_fixture();
@@ -803,7 +850,7 @@ mod tests {
                 }
                 let response =
                     rpc_call(&module, method, serde_json::json!([fcu_state(1), attrs])).await;
-                // V2 serves every fork before Etna, and V3 serves Etna only.
+                // V2 serves every fork before Etna, and V4 serves Etna only.
                 let valid = method.ends_with("V2") == (timestamp != 100);
                 if valid {
                     assert!(response.get("result").is_some(), "{response}");
@@ -843,7 +890,7 @@ mod tests {
             let (module, provider, jobs) = rpc_fixture();
             let response = rpc_call(
                 &module,
-                "engine_forkchoiceUpdatedV3",
+                "engine_forkchoiceUpdatedV4",
                 serde_json::json!([fcu_state(head), fcu_attributes(100, false)]),
             )
             .await;
@@ -894,7 +941,7 @@ mod tests {
         let method = if timestamp < 100 {
             "engine_forkchoiceUpdatedV2"
         } else {
-            "engine_forkchoiceUpdatedV3"
+            "engine_forkchoiceUpdatedV4"
         };
         rpc_call(module, method, serde_json::json!([state, fcu_attributes(timestamp, false)])).await
     }
@@ -942,27 +989,30 @@ mod tests {
     #[tokio::test]
     async fn invalid_fcu_attributes_never_start_jobs_or_publish_origins() {
         let (module, provider, jobs) = rpc_fixture();
-        // A missing beacon root fails reth's standard Osaka checks (-38003); the other cases fail
-        // Taiko's rules (-32602). Cases 4 and 5 target Unzen over V2.
-        for case in 0..6 {
+        // A missing beacon root or slot fails the attribute structure (-38003); the other cases
+        // fail Taiko's rules (-32602). Cases 7 and 8 target Unzen over V2.
+        for case in 0..9 {
             let mut attrs = fcu_attributes(100, false);
             match case {
                 0 => attrs.payload_attributes.parent_beacon_block_root = None,
-                1 => attrs.payload_attributes.parent_beacon_block_root = Some(B256::ZERO),
-                2 => attrs.anchor_transaction = Some(Bytes::new()),
-                3 => attrs.block_metadata.extra_data = Bytes::from(vec![0, 0, 0, 0, 0, 0, 9]),
+                1 => attrs.payload_attributes.slot_number = None,
+                2 => attrs.payload_attributes.parent_beacon_block_root = Some(B256::ZERO),
+                3 => attrs.anchor_transaction = Some(Bytes::new()),
+                4 => attrs.block_metadata.extra_data = Bytes::from(vec![0, 0, 0, 0, 0, 0, 9]),
+                5 => attrs.payload_attributes.target_gas_limit = None,
+                6 => attrs.payload_attributes.target_gas_limit = Some(29_999_999),
                 // An Unzen target building at an Etna timestamp, or at one wider than `u64`.
                 _ => {
                     attrs = fcu_attributes(99, false);
                     attrs.block_metadata.timestamp =
-                        if case == 4 { U256::from(100) } else { U256::MAX };
+                        if case == 7 { U256::from(100) } else { U256::MAX };
                 }
             }
             let method =
-                if case < 4 { "engine_forkchoiceUpdatedV3" } else { "engine_forkchoiceUpdatedV2" };
+                if case < 7 { "engine_forkchoiceUpdatedV4" } else { "engine_forkchoiceUpdatedV2" };
             let response =
                 rpc_call(&module, method, serde_json::json!([fcu_state(1), attrs])).await;
-            let code = if case == 0 { -38003 } else { -32602 };
+            let code = if case < 2 { -38003 } else { -32602 };
             assert_eq!(response["error"]["code"], code, "case {case}: {response}");
         }
         assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -988,11 +1038,16 @@ mod tests {
             block.header.requests_hash = Some(alloy_eips::eip7685::EMPTY_REQUESTS_HASH);
             let root = if timestamp == 100 { B256::with_last_byte(42) } else { B256::ZERO };
             block.header.parent_beacon_block_root = Some(root);
+            if timestamp == 100 {
+                block.header.block_access_list_hash = Some(alloy_primitives::keccak256(&EMPTY_BAL));
+                block.header.slot_number = Some(block.header.number);
+            }
+            let bal = (timestamp == 100).then_some(EMPTY_BAL);
             if timestamp != 49 {
                 // Drivers send V2 payloads without the internal Osaka fields.
                 let mut v2 = serde_json::to_value(TaikoEngineTypes::block_to_payload(
                     reth_primitives_traits::SealedBlock::seal_slow(block.clone()),
-                    None,
+                    bal.clone(),
                 ))
                 .unwrap();
                 v2.as_object_mut().unwrap().remove("osaka");
@@ -1005,37 +1060,55 @@ mod tests {
                 }
             }
             let wire = serde_json::to_value(
-                alloy_rpc_types_engine::ExecutionPayloadV3::from_block_unchecked(
+                alloy_rpc_types_engine::ExecutionPayloadV4::from_block_unchecked_with_bal(
                     block.header.hash_slow(),
                     &block,
+                    bal.unwrap_or_default(),
                 ),
             )
             .unwrap();
             let response =
-                rpc_call(&module, "engine_newPayloadV4", serde_json::json!([wire, [], root, []]))
+                rpc_call(&module, "engine_newPayloadV5", serde_json::json!([wire, [], root, []]))
                     .await;
             if timestamp != 100 {
                 assert_eq!(response["error"]["code"], -38005, "{response}");
                 continue;
             }
             assert_eq!(response["result"]["status"], "VALID", "{response}");
+            // The removed Osaka method no longer imports the payload.
+            let response =
+                rpc_call(&module, "engine_newPayloadV4", serde_json::json!([wire, [], root, []]))
+                    .await;
+            assert_eq!(response["error"]["code"], -32601, "{response}");
             // Legacy sidecar properties are not part of the payload and change nothing.
             let mut legacy = wire.clone();
             legacy["headerDifficulty"] = serde_json::json!(7);
             legacy["txHash"] = serde_json::json!(B256::with_last_byte(1));
             let response =
-                rpc_call(&module, "engine_newPayloadV4", serde_json::json!([legacy, [], root, []]))
+                rpc_call(&module, "engine_newPayloadV5", serde_json::json!([legacy, [], root, []]))
                     .await;
             assert_eq!(response["result"]["status"], "VALID", "{response}");
-            // One JSON-RPC pin per -32602 class: a malformed argument and a nonempty Etna side
-            // array.
-            let mut malformed = wire.clone();
-            malformed.as_object_mut().unwrap().remove("blobGasUsed");
+            for (field, value) in [("blockAccessList", "0xc1c0"), ("slotNumber", "0x2")] {
+                let mut invalid = wire.clone();
+                invalid[field] = serde_json::json!(value);
+                let response = rpc_call(
+                    &module,
+                    "engine_newPayloadV5",
+                    serde_json::json!([invalid, [], root, []]),
+                )
+                .await;
+                assert_eq!(response["result"]["status"], "INVALID", "{response}");
+            }
+            let mut no_bal = wire.clone();
+            no_bal.as_object_mut().unwrap().remove("blockAccessList");
+            let mut no_blob_gas = wire.clone();
+            no_blob_gas.as_object_mut().unwrap().remove("blobGasUsed");
             for params in [
-                serde_json::json!([malformed, [], root, []]),
+                serde_json::json!([no_bal, [], root, []]),
+                serde_json::json!([no_blob_gas, [], root, []]),
                 serde_json::json!([wire, [], root, ["0x01"]]),
             ] {
-                let response = rpc_call(&module, "engine_newPayloadV4", params).await;
+                let response = rpc_call(&module, "engine_newPayloadV5", params).await;
                 assert_eq!(response["error"]["code"], -32602, "{response}");
             }
         }

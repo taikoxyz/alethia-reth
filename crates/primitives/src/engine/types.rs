@@ -2,6 +2,7 @@
 use alloy_primitives::{Address, B256, Bloom, Bytes, U256};
 use alloy_rpc_types_engine::{
     ExecutionPayload, ExecutionPayloadV1, ExecutionPayloadV2, ExecutionPayloadV3,
+    ExecutionPayloadV4,
 };
 use alloy_rpc_types_eth::Withdrawal;
 use reth_payload_primitives::ExecutionPayload as ExecutionPayloadTr;
@@ -20,17 +21,29 @@ pub struct TaikoExecutionData {
 }
 
 impl TaikoExecutionData {
-    /// Creates a new instance of `ExecutionPayload`.
+    /// Converts the data into the engine `ExecutionPayload` enum: V4 when the sidecar carries the
+    /// Osaka fields, a block access list and a slot number, V3 with the Osaka fields alone, V1
+    /// otherwise.
     pub fn into_payload(self) -> ExecutionPayload {
         let Self { execution_payload, taiko_sidecar } = self;
         let payload_inner = ExecutionPayloadV1::from(execution_payload);
-        match taiko_sidecar.osaka {
-            Some(osaka) => ExecutionPayload::V3(ExecutionPayloadV3 {
-                payload_inner: ExecutionPayloadV2 { payload_inner, withdrawals: osaka.withdrawals },
-                blob_gas_used: osaka.blob_gas_used,
-                excess_blob_gas: osaka.excess_blob_gas,
-            }),
-            None => ExecutionPayload::V1(payload_inner),
+        let Some(osaka) = taiko_sidecar.osaka else {
+            return ExecutionPayload::V1(payload_inner);
+        };
+        let v3 = ExecutionPayloadV3 {
+            payload_inner: ExecutionPayloadV2 { payload_inner, withdrawals: osaka.withdrawals },
+            blob_gas_used: osaka.blob_gas_used,
+            excess_blob_gas: osaka.excess_blob_gas,
+        };
+        match (taiko_sidecar.block_access_list, taiko_sidecar.slot_number) {
+            (Some(block_access_list), Some(slot_number)) => {
+                ExecutionPayload::V4(ExecutionPayloadV4 {
+                    payload_inner: v3,
+                    block_access_list,
+                    slot_number,
+                })
+            }
+            _ => ExecutionPayload::V3(v3),
         }
     }
 }
@@ -56,13 +69,19 @@ pub struct TaikoExecutionDataSidecar {
     pub header_difficulty: Option<U256>,
     /// Marker flag indicating whether this payload is a Taiko block.
     pub taiko_block: Option<bool>,
-    /// Inbound Amsterdam block access list retained only so engine validation can reject it.
-    #[cfg_attr(feature = "serde", serde(default, skip_serializing))]
+    /// RLP-encoded EIP-7928 block access list. Every Etna payload carries one, committed by the
+    /// header's `blockAccessListHash`; pre-Etna payloads must leave it absent.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub block_access_list: Option<Bytes>,
-    /// Inbound Amsterdam slot number retained only so engine validation can reject it.
+    /// EIP-7843 slot number. Every Etna payload carries its own block number here; pre-Etna
+    /// payloads must leave it absent.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing, with = "alloy_serde::quantity::opt")
+        serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "alloy_serde::quantity::opt"
+        )
     )]
     pub slot_number: Option<u64>,
     /// Hash-relevant Osaka payload fields retained for lossless block reconstruction.
@@ -70,7 +89,7 @@ pub struct TaikoExecutionDataSidecar {
     pub osaka: Option<TaikoOsakaPayloadFields>,
 }
 
-/// Hash-relevant V3 payload and `newPayloadV4` side parameters retained internally.
+/// Hash-relevant V3 payload fields and `newPayloadV5` side parameters retained internally.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
@@ -85,9 +104,9 @@ pub struct TaikoOsakaPayloadFields {
     pub excess_blob_gas: u64,
     /// Parent beacon block root committed by the block header.
     pub parent_beacon_block_root: B256,
-    /// Blob hashes supplied alongside `newPayloadV4` for transaction consistency checks.
+    /// Blob hashes supplied alongside `newPayloadV5` for transaction consistency checks.
     pub expected_blob_versioned_hashes: Vec<B256>,
-    /// Opaque EIP-7685 request values supplied alongside `newPayloadV4`.
+    /// Opaque EIP-7685 request values supplied alongside `newPayloadV5`.
     pub execution_requests: Vec<Bytes>,
 }
 
@@ -142,7 +161,7 @@ impl ExecutionPayloadTr for TaikoExecutionData {
         self.execution_payload.transactions.as_ref().map_or(0, Vec::len)
     }
 
-    /// Returns the slot number for the payload. Taiko payloads do not carry a beacon slot.
+    /// Returns the slot number for the payload, which an Etna payload sets to its block number.
     fn slot_number(&self) -> Option<u64> {
         self.taiko_sidecar.slot_number
     }

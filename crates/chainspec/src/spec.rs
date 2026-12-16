@@ -286,15 +286,16 @@ impl TaikoDevnetConfigExt for TaikoChainSpec {
 
         // A genesis hash does not commit to chain config. Validate above even when the cached
         // hash matches devnet, then restore the complete Taiko/Ethereum table in every case.
-        let mut hardforks = TAIKO_DEVNET.inner.hardforks.clone();
-        hardforks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(timestamp));
-        // Generic Genesis parsing caches a header without devnet's Cancun/Prague fields.
-        // Rebuild from the final fork table so the header/hash also commit to the custom alloc.
+        // Genesis is the existing start checkpoint even for Etna at zero. Seal the
+        // canonical devnet header with the custom allocation before scheduling Etna.
         let mut inner = ChainSpec::builder()
             .chain(genesis.config.chain_id.into())
             .genesis(genesis)
-            .with_forks(hardforks)
+            .with_forks(TAIKO_DEVNET.inner.hardforks.clone())
             .build();
+        let activation = ForkCondition::Timestamp(timestamp);
+        inner.hardforks.insert(TaikoHardfork::Etna, activation);
+        inner.hardforks.insert(EthereumHardfork::Amsterdam, activation);
         inner.paris_block_and_final_difficulty = Some((0, U256::ZERO));
         Some(Self { inner })
     }
@@ -470,7 +471,15 @@ mod test {
                 .inner
                 .hardforks
                 .insert(TaikoHardfork::Etna, ForkCondition::Timestamp(timestamp));
+            expected
+                .inner
+                .hardforks
+                .insert(EthereumHardfork::Amsterdam, ForkCondition::Timestamp(timestamp));
             assert_eq!(overridden, expected, "canonical preset metadata must stay unchanged");
+            assert!(overridden.is_amsterdam_active_at_timestamp(timestamp));
+            if timestamp > 0 {
+                assert!(!overridden.is_amsterdam_active_at_timestamp(timestamp - 1));
+            }
             let parsed = TaikoChainSpec::from(
                 serde_json::from_str::<Genesis>(include_str!("genesis/devnet.json")).unwrap(),
             );
@@ -532,6 +541,7 @@ mod test {
             assert_eq!(overridden.blob_params_at_timestamp(0), Some(BlobParams::osaka()));
             let mut expected_forks = TAIKO_DEVNET.inner.hardforks.clone();
             expected_forks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(timestamp));
+            expected_forks.insert(EthereumHardfork::Amsterdam, ForkCondition::Timestamp(timestamp));
             assert_eq!(overridden.inner.hardforks, expected_forks);
         }
         assert!(!parsed.is_etna_active(u64::MAX));

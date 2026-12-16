@@ -4,6 +4,14 @@ use alloy_primitives::B256;
 use reth_chainspec::EthChainSpec;
 use support::*;
 
+fn block_access_list(built: &Built) -> alloy_eips::eip7928::BlockAccessList {
+    let raw: alloy_primitives::Bytes =
+        serde_json::from_value(built.payload["blockAccessList"].clone()).unwrap();
+    assert_eq!(built.block.block_access_list_hash, Some(alloy_primitives::keccak256(&raw)));
+    assert_eq!(built.block.slot_number, Some(built.block.number));
+    alloy_rlp::decode_exact(&raw).unwrap()
+}
+
 // Fork choice can return before the pool processes the canonical head notification.
 async fn wait_for_pool_fork(node: &TestNode, etna: bool) -> eyre::Result<()> {
     use tokio::time::{Duration, sleep, timeout};
@@ -105,13 +113,47 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         assert_eq!(activation.block.extra_data, activation.attrs.block_metadata.extra_data);
         // The new account costs 120 state bytes. The receipt also charges 21,000 execution gas.
         assert_eq!(activation.block.gas_used, 183_600);
-        // A has not seen `activation`: forged commitments are INVALID statuses, not RPC errors.
-        let v4 = |payload: serde_json::Value| {
+        // Submit forged payloads to A before it sees the valid activation block.
+        let v5 = |payload: serde_json::Value| {
             ca.request::<PayloadStatus, _>(
-                "engine_newPayloadV4",
+                "engine_newPayloadV5",
                 rpc_params![payload, Vec::<B256>::new(), activation.root, Vec::<Bytes>::new()],
             )
         };
+        assert!(
+            legacy.block.block_access_list_hash.is_none() && legacy.block.slot_number.is_none()
+        );
+        let bal = block_access_list(&activation);
+        let treasury = alethia_reth_primitives::addresses::get_treasury_address(spec.chain().id());
+        assert!(!bal.iter().any(|entry| entry.address == treasury), "zero treasury share");
+        assert!(
+            !bal.iter()
+                .any(|entry| entry.address == alethia_reth_primitives::etna::ETNA_SYSTEM_CALLER)
+        );
+        let sink = bal.iter().find(|change| change.address == STAKING_SINK).unwrap();
+        assert_eq!(sink.storage_changes[0].changes[0].block_access_index.0, 0);
+        let recipient =
+            bal.iter().find(|change| change.address == Address::with_last_byte(0x98)).unwrap();
+        assert_eq!(recipient.balance_changes[0].block_access_index.0, 1);
+
+        // Rehash each forged header so only re-execution or the slot rule can reject it.
+        let mut wrong = activation.block.clone().into_block();
+        wrong.header.block_access_list_hash =
+            Some(alloy_eips::eip7928::EMPTY_BLOCK_ACCESS_LIST_HASH);
+        let mut payload = activation.payload.clone();
+        payload["blockAccessList"] = serde_json::json!("0xc0");
+        payload["blockHash"] = serde_json::to_value(wrong.header.hash_slow())?;
+        let status = v5(payload).await?;
+        assert!(status.status.is_invalid(), "{status:?}");
+
+        let mut wrong = activation.block.clone().into_block();
+        wrong.header.slot_number = Some(1);
+        let mut payload = activation.payload.clone();
+        payload["slotNumber"] = serde_json::json!("0x1");
+        payload["blockHash"] = serde_json::to_value(wrong.header.hash_slow())?;
+        let status = v5(payload).await?;
+        assert!(status.status.is_invalid(), "{status:?}");
+
         // Even a self-consistent hash must be rejected if it uses receipt gas in the header.
         let mut wrong = activation.block.clone().into_block();
         wrong.header.gas_used = 204_600;
@@ -119,7 +161,7 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         payload["gasUsed"] =
             serde_json::to_value(alloy_primitives::U64::from(wrong.header.gas_used))?;
         payload["blockHash"] = serde_json::to_value(wrong.header.hash_slow())?;
-        let status = v4(payload).await?;
+        let status = v5(payload).await?;
         assert!(status.status.is_invalid(), "{status:?}");
         // A Shasta-shaped extraData and the old 13-byte layout without a miss bitmap are INVALID.
         for extra_data in [
@@ -131,7 +173,7 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
             let mut payload = activation.payload.clone();
             payload["extraData"] = serde_json::to_value(&short.header.extra_data)?;
             payload["blockHash"] = serde_json::to_value(short.header.hash_slow())?;
-            let status = v4(payload).await?;
+            let status = v5(payload).await?;
             assert!(status.status.is_invalid(), "{status:?}");
             assert!(format!("{status:?}").contains("extraData"), "{status:?}");
         }
@@ -189,6 +231,14 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         }
         // An empty Etna block runs EIP-2935/4788 without gas.
         assert_eq!((forward.block.gas_used, forward.block.difficulty), (0, U256::ZERO));
+        assert!(forward.block.body().transactions.is_empty());
+        let empty_bal = block_access_list(&forward);
+        for queue in [
+            alloy_eips::eip7002::WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
+            alloy_eips::eip7251::CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS,
+        ] {
+            assert!(!empty_bal.iter().any(|entry| entry.address == queue));
+        }
         let state = b.provider.latest()?;
         assert_eq!(
             state
@@ -519,6 +569,10 @@ fn failed_and_singleton_block_start_calls_keep_blocks_valid() -> eyre::Result<()
             with_extra(fixture_attributes(101), 0xdead, 6),
         )
         .await?;
+        let bal = block_access_list(&block2);
+        let sink = bal.iter().find(|change| change.address == STAKING_SINK).unwrap();
+        assert!(sink.storage_changes.is_empty());
+        assert_eq!(sink.storage_reads, [U256::ZERO]);
         // B imports the block VALID, and neither node keeps any of the call's writes.
         for client in [&cb, &ca] {
             canonicalize(client, genesis, &block2).await?;

@@ -59,6 +59,13 @@ pub struct TaikoPayloadBuilderAttributes {
     pub extra_data: Bytes,
     /// Prebuilt anchor transaction for new mode, decoded and recovered.
     pub anchor_transaction: Option<Recovered<TransactionSigned>>,
+    /// EIP-7843 slot number the header commits to: the block's own number from Etna on, absent
+    /// before.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub slot_number: Option<u64>,
+    /// Requested gas limit: `gas_limit` from Etna on, absent before.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub target_gas_limit: Option<u64>,
 }
 
 #[cfg(feature = "net")]
@@ -83,9 +90,14 @@ impl PayloadAttributes for TaikoPayloadBuilderAttributes {
         self.parent_beacon_block_root
     }
 
-    /// Taiko payload-builder attributes do not track a beacon slot number.
+    /// Returns the slot number the payload header commits to.
     fn slot_number(&self) -> Option<u64> {
-        None
+        self.slot_number
+    }
+
+    /// Returns the requested gas limit, equal to `gas_limit` when present.
+    fn target_gas_limit(&self) -> Option<u64> {
+        self.target_gas_limit
     }
 }
 
@@ -104,6 +116,9 @@ impl TaikoPayloadBuilderAttributes {
 
     /// Normalizes payload attributes under the rules of the target fork and rejects those that
     /// break them. Every job requires `blockMetadata.timestamp` to equal the attributes' timestamp.
+    /// An Etna job requires a slot number and a `targetGasLimit` equal to `blockMetadata.gasLimit`;
+    /// an earlier job allows neither. Only the caller knows the parent, so it checks that the slot
+    /// is the parent's number plus one.
     pub fn try_new_for_fork(
         parent: B256,
         attributes: TaikoPayloadAttributes,
@@ -147,16 +162,35 @@ impl TaikoPayloadBuilderAttributes {
                     "Etna payload extra_data[0] (basefeeSharingPctg) must be 100",
                 ));
             }
-        } else if attributes
-            .payload_attributes
-            .parent_beacon_block_root
-            .is_some_and(|root| !root.is_zero())
-        {
-            // A non-zero root would build a header that pre-Etna import rejects. Engine
-            // validation already refuses it; this covers every other route into a payload job.
-            return Err(alloy_rlp::Error::Custom(
-                "non-zero parent_beacon_block_root is unsupported on Taiko",
-            ));
+            if attributes.payload_attributes.slot_number.is_none() {
+                return Err(alloy_rlp::Error::Custom("Etna payload requires a slot_number"));
+            }
+            if attributes.payload_attributes.target_gas_limit !=
+                Some(attributes.block_metadata.gas_limit)
+            {
+                return Err(alloy_rlp::Error::Custom(
+                    "Etna payload target_gas_limit must equal block_metadata.gas_limit",
+                ));
+            }
+        } else {
+            if attributes
+                .payload_attributes
+                .parent_beacon_block_root
+                .is_some_and(|root| !root.is_zero())
+            {
+                // A non-zero root would build a header that pre-Etna import rejects. Engine
+                // validation already refuses it; this covers every other route into a payload job.
+                return Err(alloy_rlp::Error::Custom(
+                    "non-zero parent_beacon_block_root is unsupported on Taiko",
+                ));
+            }
+            if attributes.payload_attributes.slot_number.is_some() ||
+                attributes.payload_attributes.target_gas_limit.is_some()
+            {
+                return Err(alloy_rlp::Error::Custom(
+                    "slot_number and target_gas_limit are unsupported before Etna",
+                ));
+            }
         }
 
         let id = payload_id_taiko(&parent, &attributes, PAYLOAD_ID_VERSION_V2);
@@ -231,6 +265,8 @@ impl TaikoPayloadBuilderAttributes {
             extra_data: attributes.block_metadata.extra_data,
             transactions,
             anchor_transaction,
+            slot_number: attributes.payload_attributes.slot_number,
+            target_gas_limit: attributes.payload_attributes.target_gas_limit,
         };
 
         Ok(res)
@@ -276,7 +312,9 @@ impl TaikoPayloadBuilderAttributes {
 ///
 /// Returns an 8-byte identifier by hashing the payload components with sha256 hash.
 /// A zero parent beacon block root is hashed like an absent one, so pre-Etna IDs match the
-/// drivers' stored fingerprints over V2 and FCUv3.
+/// drivers' stored fingerprints. Like reth's Amsterdam IDs, the slot number and the target gas
+/// limit follow the root when present; pre-Etna attributes carry neither, so their IDs are
+/// unchanged.
 pub fn payload_id_taiko(
     parent: &B256,
     attributes: &TaikoPayloadAttributes,
@@ -297,6 +335,12 @@ pub fn payload_id_taiko(
         attributes.payload_attributes.parent_beacon_block_root.filter(|root| !root.is_zero())
     {
         hasher.update(root);
+    }
+    if let Some(slot_number) = attributes.payload_attributes.slot_number {
+        hasher.update(slot_number.to_be_bytes());
+    }
+    if let Some(target_gas_limit) = attributes.payload_attributes.target_gas_limit {
+        hasher.update(target_gas_limit.to_be_bytes());
     }
 
     // Include tx_list hash if provided (legacy mode), otherwise use zero hash (new mode)
@@ -412,6 +456,8 @@ mod test {
     fn etna_attrs() -> TaikoPayloadAttributes {
         let mut attributes = create_payload_attrs(1000, None, 1);
         attributes.payload_attributes.parent_beacon_block_root = Some(B256::repeat_byte(0x33));
+        attributes.payload_attributes.slot_number = Some(7);
+        attributes.payload_attributes.target_gas_limit = Some(30_000_000);
         // Generation 1, anchor block 258 and a miss bitmap with seats 0 and 127 set.
         attributes.block_metadata.extra_data =
             Bytes::from_static(&hex!("6400000000000100000000010280000000000000000000000000000001"));
@@ -423,6 +469,8 @@ mod test {
         let attrs = TaikoPayloadBuilderAttributes::try_new_for_fork(B256::ZERO, etna_attrs(), true)
             .expect("an Etna pool build must normalize");
         assert!(attrs.transactions.is_none(), "no list selects a pool build");
+        assert_eq!(PayloadAttributes::slot_number(&attrs), Some(7));
+        assert_eq!(PayloadAttributes::target_gas_limit(&attrs), Some(30_000_000));
         let mut given = etna_attrs();
         given.block_metadata.tx_list = Some(Bytes::from_static(&[0xc0]));
         let attrs = TaikoPayloadBuilderAttributes::try_new_for_fork(B256::ZERO, given, true)
@@ -461,6 +509,36 @@ mod test {
         let err = TaikoPayloadBuilderAttributes::try_new_for_fork(B256::ZERO, short, true)
             .expect_err("a 13-byte Etna extraData must be rejected");
         assert!(err.to_string().contains("exactly 29 bytes"), "{err}");
+    }
+
+    #[test]
+    fn slot_number_and_target_gas_limit_follow_the_fork() {
+        for (slot_number, target_gas_limit, field) in [
+            (None, Some(30_000_000), "slot_number"),
+            (Some(7), None, "target_gas_limit"),
+            (Some(7), Some(29_999_999), "target_gas_limit"),
+        ] {
+            let mut attributes = etna_attrs();
+            attributes.payload_attributes.slot_number = slot_number;
+            attributes.payload_attributes.target_gas_limit = target_gas_limit;
+            let err = TaikoPayloadBuilderAttributes::try_new_for_fork(B256::ZERO, attributes, true)
+                .expect_err("an Etna job needs a slot and a target equal to its gas limit");
+            assert!(err.to_string().contains(field), "{err}");
+        }
+        // Before Etna neither field is allowed, even with the values an Etna job would carry.
+        for (slot_number, target_gas_limit) in [(Some(7), None), (None, Some(30_000_000))] {
+            let mut attributes = create_payload_attrs(1000, None, 1);
+            attributes.payload_attributes.slot_number = slot_number;
+            attributes.payload_attributes.target_gas_limit = target_gas_limit;
+            let err = TaikoPayloadBuilderAttributes::try_new(B256::ZERO, attributes)
+                .expect_err("a pre-Etna job must not carry Amsterdam attributes");
+            assert!(err.to_string().contains("before Etna"), "{err}");
+        }
+        let attrs =
+            TaikoPayloadBuilderAttributes::try_new(B256::ZERO, create_payload_attrs(1000, None, 1))
+                .expect("a pre-Etna job without the fields must normalize");
+        assert_eq!(PayloadAttributes::slot_number(&attrs), None);
+        assert_eq!(PayloadAttributes::target_gas_limit(&attrs), None);
     }
 
     #[test]
@@ -530,7 +608,7 @@ mod test {
 
     #[test]
     fn v2_payload_id_bytes_remain_stable() {
-        // V2 sends no root and FCUv3 a zero root; both get the same pre-Etna ID.
+        // An absent and a zero root give the same pre-Etna ID.
         let mut attributes = create_payload_attrs(1000, None, 100_000_000);
         attributes.payload_attributes.parent_beacon_block_root = None;
         let expected = PayloadId::new([0x02, 0x84, 0xe3, 0x12, 0x99, 0xa2, 0xad, 0x9e]);
@@ -560,6 +638,8 @@ mod test {
             amount: 3,
         }]);
         full.payload_attributes.parent_beacon_block_root = Some(B256::repeat_byte(0x33));
+        full.payload_attributes.slot_number = Some(0x0102_0304_0506_0708);
+        full.payload_attributes.target_gas_limit = Some(30_000_000);
         // Generation 7, anchor block 9 and a miss bitmap with seats 0 and 127 set.
         full.block_metadata.extra_data = Bytes::from_static(&[
             50, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 9, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -569,12 +649,19 @@ mod test {
             reth_payload_primitives::PayloadAttributes::payload_id(attributes, &parent)
         };
         let base = id(&full);
-        assert_eq!(base, PayloadId::new([0x02, 0xdb, 0x1f, 0x7a, 0x59, 0xa4, 0xdd, 0xd2]));
+        assert_eq!(base, PayloadId::new([0x02, 0x84, 0xfa, 0x45, 0x08, 0x96, 0x9a, 0x7d]));
         assert_eq!(base, payload_id_taiko(&parent, &full, PAYLOAD_ID_VERSION_V2));
+        // Without the Amsterdam attributes the preimage is the pre-Etna one, whose ID is pinned.
+        let mut legacy = full.clone();
+        legacy.payload_attributes.slot_number = None;
+        legacy.payload_attributes.target_gas_limit = None;
+        assert_eq!(id(&legacy), PayloadId::new([0x02, 0xdb, 0x1f, 0x7a, 0x59, 0xa4, 0xdd, 0xd2]));
 
         let mutations: &[fn(&mut TaikoPayloadAttributes)] = &[
             // A zero root is the pre-Etna shape and must not alias an Etna job.
             |a| a.payload_attributes.parent_beacon_block_root = Some(B256::ZERO),
+            |a| a.payload_attributes.slot_number = Some(0x0102_0304_0506_0709),
+            |a| a.payload_attributes.target_gas_limit = Some(30_000_001),
             // generation is bytes 1..=6, anchorBlockNumber bytes 7..=12 and missBitmap bytes
             // 13..=28, with seat 0 the low bit of byte 28 and seat 127 the high bit of byte 13.
             |a| set_extra_data_byte(a, 6, 8),

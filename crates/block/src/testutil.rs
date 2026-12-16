@@ -28,7 +28,11 @@ use reth_trie_common::updates::TrieUpdates;
 use revm_database_interface::{DBErrorMarker, Database};
 
 use crate::factory::TaikoBlockExecutionCtx;
-use alethia_reth_chainspec::{TAIKO_DEVNET, hardfork::TaikoHardfork, spec::TaikoChainSpec};
+use alethia_reth_chainspec::{
+    TAIKO_DEVNET,
+    hardfork::TaikoHardfork,
+    spec::{TaikoChainSpec, TaikoDevnetConfigExt},
+};
 use alethia_reth_evm::spec::TaikoSpecId;
 
 /// Target address for contracts whose execution succeeds within the zk gas budget.
@@ -84,15 +88,14 @@ pub fn unzen_execution_ctx<'a>() -> TaikoBlockExecutionCtx<'a> {
 
 /// Returns the Unzen test chain with Etna active from timestamp zero.
 pub fn etna_chain_spec() -> TaikoChainSpec {
-    let mut spec = unzen_chain_spec();
-    spec.inner.hardforks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(0));
-    spec
+    TAIKO_DEVNET.clone_with_devnet_etna_timestamp(0).unwrap()
 }
 
 /// Returns an [`EvmEnv`] configured for Etna execution.
 pub fn etna_evm_env() -> EvmEnv<TaikoSpecId> {
     let mut env = unzen_evm_env();
     env.cfg_env = env.cfg_env.with_spec_and_mainnet_gas_params(TaikoSpecId::ETNA);
+    env.block_env.slot_num = 1;
     env
 }
 

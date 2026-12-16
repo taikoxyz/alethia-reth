@@ -15,7 +15,7 @@ use alloy_consensus::{BlockHeader, EMPTY_ROOT_HASH};
 use alloy_eips::eip7685::EMPTY_REQUESTS_HASH;
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::{
-    ExecutionPayloadV1, ExecutionPayloadV2, ExecutionPayloadV3, PayloadError,
+    ExecutionPayloadV1, ExecutionPayloadV2, ExecutionPayloadV3, ExecutionPayloadV4, PayloadError,
 };
 use alloy_rpc_types_eth::Withdrawals;
 use reth::primitives::RecoveredBlock;
@@ -49,8 +49,9 @@ enum TaikoPayloadValidationError {
     /// Unzen payloads must carry the original header difficulty through the Taiko sidecar.
     #[error("missing header difficulty for Unzen payload")]
     MissingUnzenHeaderDifficulty,
-    /// Taiko payload construction does not consume the post-Amsterdam target-gas-limit attribute.
-    #[error("target gas limit is unsupported on Taiko")]
+    /// Before Etna, payload construction does not consume the Amsterdam target-gas-limit
+    /// attribute.
+    #[error("target gas limit is unsupported before Etna")]
     TargetGasLimitUnsupported,
     /// The fork is chosen from the attributes' timestamp but the block is built at
     /// `blockMetadata.timestamp`, so the two must be equal.
@@ -64,12 +65,16 @@ enum TaikoPayloadValidationError {
     /// gas/root values to avoid executing data absent from the reconstructed header.
     #[error("nonempty or nonzero Osaka fields are unsupported before Etna")]
     LegacyOsakaFieldsUnsupported,
-    /// Taiko schedules no Amsterdam fork, so EIP-7928 block access lists are never accepted.
-    #[error("block access lists are unsupported on Taiko")]
+    /// Only Etna blocks carry an EIP-7928 block access list.
+    #[error("block access lists are unsupported before Etna")]
     BlockAccessListUnsupported,
-    /// Taiko payloads never carry the post-Amsterdam slot number.
-    #[error("slot numbers are unsupported on Taiko")]
+    /// Only Etna blocks carry an EIP-7843 slot number.
+    #[error("slot numbers are unsupported before Etna")]
     SlotNumberUnsupported,
+    /// An Etna block's slot number is its block number, so the attributes of the block built on a
+    /// parent carry the parent's number plus one.
+    #[error("Etna slot number must equal the block number")]
+    EtnaSlotNumberMismatch,
 }
 
 /// Builder for [`TaikoEngineValidator`].
@@ -153,6 +158,12 @@ impl TaikoEngineValidator {
             NewPayloadError::other(TaikoPayloadValidationError::InvalidEtnaPayload(reason))
         };
         let sidecar = &payload.taiko_sidecar;
+        if sidecar.block_access_list.is_none() {
+            return Err(invalid("missing block access list"));
+        }
+        if sidecar.slot_number.is_none() {
+            return Err(invalid("missing slot number"));
+        }
         let osaka = sidecar.osaka.as_ref().ok_or_else(|| invalid("missing Osaka fields"))?;
         validate_etna_root(
             true,
@@ -196,12 +207,8 @@ where
 
     /// Converts the given payload into a sealed block without recovering signatures.
     ///
-    /// The inbound-only sidecar sentinels are rejected here, not just in
-    /// [`EngineApiValidator::validate_version_specific_fields`]: reth's `reth_newPayload`
-    /// extension submits payloads straight to the engine tree without the engine-API layer, and
-    /// the tree decodes a present block access list into its BAL execution path. This method is
-    /// the choke point every payload route funnels through, so failing closed here covers the
-    /// bypass.
+    /// Direct tree imports bypass version checks. Verify the sidecar here too, and reject
+    /// invalid header commitments before accepting a block through either path.
     fn convert_payload_to_block(
         &self,
         payload: Types::ExecutionData,
@@ -209,6 +216,12 @@ where
         let is_etna_active = self.chain_spec.is_etna_active(payload.execution_payload.timestamp);
         if is_etna_active {
             self.validate_etna_payload(&payload)?;
+        } else if payload.taiko_sidecar.block_access_list.is_some() {
+            return Err(NewPayloadError::other(
+                TaikoPayloadValidationError::BlockAccessListUnsupported,
+            ));
+        } else if payload.taiko_sidecar.slot_number.is_some() {
+            return Err(NewPayloadError::other(TaikoPayloadValidationError::SlotNumberUnsupported));
         } else if payload.taiko_sidecar.osaka.as_ref().is_some_and(|osaka| {
             !osaka.parent_beacon_block_root.is_zero() ||
                 !osaka.withdrawals.is_empty() ||
@@ -225,15 +238,6 @@ where
         }
         let TaikoExecutionData { execution_payload, taiko_sidecar } = payload;
 
-        if taiko_sidecar.block_access_list.is_some() {
-            return Err(NewPayloadError::other(
-                TaikoPayloadValidationError::BlockAccessListUnsupported,
-            ));
-        }
-        if taiko_sidecar.slot_number.is_some() {
-            return Err(NewPayloadError::other(TaikoPayloadValidationError::SlotNumberUnsupported));
-        }
-
         let expected_hash = execution_payload.block_hash;
         let is_unzen_active = self.chain_spec.is_unzen_active(execution_payload.timestamp);
 
@@ -246,21 +250,35 @@ where
         }
 
         let block = if is_etna_active {
-            // Validation above requires the sidecar; reconstruct roots from the actual body.
-            let osaka = taiko_sidecar.osaka.ok_or_else(|| {
-                NewPayloadError::other(TaikoPayloadValidationError::InvalidEtnaPayload(
-                    "missing Osaka fields",
-                ))
-            })?;
-            let v3 = ExecutionPayloadV3 {
-                payload_inner: ExecutionPayloadV2 {
-                    payload_inner: execution_payload.into(),
-                    withdrawals: osaka.withdrawals,
-                },
-                blob_gas_used: osaka.blob_gas_used,
-                excess_blob_gas: osaka.excess_blob_gas,
+            // Validation above requires these sidecar fields; reconstruct roots from the actual
+            // body and the access-list hash from the access list.
+            let missing = |reason| {
+                NewPayloadError::other(TaikoPayloadValidationError::InvalidEtnaPayload(reason))
             };
-            let mut block = v3.try_into_block()?;
+            let osaka = taiko_sidecar.osaka.ok_or_else(|| missing("missing Osaka fields"))?;
+            let block_access_list = taiko_sidecar
+                .block_access_list
+                .ok_or_else(|| missing("missing block access list"))?;
+            let slot_number =
+                taiko_sidecar.slot_number.ok_or_else(|| missing("missing slot number"))?;
+            if slot_number != execution_payload.block_number {
+                return Err(NewPayloadError::other(
+                    TaikoPayloadValidationError::EtnaSlotNumberMismatch,
+                ));
+            }
+            let v4 = ExecutionPayloadV4 {
+                payload_inner: ExecutionPayloadV3 {
+                    payload_inner: ExecutionPayloadV2 {
+                        payload_inner: execution_payload.into(),
+                        withdrawals: osaka.withdrawals,
+                    },
+                    blob_gas_used: osaka.blob_gas_used,
+                    excess_blob_gas: osaka.excess_blob_gas,
+                },
+                block_access_list,
+                slot_number,
+            };
+            let mut block = v4.try_into_block()?;
             block.header.parent_beacon_block_root = Some(osaka.parent_beacon_block_root);
             block.header.requests_hash = Some(EMPTY_REQUESTS_HASH);
             if block.body.transactions.iter().any(|tx| !is_allowed_tx_type(tx)) {
@@ -326,7 +344,8 @@ where
         sealed_block.try_recover().map_err(|e| NewPayloadError::Other(e.into()))
     }
 
-    /// Validates the payload attributes with respect to the header.
+    /// Validates the payload attributes with respect to the parent header. An Etna build's slot
+    /// number is the parent's number plus one; only Etna builds carry one.
     fn validate_payload_attributes_against_header(
         &self,
         attr: &Types::PayloadAttributes,
@@ -336,6 +355,16 @@ where
         // timestamp in Taiko network.
         if attr.timestamp() < header.timestamp() {
             return Err(InvalidPayloadAttributesError::InvalidTimestamp);
+        }
+        let is_etna_active = self.chain_spec.is_etna_active(attr.timestamp());
+        let expected_slot = if is_etna_active { header.number().checked_add(1) } else { None };
+        if attr.slot_number() != expected_slot {
+            let error = if is_etna_active {
+                TaikoPayloadValidationError::EtnaSlotNumberMismatch
+            } else {
+                TaikoPayloadValidationError::SlotNumberUnsupported
+            };
+            return Err(InvalidPayloadAttributesError::InvalidParams(Box::new(error)));
         }
         Ok(())
     }
@@ -348,86 +377,101 @@ where
 {
     /// Validates the presence or exclusion of fork-specific fields based on the payload attributes
     /// and the message version.
+    ///
+    /// V2 serves every fork before Etna, Unzen included. Etna is served only by the Amsterdam
+    /// method of each kind: `forkchoiceUpdatedV4` attributes and `newPayloadV5` payloads. Any
+    /// other pairing answers `-38005`. The Amsterdam field rules are keyed on Etna rather than on
+    /// the chain spec's Amsterdam activation.
     fn validate_version_specific_fields(
         &self,
         version: EngineApiMessageVersion,
         payload_or_attrs: PayloadOrAttributes<'_, Types::ExecutionData, Types::PayloadAttributes>,
     ) -> Result<(), EngineObjectValidationError> {
-        if version == EngineApiMessageVersion::V2 {
-            // V2 serves every fork before Etna, Unzen included, and has no carrier for an Etna
-            // root.
-            if self.chain_spec.is_etna_active(payload_or_attrs.timestamp()) {
-                return Err(EngineObjectValidationError::UnsupportedFork);
-            }
-        } else {
-            // V3 and later serve Etna only, under the standard rules for each version.
-            // `PayloadOrAttributes` is not `Copy`, so the check gets its own borrowed view.
-            if !self.chain_spec.is_etna_active(payload_or_attrs.timestamp()) {
-                return Err(EngineObjectValidationError::UnsupportedFork);
-            }
-            let standard = match &payload_or_attrs {
-                PayloadOrAttributes::ExecutionPayload(payload) => {
-                    PayloadOrAttributes::from_execution_payload(*payload)
-                }
-                PayloadOrAttributes::PayloadAttributes(attributes) => {
-                    PayloadOrAttributes::from_attributes(*attributes)
-                }
-            };
-            reth_payload_primitives::validate_version_specific_fields(
-                self.chain_spec.as_ref(),
-                version,
-                standard,
-            )?;
-        }
         let validation_kind = payload_or_attrs.message_validation_kind();
+        let check_metadata_timestamp = || match &payload_or_attrs {
+            PayloadOrAttributes::PayloadAttributes(attributes)
+                if !block_metadata_timestamp_matches(attributes) =>
+            {
+                Err(EngineObjectValidationError::InvalidParams(Box::new(
+                    TaikoPayloadValidationError::BlockMetadataTimestampMismatch,
+                )))
+            }
+            _ => Ok(()),
+        };
 
-        if payload_or_attrs.block_access_list().is_some() {
-            return Err(validation_kind
-                .to_error(VersionSpecificValidationError::BlockAccessListNotSupported));
-        }
-        if payload_or_attrs.slot_number().is_some() {
-            return Err(
-                validation_kind.to_error(VersionSpecificValidationError::SlotNumberNotSupported)
-            );
-        }
-        if payload_or_attrs.target_gas_limit().is_some() {
-            return Err(EngineObjectValidationError::InvalidParams(Box::new(
-                TaikoPayloadValidationError::TargetGasLimitUnsupported,
-            )));
-        }
-        if let PayloadOrAttributes::PayloadAttributes(attributes) = &payload_or_attrs &&
-            !block_metadata_timestamp_matches(attributes)
-        {
-            return Err(EngineObjectValidationError::InvalidParams(Box::new(
-                TaikoPayloadValidationError::BlockMetadataTimestampMismatch,
-            )));
-        }
-        if self.chain_spec.is_etna_active(payload_or_attrs.timestamp()) {
-            match payload_or_attrs {
-                PayloadOrAttributes::ExecutionPayload(payload) => self
-                    .validate_etna_payload(payload)
-                    .map_err(|err| EngineObjectValidationError::InvalidParams(Box::new(err)))?,
-                PayloadOrAttributes::PayloadAttributes(attributes) => {
-                    TaikoPayloadBuilderAttributes::try_new_for_fork(
-                        B256::ZERO,
-                        attributes.clone(),
-                        true,
-                    )
-                    .map_err(|err| EngineObjectValidationError::InvalidParams(Box::new(err)))?;
-                }
+        if !self.chain_spec.is_etna_active(payload_or_attrs.timestamp()) {
+            if version != EngineApiMessageVersion::V2 {
+                return Err(EngineObjectValidationError::UnsupportedFork);
+            }
+            if payload_or_attrs.block_access_list().is_some() {
+                return Err(validation_kind
+                    .to_error(VersionSpecificValidationError::BlockAccessListNotSupported));
+            }
+            if payload_or_attrs.slot_number().is_some() {
+                return Err(validation_kind
+                    .to_error(VersionSpecificValidationError::SlotNumberNotSupported));
+            }
+            if payload_or_attrs.target_gas_limit().is_some() {
+                return Err(EngineObjectValidationError::InvalidParams(Box::new(
+                    TaikoPayloadValidationError::TargetGasLimitUnsupported,
+                )));
+            }
+            check_metadata_timestamp()?;
+            // Zero (the network invariant) and absent roots are equivalent downstream; only a
+            // non-zero root would be silently committed into an unimportable block, so it fails
+            // closed here before a payload job can start.
+            if payload_or_attrs.parent_beacon_block_root().is_some_and(|root| !root.is_zero()) {
+                return Err(EngineObjectValidationError::InvalidParams(Box::new(
+                    TaikoPayloadValidationError::NonZeroParentBeaconBlockRootUnsupported,
+                )));
             }
             return Ok(());
         }
-        // Zero (the network invariant) and absent roots are equivalent downstream; only a
-        // non-zero root would be silently committed into an unimportable block, so it fails
-        // closed here before a payload job can start.
-        if payload_or_attrs.parent_beacon_block_root().is_some_and(|root| !root.is_zero()) {
-            return Err(EngineObjectValidationError::InvalidParams(Box::new(
-                TaikoPayloadValidationError::NonZeroParentBeaconBlockRootUnsupported,
-            )));
-        }
 
-        Ok(())
+        let etna_version = match payload_or_attrs {
+            PayloadOrAttributes::ExecutionPayload(_) => EngineApiMessageVersion::V5,
+            PayloadOrAttributes::PayloadAttributes(_) => EngineApiMessageVersion::V4,
+        };
+        if version != etna_version {
+            return Err(EngineObjectValidationError::UnsupportedFork);
+        }
+        let missing = [
+            (
+                payload_or_attrs.withdrawals().is_none(),
+                VersionSpecificValidationError::NoWithdrawalsPostShanghai,
+            ),
+            (
+                payload_or_attrs.parent_beacon_block_root().is_none(),
+                VersionSpecificValidationError::NoParentBeaconBlockRootPostCancun,
+            ),
+            (
+                payload_or_attrs.slot_number().is_none(),
+                VersionSpecificValidationError::NoSlotNumberPostAmsterdam,
+            ),
+            (
+                matches!(payload_or_attrs, PayloadOrAttributes::ExecutionPayload(_)) &&
+                    payload_or_attrs.block_access_list().is_none(),
+                VersionSpecificValidationError::NoBlockAccessListPostAmsterdam,
+            ),
+        ];
+        if let Some((_, error)) = missing.into_iter().find(|(is_missing, _)| *is_missing) {
+            return Err(validation_kind.to_error(error));
+        }
+        check_metadata_timestamp()?;
+        match payload_or_attrs {
+            PayloadOrAttributes::ExecutionPayload(payload) => self
+                .validate_etna_payload(payload)
+                .map_err(|err| EngineObjectValidationError::InvalidParams(Box::new(err))),
+            PayloadOrAttributes::PayloadAttributes(attributes) => {
+                TaikoPayloadBuilderAttributes::try_new_for_fork(
+                    B256::ZERO,
+                    attributes.clone(),
+                    true,
+                )
+                .map(drop)
+                .map_err(|err| EngineObjectValidationError::InvalidParams(Box::new(err)))
+            }
+        }
     }
 
     /// Ensures that the payload attributes are valid for the given [`EngineApiMessageVersion`].
@@ -469,6 +513,9 @@ mod tests {
         TaikoEngineValidator::new(Arc::new(spec))
     }
 
+    /// RLP of an empty EIP-7928 block access list.
+    const EMPTY_BAL: Bytes = Bytes::from_static(&[0xc0]);
+
     fn etna_data() -> TaikoExecutionData {
         let old = sample_unzen_execution_data(U256::ZERO, Some(U256::ZERO), Some(B256::ZERO));
         let mut block = convert_payload(old).unwrap().into_block();
@@ -477,7 +524,9 @@ mod tests {
         block.header.extra_data = Bytes::from(vec![
             100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         ]);
-        TaikoEngineTypes::block_to_payload(block.seal_slow(), None)
+        block.header.block_access_list_hash = Some(alloy_primitives::keccak256(&EMPTY_BAL));
+        block.header.slot_number = Some(block.header.number);
+        TaikoEngineTypes::block_to_payload(block.seal_slow(), Some(EMPTY_BAL))
     }
 
     fn convert_etna(payload: TaikoExecutionData) -> Result<SealedBlock<Block>, NewPayloadError> {
@@ -488,7 +537,118 @@ mod tests {
     }
 
     fn version_etna(payload: &TaikoExecutionData) -> Result<(), EngineObjectValidationError> {
-        <TaikoEngineValidator as EngineApiValidator<TaikoEngineTypes>>::validate_version_specific_fields(&etna_validator(), EngineApiMessageVersion::V4, PayloadOrAttributes::from_execution_payload(payload))
+        validate_payload_version(EngineApiMessageVersion::V5, payload)
+    }
+
+    fn validate_payload_version(
+        version: EngineApiMessageVersion,
+        payload: &TaikoExecutionData,
+    ) -> Result<(), EngineObjectValidationError> {
+        <TaikoEngineValidator as EngineApiValidator<TaikoEngineTypes>>::validate_version_specific_fields(&etna_validator(), version, PayloadOrAttributes::from_execution_payload(payload))
+    }
+
+    fn validate_attributes_version(
+        version: EngineApiMessageVersion,
+        attributes: &TaikoPayloadAttributes,
+    ) -> Result<(), EngineObjectValidationError> {
+        <TaikoEngineValidator as EngineApiValidator<TaikoEngineTypes>>::validate_version_specific_fields(&etna_validator(), version, PayloadOrAttributes::from_attributes(attributes))
+    }
+
+    fn etna_attributes() -> TaikoPayloadAttributes {
+        let mut attributes = sample_payload_attributes();
+        attributes.payload_attributes.timestamp = 100;
+        attributes.block_metadata.timestamp = U256::from(100);
+        attributes.payload_attributes.parent_beacon_block_root = Some(B256::with_last_byte(42));
+        attributes.payload_attributes.slot_number = Some(2);
+        attributes.payload_attributes.target_gas_limit = Some(30_000_000);
+        attributes.block_metadata.extra_data = etna_data().execution_payload.extra_data;
+        attributes
+    }
+
+    #[test]
+    fn etna_payloads_take_new_payload_v5_only() {
+        use EngineApiMessageVersion::{V2, V3, V4, V5, V6};
+        let data = etna_data();
+        version_etna(&data).expect("newPayloadV5 serves an Etna payload");
+        assert_eq!(convert_etna(data.clone()).unwrap().hash(), data.execution_payload.block_hash);
+        for version in [V2, V3, V4, V6] {
+            assert!(
+                matches!(
+                    validate_payload_version(version, &data),
+                    Err(EngineObjectValidationError::UnsupportedFork)
+                ),
+                "{version:?} must not serve an Etna payload"
+            );
+        }
+        // A pre-Etna payload stays on V2.
+        let mut legacy = data;
+        legacy.execution_payload.timestamp = 99;
+        assert!(matches!(
+            validate_payload_version(V5, &legacy),
+            Err(EngineObjectValidationError::UnsupportedFork)
+        ));
+    }
+
+    #[test]
+    fn etna_attributes_take_forkchoice_updated_v4_only() {
+        use EngineApiMessageVersion::{V2, V3, V4, V5, V6};
+        validate_attributes_version(V4, &etna_attributes())
+            .expect("forkchoiceUpdatedV4 serves Etna attributes");
+        for version in [V2, V3, V5, V6] {
+            assert!(
+                matches!(
+                    validate_attributes_version(version, &etna_attributes()),
+                    Err(EngineObjectValidationError::UnsupportedFork)
+                ),
+                "{version:?} must not serve Etna attributes"
+            );
+        }
+        let mut legacy = sample_payload_attributes();
+        legacy.payload_attributes.timestamp = 99;
+        legacy.block_metadata.timestamp = U256::from(99);
+        assert!(matches!(
+            validate_attributes_version(V4, &legacy),
+            Err(EngineObjectValidationError::UnsupportedFork)
+        ));
+
+        // A missing slot fails the attribute structure (-38003); a missing or different target gas
+        // limit breaks Taiko's rule (-32602).
+        let mut attributes = etna_attributes();
+        attributes.payload_attributes.slot_number = None;
+        assert!(matches!(
+            validate_attributes_version(V4, &attributes),
+            Err(EngineObjectValidationError::PayloadAttributes(
+                VersionSpecificValidationError::NoSlotNumberPostAmsterdam
+            ))
+        ));
+        for target_gas_limit in [None, Some(29_999_999)] {
+            let mut attributes = etna_attributes();
+            attributes.payload_attributes.target_gas_limit = target_gas_limit;
+            let error = validate_attributes_version(V4, &attributes).unwrap_err();
+            assert!(error.to_string().contains("target_gas_limit"), "{error}");
+        }
+    }
+
+    #[test]
+    fn etna_slot_number_is_the_parents_number_plus_one() {
+        let validator = etna_validator();
+        let validate = |attributes: &TaikoPayloadAttributes, parent_number| {
+            let header = Header { number: parent_number, timestamp: 99, ..Default::default() };
+            <TaikoEngineValidator as PayloadValidator<TaikoEngineTypes>>::validate_payload_attributes_against_header(&validator, attributes, &header)
+        };
+        validate(&etna_attributes(), 1).expect("slot 2 builds on block 1");
+        for parent_number in [0, 2, u64::MAX] {
+            assert!(validate(&etna_attributes(), parent_number).is_err(), "parent {parent_number}");
+        }
+        let mut attributes = etna_attributes();
+        attributes.payload_attributes.slot_number = None;
+        assert!(validate(&attributes, 1).is_err());
+        // Before Etna no slot is accepted.
+        let mut legacy = sample_payload_attributes();
+        legacy.payload_attributes.timestamp = 99;
+        validate(&legacy, 1).expect("a pre-Etna build carries no slot");
+        legacy.payload_attributes.slot_number = Some(2);
+        assert!(validate(&legacy, 1).is_err());
     }
 
     #[test]
@@ -543,7 +703,7 @@ mod tests {
 
     #[test]
     fn etna_invalid_sidecar_mutations_fail_rpc_and_direct_tree_validation() {
-        for case in 0..9 {
+        for case in 0..11 {
             let mut data = etna_data();
             match case {
                 0 => data.taiko_sidecar.osaka = None,
@@ -570,7 +730,9 @@ mod tests {
                     .unwrap()
                     .execution_requests
                     .push(Bytes::from_static(&[1])),
-                _ => data.taiko_sidecar.tx_hash = B256::with_last_byte(1),
+                8 => data.taiko_sidecar.tx_hash = B256::with_last_byte(1),
+                9 => data.taiko_sidecar.block_access_list = None,
+                _ => data.taiko_sidecar.slot_number = None,
             }
             assert!(version_etna(&data).is_err(), "RPC accepted case {case}");
             assert!(convert_etna(data).is_err(), "direct tree accepted case {case}");
@@ -586,11 +748,16 @@ mod tests {
         let mut data = etna_data();
         data.execution_payload.block_hash = B256::with_last_byte(1);
         assert!(convert_etna(data).unwrap_err().is_block_hash_mismatch());
+        // The header commits to the access list's hash, so other bytes fail the hash check.
+        let mut data = etna_data();
+        data.taiko_sidecar.block_access_list = Some(Bytes::from_static(&[0xc1, 0xc0]));
+        version_etna(&data).expect("the header hash, not the RPC layer, checks the content");
+        assert!(convert_etna(data).unwrap_err().is_block_hash_mismatch());
         // The block is rebuilt with zero difficulty, whatever the sidecar declares, so a hash
         // committing to another difficulty fails.
         let mut block = convert_etna(etna_data()).unwrap().into_block();
         block.header.difficulty = U256::from(92);
-        let data = TaikoEngineTypes::block_to_payload(block.seal_slow(), None);
+        let data = TaikoEngineTypes::block_to_payload(block.seal_slow(), Some(EMPTY_BAL));
         assert_eq!(data.taiko_sidecar.header_difficulty, Some(U256::from(92)));
         assert!(convert_etna(data).unwrap_err().is_block_hash_mismatch());
     }
@@ -606,7 +773,7 @@ mod tests {
         block.body.transactions.push(tx.clone());
         block.header.transactions_root =
             alloy_consensus::proofs::calculate_transaction_root(&block.body.transactions);
-        let mut data = TaikoEngineTypes::block_to_payload(block.seal_slow(), None);
+        let mut data = TaikoEngineTypes::block_to_payload(block.seal_slow(), Some(EMPTY_BAL));
         data.execution_payload.transactions = Some(vec![tx.encoded_2718().into()]);
         data.taiko_sidecar.osaka.as_mut().unwrap().expected_blob_versioned_hashes.clear();
         assert!(convert_etna(data).unwrap_err().to_string().contains("blob transactions"));
@@ -714,7 +881,10 @@ mod tests {
         let error = validate_payload_attributes(&attributes)
             .expect_err("Taiko payload attributes must reject targetGasLimit");
 
-        assert_eq!(error.to_string(), "Invalid params: target gas limit is unsupported on Taiko");
+        assert_eq!(
+            error.to_string(),
+            "Invalid params: target gas limit is unsupported before Etna"
+        );
     }
 
     #[test]
@@ -744,7 +914,7 @@ mod tests {
             "block_to_payload must preserve a caller-supplied block access list"
         );
 
-        // The engine-API layer rejects it on the `engine_newPayloadVx` route.
+        // The engine-API layer rejects it on the `engine_newPayloadV2` route.
         let error = validate_execution_payload(&payload)
             .expect_err("a caller-supplied block access list must fail closed");
         assert_eq!(
@@ -756,7 +926,7 @@ mod tests {
         // engine-API layer — must fail closed as well.
         let error = convert_payload(payload)
             .expect_err("the engine-tree conversion route must also reject the BAL");
-        assert_eq!(error.to_string(), "block access lists are unsupported on Taiko");
+        assert_eq!(error.to_string(), "block access lists are unsupported before Etna");
 
         let bal_free = TaikoEngineTypes::block_to_payload(SealedBlock::new_unhashed(block), None);
         validate_execution_payload(&bal_free)
@@ -772,12 +942,12 @@ mod tests {
             execution_data_with_extra_field("blockAccessList", serde_json::json!("0xc0"));
         let error = convert_payload(with_bal)
             .expect_err("a payload-borne block access list must fail closed at conversion");
-        assert_eq!(error.to_string(), "block access lists are unsupported on Taiko");
+        assert_eq!(error.to_string(), "block access lists are unsupported before Etna");
 
         let with_slot = execution_data_with_extra_field("slotNumber", serde_json::json!("0x1"));
         let error = convert_payload(with_slot)
             .expect_err("a payload-borne slot number must fail closed at conversion");
-        assert_eq!(error.to_string(), "slot numbers are unsupported on Taiko");
+        assert_eq!(error.to_string(), "slot numbers are unsupported before Etna");
     }
 
     fn convert_payload(payload: TaikoExecutionData) -> Result<SealedBlock<Block>, NewPayloadError> {

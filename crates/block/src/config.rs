@@ -188,7 +188,7 @@ impl ConfigureEvm for TaikoEvmConfig {
             gas_limit: header.gas_limit(),
             basefee,
             blob_excess_gas_and_price: taiko_blob_excess_gas_and_price(spec),
-            slot_num: 0,
+            slot_num: header.slot_number.unwrap_or_default(),
         };
 
         Ok(EvmEnv { cfg_env, block_env })
@@ -226,7 +226,7 @@ impl ConfigureEvm for TaikoEvmConfig {
             gas_limit: attributes.gas_limit,
             basefee: attributes.base_fee_per_gas,
             blob_excess_gas_and_price: taiko_blob_excess_gas_and_price(spec),
-            slot_num: 0,
+            slot_num: if spec == TaikoSpecId::ETNA { parent.number + 1 } else { 0 },
         };
 
         Ok((cfg, block_env).into())
@@ -316,7 +316,7 @@ impl ConfigureEngineEvm<TaikoExecutionData> for TaikoEvmConfig {
             gas_limit: payload.execution_payload.gas_limit,
             basefee: payload.execution_payload.base_fee_per_gas.saturating_to(),
             blob_excess_gas_and_price: taiko_blob_excess_gas_and_price(spec),
-            slot_num: 0,
+            slot_num: payload.slot_number().unwrap_or_default(),
         };
 
         Ok((cfg_env, block_env).into())

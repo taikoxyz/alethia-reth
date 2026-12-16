@@ -139,7 +139,18 @@ fn normalize_payload_config(
     config: &PayloadConfig<TaikoPayloadAttributes>,
     chain_spec: &TaikoChainSpec,
 ) -> Result<TaikoPayloadBuilderAttributes, PayloadBuilderError> {
-    let is_etna_active = chain_spec.is_etna_active(config.attributes.payload_attributes.timestamp);
+    let attrs = &config.attributes.payload_attributes;
+    let is_etna_active = chain_spec.is_etna_active(attrs.timestamp);
+    if chain_spec.is_amsterdam_active_at_timestamp(attrs.timestamp) != is_etna_active {
+        return Err(PayloadBuilderError::Internal(RethError::msg(
+            "Amsterdam and Etna must activate together",
+        )));
+    }
+    if is_etna_active && attrs.slot_number != config.parent_header.number.checked_add(1) {
+        return Err(PayloadBuilderError::Internal(RethError::msg(
+            "Etna slot number must equal the next block number",
+        )));
+    }
     let mut attributes = TaikoPayloadBuilderAttributes::try_new_for_fork(
         config.parent_header.hash(),
         config.attributes.clone(),
@@ -168,27 +179,6 @@ fn missing_payload_behaviour() -> MissingPayloadBehaviour<EthBuiltPayload> {
 /// Returns the legacy empty-payload result for Taiko payload jobs.
 fn empty_payload_result() -> Result<EthBuiltPayload, PayloadBuilderError> {
     Err(PayloadBuilderError::MissingPayload)
-}
-
-/// Rejects payload builds on a chain spec that activates the Amsterdam fork.
-///
-/// Taiko schedules no Amsterdam fork, so [`taiko_payload`] never wires an EIP-7928 BAL builder
-/// into the `State` and [`TaikoBlockAssembler`] always seals `block_access_list_hash: None`.
-/// Reth's post-execution validation skips the access-list check whenever the hash is absent, so
-/// an activation arriving through genesis config (`amsterdamTime`) would silently produce
-/// non-compliant blocks. Fail closed instead, mirroring the import-side rejection in
-/// `TaikoBeaconConsensus::validate_header`.
-fn ensure_amsterdam_inactive(
-    chain_spec: &TaikoChainSpec,
-    timestamp: u64,
-) -> Result<(), PayloadBuilderError> {
-    if chain_spec.is_amsterdam_active_at_timestamp(timestamp) {
-        return Err(PayloadBuilderError::Internal(RethError::msg(
-            "cannot build a Taiko payload with the Amsterdam fork active: EIP-7928 block access lists are unsupported",
-        )));
-    }
-
-    Ok(())
 }
 
 /// Returns the block environment the payload job executes in, derived from its attributes.
@@ -262,8 +252,6 @@ where
     let attributes = normalize_payload_config(&config, chain_spec.as_ref())?;
     let PayloadConfig { parent_header, attributes: _, payload_id, .. } = config;
 
-    ensure_amsterdam_inactive(chain_spec.as_ref(), attributes.timestamp())?;
-
     // Etna blocks are bounded in bytes. The header is sealed after execution, so the transaction
     // byte budget leaves room for a bound on its length.
     let is_etna = chain_spec.is_etna_active(attributes.timestamp());
@@ -271,7 +259,7 @@ where
     let tx_bytes_budget = is_etna.then(|| {
         let header_reserve = etna_header_length_bound(&parent_header, &env_attributes);
         max_txs_payload_len(header_reserve, ETNA_MAX_BLOCK_BYTES)
-            .expect("an Etna header bound (under 700 bytes) fits ETNA_MAX_BLOCK_BYTES")
+            .expect("the Etna header bound fits ETNA_MAX_BLOCK_BYTES")
     });
 
     // Execution reads go through the execution cache when one is supplied; `finish` roots the block
@@ -291,8 +279,11 @@ where
             .map(|provider| provider as &dyn EvmStateProvider)
             .unwrap_or(&evm_state_provider),
     );
-    let mut db =
-        State::builder().with_database(cached_reads.as_db_mut(state)).with_bundle_update().build();
+    let mut db = State::builder()
+        .with_database(cached_reads.as_db_mut(state))
+        .with_bundle_update()
+        .with_bal_builder_if(is_etna)
+        .build();
 
     debug!(target: "payload_builder", id=%payload_id, parent_hash=?parent_header.hash(), parent_number=parent_header.number, "building new payload");
 
@@ -375,14 +366,10 @@ where
         builder.finish(state_provider.as_ref(), None)?
     };
 
-    // The Amsterdam guard above rejects these builds up front, and this builder never wires a
-    // BAL builder into the `State`, so the list is always absent here. The named discard is a
-    // backstop against either of those changing.
     let BlockBuilderOutcome { execution_result, block, block_access_list, .. } = outcome;
-    debug_assert!(
-        block_access_list.is_none(),
-        "unexpected EIP-7928 block access list for a Taiko block"
-    );
+    if let Some(bal) = &block_access_list {
+        bal.as_bal().validate_gas_limit(block.gas_limit).map_err(PayloadBuilderError::other)?;
+    }
 
     debug!(target: "payload_builder", id=%payload_id, sealed_block_header = ?block.sealed_header(), "sealed built block");
 
@@ -394,21 +381,25 @@ where
         }
     }
 
-    Ok(BuildOutcome::Freeze(EthBuiltPayload::new(Arc::new(block), total_fees, None, None)))
+    Ok(BuildOutcome::Freeze(EthBuiltPayload::new(
+        Arc::new(block),
+        total_fees,
+        None,
+        block_access_list.map(|bal| bal.split().1),
+    )))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use alethia_reth_block::testutil::etna_chain_spec;
-    use alethia_reth_chainspec::{TAIKO_MAINNET, hardfork::TaikoHardfork};
+    use alethia_reth_chainspec::{TAIKO_DEVNET, spec::TaikoDevnetConfigExt};
     use alethia_reth_primitives::{
         ETNA_EXTRA_DATA_LEN,
         payload::attributes::{RpcL1Origin, TaikoBlockMetadata},
     };
     use alloy_consensus::{Header, Signed, TxLegacy, TxType};
     use alloy_genesis::{ChainConfig, Genesis};
-    use alloy_hardforks::ForkCondition;
     use alloy_primitives::{Address, B256, Bytes, Log, Signature, TxKind, U256};
     use alloy_rlp::Encodable;
     use alloy_rpc_types_engine::{PayloadAttributes as EthPayloadAttributes, PayloadId};
@@ -468,9 +459,7 @@ mod tests {
     }
 
     fn chain_spec_with_etna_at(timestamp: u64) -> TaikoChainSpec {
-        let mut spec = TaikoChainSpec::default();
-        spec.inner.hardforks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(timestamp));
-        spec
+        TAIKO_DEVNET.clone_with_devnet_etna_timestamp(timestamp).unwrap()
     }
 
     /// Returns an Etna pool job (45M gas limit, 1 gwei base fee) and its parent.
@@ -478,6 +467,8 @@ mod tests {
         let mut config = test_payload_config(None);
         config.attributes.base_fee_per_gas = U256::from(1_000_000_000_u64);
         config.attributes.block_metadata.gas_limit = 45_000_000;
+        config.attributes.payload_attributes.slot_number = Some(config.parent_header.number + 1);
+        config.attributes.payload_attributes.target_gas_limit = Some(45_000_000);
         let attributes = normalize_payload_config(&config, &etna_chain_spec())
             .expect("the Etna job should normalize");
         assert_eq!(attributes.extra_data.len(), ETNA_EXTRA_DATA_LEN);
@@ -538,7 +529,7 @@ mod tests {
                 &BundleState::default(),
                 &NoopProvider::default(),
                 B256::repeat_byte(0xab),
-                None,
+                Some(B256::repeat_byte(0xcd)),
             ))
             .expect("the Etna block should assemble")
     }
@@ -589,24 +580,21 @@ mod tests {
     }
 
     #[test]
-    fn amsterdam_activation_rejects_payload_builds() {
+    fn amsterdam_without_etna_is_rejected() {
         let spec = TaikoChainSpec::from(Genesis {
             config: ChainConfig { amsterdam_time: Some(100), ..Default::default() },
             ..Default::default()
         });
-
-        assert!(ensure_amsterdam_inactive(&spec, 99).is_ok());
-
-        let err = ensure_amsterdam_inactive(&spec, 100)
-            .expect_err("Taiko cannot seal an EIP-7928 block access list");
+        let err = normalize_payload_config(&test_payload_config(None), &spec).unwrap_err();
         assert!(err.to_string().contains("Amsterdam"), "unexpected error: {err}");
     }
 
     #[test]
-    fn taiko_mainnet_never_activates_amsterdam() {
-        // The guard above only fails closed if the shipped specs genuinely leave Amsterdam
-        // unscheduled; otherwise it would reject every mainnet build.
-        assert!(ensure_amsterdam_inactive(&TAIKO_MAINNET, u64::MAX).is_ok());
+    fn etna_rejects_a_slot_that_does_not_follow_the_parent() {
+        let mut config = test_payload_config(None);
+        config.attributes.payload_attributes.slot_number = Some(1);
+        config.attributes.payload_attributes.target_gas_limit = Some(30_000_000);
+        assert!(normalize_payload_config(&config, &chain_spec_with_etna_at(100)).is_err());
     }
 
     #[test]

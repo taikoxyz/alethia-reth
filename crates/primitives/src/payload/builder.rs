@@ -513,14 +513,14 @@ mod test {
 
     #[test]
     fn slot_number_and_target_gas_limit_follow_the_fork() {
-        let mutations: [(fn(&mut TaikoPayloadAttributes), &str); 3] = [
-            (|a| a.payload_attributes.slot_number = None, "slot_number"),
-            (|a| a.payload_attributes.target_gas_limit = None, "target_gas_limit"),
-            (|a| a.payload_attributes.target_gas_limit = Some(29_999_999), "target_gas_limit"),
-        ];
-        for (mutate, field) in mutations {
+        for (slot_number, target_gas_limit, field) in [
+            (None, Some(30_000_000), "slot_number"),
+            (Some(7), None, "target_gas_limit"),
+            (Some(7), Some(29_999_999), "target_gas_limit"),
+        ] {
             let mut attributes = etna_attrs();
-            mutate(&mut attributes);
+            attributes.payload_attributes.slot_number = slot_number;
+            attributes.payload_attributes.target_gas_limit = target_gas_limit;
             let err = TaikoPayloadBuilderAttributes::try_new_for_fork(B256::ZERO, attributes, true)
                 .expect_err("an Etna job needs a slot and a target equal to its gas limit");
             assert!(err.to_string().contains(field), "{err}");

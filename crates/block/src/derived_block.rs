@@ -2,6 +2,8 @@
 
 use alethia_reth_chainspec::spec::TaikoChainSpec;
 use alloy_consensus::transaction::Recovered;
+use alloy_eips::eip7928::bal::Bal;
+use alloy_primitives::B256;
 use reth_ethereum_primitives::{Block, EthPrimitives, Receipt, TransactionSigned};
 use reth_evm::{
     ConfigureEvm,
@@ -38,6 +40,8 @@ pub struct DerivedBlockExecutionOutcome {
     /// executor does not have. Such a destroy is only reachable before Unzen, since EIP-6780
     /// limits SELFDESTRUCT to accounts created in the same transaction.
     pub hashed_state: HashedPostState,
+    /// EIP-7928 commitment recomputed from the retained transactions and system calls.
+    pub block_access_list_hash: Option<B256>,
     /// Finalized zk gas accumulated by committed transactions.
     pub finalized_block_zk_gas: u64,
 }
@@ -76,10 +80,14 @@ pub fn execute_derived_block<DB>(
 where
     DB: Database + std::fmt::Debug,
 {
-    let mut state = State::builder().with_database(db).with_bundle_update().build();
     let attributes = attributes_from_derived_block(derived_block)?;
     let evm_env =
         evm_config.next_evm_env(parent_header, &attributes).map_err(BlockExecutionError::other)?;
+    let mut state = State::builder()
+        .with_database(db)
+        .with_bundle_update()
+        .with_bal_builder_if(evm_env.cfg_env.spec == alethia_reth_evm::spec::TaikoSpecId::ETNA)
+        .build();
     let evm = evm_config.evm_with_env(&mut state, evm_env);
     let execution_ctx = evm_config
         .context_for_next_block(parent_header, attributes)
@@ -99,10 +107,20 @@ where
     let bundle_state = state.take_bundle();
     let hashed_state = HashedPostState::from_bundle_state::<KeccakKeyHasher>(bundle_state.state());
 
+    let block_access_list_hash = if let Some(bal) = state.take_built_alloy_bal() {
+        let bal = Bal::from(bal);
+        bal.validate_gas_limit(derived_block.header().gas_limit)
+            .map_err(BlockExecutionError::other)?;
+        Some(bal.compute_hash())
+    } else {
+        None
+    };
+
     Ok(DerivedBlockExecutionOutcome {
         committed_transactions: execution_outcome.committed_transactions,
         execution_result: execution_outcome.execution_result,
         hashed_state,
+        block_access_list_hash,
         finalized_block_zk_gas: finalized_zk_gas.load(std::sync::atomic::Ordering::Relaxed),
     })
 }
@@ -112,10 +130,8 @@ pub fn assemble_filtered_block(
     evm_config: &TaikoEvmConfig,
     parent_header: &SealedHeader,
     derived_block: &RecoveredBlock<Block>,
-    committed_transactions: Vec<Recovered<TransactionSigned>>,
-    execution_result: &BlockExecutionResult<Receipt>,
-    finalized_block_zk_gas: u64,
-    state_root: alloy_primitives::B256,
+    outcome: DerivedBlockExecutionOutcome,
+    state_root: B256,
 ) -> Result<RecoveredBlock<Block>, BlockExecutionError> {
     let attributes = attributes_from_derived_block(derived_block)?;
     let evm_env =
@@ -123,6 +139,13 @@ pub fn assemble_filtered_block(
     let execution_ctx = evm_config
         .context_for_next_block(parent_header, attributes)
         .map_err(BlockExecutionError::other)?;
+    let DerivedBlockExecutionOutcome {
+        committed_transactions,
+        execution_result,
+        finalized_block_zk_gas,
+        block_access_list_hash,
+        ..
+    } = outcome;
     execution_ctx.set_finalized_block_zk_gas(finalized_block_zk_gas);
     let bundle_state = BundleState::default();
     // `NoopProvider::default()` builds the Ethereum mainnet chain spec, parsing its genesis and
@@ -140,11 +163,11 @@ pub fn assemble_filtered_block(
         execution_ctx,
         parent_header,
         transactions,
-        execution_result,
+        &execution_result,
         &bundle_state,
         &state_provider,
         state_root,
-        None,
+        block_access_list_hash,
     ))?;
 
     Ok(RecoveredBlock::new_unhashed(block, senders))
@@ -229,16 +252,9 @@ mod tests {
 
         assert_eq!(outcome.committed_transactions.len(), 2);
 
-        let filtered_block = assemble_filtered_block(
-            &config,
-            &parent_header,
-            &derived_block,
-            outcome.committed_transactions,
-            &outcome.execution_result,
-            outcome.finalized_block_zk_gas,
-            B256::ZERO,
-        )
-        .expect("filtered block should assemble");
+        let filtered_block =
+            assemble_filtered_block(&config, &parent_header, &derived_block, outcome, B256::ZERO)
+                .expect("filtered block should assemble");
 
         assert_eq!(filtered_block.body().transactions().count(), 2);
     }
@@ -319,6 +335,14 @@ mod tests {
                 assert!(error.to_string().contains(expected), "{path} {name}: {error}");
             }
         };
+        let valid_only = execute_derived_block(
+            &config,
+            &parent,
+            &etna_block(std::slice::from_ref(&valid)),
+            db_with_contracts(&[(TEST_CALLER, 0)]),
+        )
+        .unwrap();
+        let expected_hash = valid_only.block_access_list_hash.unwrap();
         // Every failing first transaction is left out and the valid one still runs.
         for (name, first, error_text) in [
             ("duplicate", valid.clone(), "nonce"),
@@ -337,21 +361,15 @@ mod tests {
             let expected = vec![valid.clone()];
             assert_eq!(outcome.committed_transactions, expected, "{name}");
             assert_eq!(outcome.execution_result.receipts.len(), expected.len(), "{name}");
-            let filtered = assemble_filtered_block(
-                &config,
-                &parent,
-                &block,
-                outcome.committed_transactions,
-                &outcome.execution_result,
-                outcome.finalized_block_zk_gas,
-                B256::ZERO,
-            )
-            .unwrap();
+            let filtered =
+                assemble_filtered_block(&config, &parent, &block, outcome, B256::ZERO).unwrap();
             assert_eq!(
                 filtered.body().transactions,
                 expected.iter().map(|t| t.clone_inner()).collect::<Vec<_>>(),
                 "{name}"
             );
+            assert_eq!(filtered.header().slot_number, Some(1));
+            assert_eq!(filtered.header().block_access_list_hash, Some(expected_hash), "{name}");
             assert_fails(&block, name, error_text);
         }
         // The executor would run a lone well-formed blob transaction; only the type check fails it.
@@ -365,9 +383,7 @@ mod tests {
             &config,
             &parent,
             &block,
-            outcome.committed_transactions,
-            &outcome.execution_result,
-            1,
+            DerivedBlockExecutionOutcome { finalized_block_zk_gas: 1, ..outcome },
             B256::ZERO,
         )
         .unwrap();

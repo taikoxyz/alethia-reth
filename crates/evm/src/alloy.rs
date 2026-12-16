@@ -325,10 +325,11 @@ where
             access_list: Default::default(),
             ..Default::default()
         });
-        // The system-call handler skips pre-execution, so warm what a transaction's start warms:
-        // the precompiles and the beneficiary here, and the caller, loaded without being touched.
         let result = load_accounts::<_, EVMError<DB::Error>>(&mut self.inner).and_then(|()| {
-            self.ctx_mut().journal_mut().load_account(caller).map_err(EVMError::Database)?;
+            // Warm the caller without adding it to the BAL unless the contract accesses it.
+            self.ctx_mut()
+                .journal_mut()
+                .warm_access_list([(caller, Default::default())].into_iter().collect());
             TaikoEvmHandler::<_, EVMError<DB::Error>, EthFrame<EthInterpreter>>::new(None)
                 .run_system_call(&mut self.inner)
         });

@@ -22,7 +22,7 @@ hardfork!(
         Shasta,
         /// Unzen protocol upgrade.
         Unzen,
-        /// Anchorless execution with Amsterdam EVM rules and Osaka payloads.
+        /// Anchorless execution with Amsterdam blocks.
         Etna,
     }
 );

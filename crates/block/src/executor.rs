@@ -3,6 +3,8 @@ use alloy_consensus::{Transaction, TransactionEnvelope, TxReceipt};
 #[cfg(feature = "prover")]
 use alloy_consensus::{Typed2718, transaction::Recovered};
 use alloy_eips::{Encodable2718, eip7685::Requests, eip7825::MAX_TX_GAS_LIMIT_OSAKA};
+#[cfg(feature = "prover")]
+use alloy_evm::block::BalIndexedDatabase;
 use alloy_evm::{
     FromRecoveredTx, FromTxWithEncoded, RecoveredTx,
     block::GasOutput,
@@ -351,6 +353,7 @@ where
     ) -> Result<CommittedBlockExecutionOutcome<R::Transaction, R::Receipt>, BlockExecutionError>
     where
         R::Transaction: 'tx,
+        E::DB: core::ops::DerefMut<Target: BalIndexedDatabase>,
     {
         self.apply_pre_execution_changes()?;
 
@@ -366,6 +369,8 @@ where
             }
 
             let committed_tx = Recovered::new_unchecked((*tx.inner()).clone(), tx.signer());
+            // Rejected candidates do not occupy a transaction index in the BAL.
+            self.evm.db_mut().set_bal_index(committed_transactions.len() as u64 + 1);
             if self.try_execute_filtered(tx, is_anchor_transaction)? {
                 committed_transactions.push(committed_tx);
             }
@@ -428,8 +433,8 @@ where
     <R::Transaction as TransactionEnvelope>::TxType: Send + 'static,
 {
     /// Makes the Etna block-start call `onBlockStart(generation, missBitmap)` on the spec's
-    /// `EtnaStaking` proxy. A revert or halt drops its state and keeps the block valid; a missing
-    /// address or a database fault is an internal error.
+    /// `EtnaStaking` proxy. Reverts and halts retain reads in the BAL but no writes.
+    /// A missing proxy address or database fault is an internal error.
     fn apply_etna_block_start_call(&mut self) -> Result<(), BlockExecutionError> {
         let block_number: u64 = self.evm.block().number().to();
         let Some(calldata) = etna_block_start_calldata(&self.ctx.extra_data) else {
@@ -456,9 +461,11 @@ where
                 BlockExecutionError::Internal(InternalBlockExecutionError::Other(e.into()))
             })?;
 
-        // Never log the revert data, which can be megabytes per block.
+        // REVM has already rolled back failed frames. Commit the remaining reads
+        // so the BAL also covers a reverted or halted staking call.
+        self.evm.db_mut().commit(state);
         match &result {
-            ExecutionResult::Success { .. } => self.evm.db_mut().commit(state),
+            ExecutionResult::Success { .. } => {}
             ExecutionResult::Revert { gas, output, .. } => tracing::warn!(
                 target: "taiko::executor",
                 block_number,
@@ -1396,12 +1403,7 @@ mod test {
     fn etna_header_counts_the_dominant_dimension_and_receipts_count_both() {
         let probe = Address::with_last_byte(0xc0);
         let mut db = db_with_contracts(&[(BENCH_CALLER, 0)]);
-        // A Taiko header has no slot number. Store one only if SLOTNUM returns zero.
-        insert_contract(
-            &mut db,
-            probe,
-            slot_recorder_bytecode(&[&[opcode::SLOTNUM, opcode::ISZERO]]),
-        );
+        insert_contract(&mut db, probe, slot_recorder_bytecode(&[&[opcode::SLOTNUM]]));
         let mut state = State::builder().with_database(db).build();
         let state_gas = 64 * 1_530;
         let mut env = etna_evm_env();
@@ -1430,7 +1432,7 @@ mod test {
         let next = executor.execute_transaction(second(5_000_000)).unwrap();
         let (_, block) = executor.finish().unwrap();
 
-        let charged = 15_000 + 2 + 3 + 3 + 2_100 + 10_000 + state_gas;
+        let charged = 15_000 + 2 + 3 + 2_100 + 10_000 + state_gas;
         assert_eq!(gas.state_gas_used(), state_gas);
         assert_eq!(gas.tx_gas_used(), charged);
         assert_eq!(block.receipts[0].cumulative_gas_used, charged);

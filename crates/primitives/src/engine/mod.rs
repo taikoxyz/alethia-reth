@@ -13,8 +13,8 @@ use std::sync::Arc;
 use self::types::{TaikoExecutionData, TaikoExecutionDataSidecar, TaikoOsakaPayloadFields};
 use crate::payload::attributes::TaikoPayloadAttributes;
 
-/// `engine_newPayloadV4` argument normalization.
-mod osaka;
+/// `engine_newPayloadV5` argument normalization.
+mod amsterdam;
 /// Taiko execution payload and sidecar structures.
 pub mod types;
 
@@ -33,11 +33,10 @@ impl PayloadTypes for TaikoEngineTypes {
 
     /// Converts a block into an execution payload.
     ///
-    /// Taiko networks schedule no Amsterdam fork, so a caller-supplied EIP-7928 block access
-    /// list cannot be honored. It is carried on the sidecar's inbound-only sentinel instead of
-    /// being dropped, so engine validation fails closed with `BlockAccessListNotSupported`
-    /// rather than silently executing the block without it — reth's `reth_newPayload` BlockRlp
-    /// arm and the debug consensus clients route caller-supplied data through this method.
+    /// The block access list and the header's slot number travel on the sidecar unchanged, so
+    /// engine validation sees exactly what the caller supplied: an Etna block needs both, and a
+    /// pre-Etna block with either fails closed. reth's `reth_newPayload` BlockRlp arm and the debug
+    /// consensus clients route caller-supplied data through this method.
     fn block_to_payload(
         block: SealedBlock<
             <<Self::BuiltPayload as BuiltPayload>::Primitives as NodePrimitives>::Block,
@@ -45,6 +44,7 @@ impl PayloadTypes for TaikoEngineTypes {
         bal: Option<Bytes>,
     ) -> Self::ExecutionData {
         let tx_hash = block.transactions_root;
+        let slot_number = block.header().slot_number;
         let withdrawals_hash = block.withdrawals_root;
         let header_difficulty = block.header().difficulty;
         let withdrawals = block.body().withdrawals().map(|value| value.to_vec());
@@ -76,7 +76,7 @@ impl PayloadTypes for TaikoEngineTypes {
                 header_difficulty: Some(header_difficulty),
                 taiko_block: Some(true),
                 block_access_list: bal,
-                slot_number: None,
+                slot_number,
                 osaka,
             },
         }
@@ -84,12 +84,12 @@ impl PayloadTypes for TaikoEngineTypes {
 }
 
 impl From<EthBuiltPayload> for TaikoExecutionData {
-    /// Converts a built payload into Taiko execution data. Locally built payloads never carry
-    /// an Amsterdam block access list (the payload builder fails closed before Amsterdam
-    /// activation), so the sidecar's inbound-only sentinels stay empty.
+    /// Converts a built payload into Taiko execution data, keeping the block access list the
+    /// builder recorded.
     fn from(value: EthBuiltPayload) -> Self {
+        let block_access_list = value.block_access_list().cloned();
         let block = Arc::unwrap_or_clone(value.into_block_arc()).into_sealed_block();
-        TaikoEngineTypes::block_to_payload(block, None)
+        TaikoEngineTypes::block_to_payload(block, block_access_list)
     }
 }
 
@@ -157,6 +157,55 @@ mod tests {
         assert_eq!(payload.payload_inner.withdrawals, Vec::new());
         assert_eq!(payload.blob_gas_used, 5);
         assert_eq!(payload.excess_blob_gas, 7);
+    }
+
+    #[test]
+    fn amsterdam_block_and_built_payload_keep_their_access_list_and_slot() {
+        use reth_ethereum_engine_primitives::EthBuiltPayload;
+        use reth_primitives_traits::RecoveredBlock;
+        use std::sync::Arc;
+
+        let bal = alloy_primitives::Bytes::from_static(&[0xc0]);
+        let block = Block {
+            header: Header {
+                number: 9,
+                base_fee_per_gas: Some(1),
+                transactions_root: alloy_consensus::EMPTY_ROOT_HASH,
+                withdrawals_root: Some(alloy_consensus::EMPTY_ROOT_HASH),
+                blob_gas_used: Some(0),
+                excess_blob_gas: Some(0),
+                block_access_list_hash: Some(alloy_primitives::keccak256(&bal)),
+                slot_number: Some(9),
+                ..Default::default()
+            },
+            body: BlockBody { withdrawals: Some(Default::default()), ..Default::default() },
+        };
+        let hash = block.header.hash_slow();
+
+        let data = TaikoEngineTypes::block_to_payload(
+            SealedBlock::new_unchecked(block.clone(), hash),
+            Some(bal.clone()),
+        );
+        assert_eq!(data.taiko_sidecar.block_access_list.as_ref(), Some(&bal));
+        assert_eq!(data.taiko_sidecar.slot_number, Some(9));
+        let ExecutionPayload::V4(payload) = data.into_payload() else {
+            panic!("an Amsterdam block must produce a V4 execution payload")
+        };
+        assert_eq!((&payload.block_access_list, payload.slot_number), (&bal, 9));
+        // The V4 payload rebuilds the committed BAL hash and slot, so the header hash round-trips.
+        let rebuilt =
+            payload.try_into_block::<reth_ethereum_primitives::TransactionSigned>().unwrap();
+        assert_eq!(rebuilt.header, block.header);
+
+        let built = EthBuiltPayload::new(
+            Arc::new(RecoveredBlock::new_unhashed(block, Vec::new())),
+            U256::ZERO,
+            None,
+            Some(bal.clone()),
+        );
+        let data = super::TaikoExecutionData::from(built);
+        assert_eq!(data.taiko_sidecar.block_access_list, Some(bal));
+        assert_eq!(data.taiko_sidecar.slot_number, Some(9));
     }
 
     #[test]

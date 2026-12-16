@@ -3,16 +3,16 @@
 This guide defines alethia-reth's side of the anchorless `Etna` fork: the block rules the execution
 layer enforces and the Engine API wire contract drivers use. Every built-in network leaves Etna
 unscheduled (`ForkCondition::Never`). The rules follow taiko-mono's
-[Etna `SPEC.md`](https://github.com/taikoxyz/taiko-mono/blob/9249033e66bf2cf9737e9df0d5cd4c6ce8b63cf7/packages/protocol/docs/etna/SPEC.md)
+[Etna `SPEC.md`](https://github.com/taikoxyz/taiko-mono/blob/c12c37aba1ae5a369caa69ee36dd943068232d92/packages/protocol/docs/etna/SPEC.md)
 and
-[`ANCHORLESS.md`](https://github.com/taikoxyz/taiko-mono/blob/9249033e66bf2cf9737e9df0d5cd4c6ce8b63cf7/packages/protocol/docs/etna/ANCHORLESS.md)
-at `9249033e`.
+[`ANCHORLESS.md`](https://github.com/taikoxyz/taiko-mono/blob/c12c37aba1ae5a369caa69ee36dd943068232d92/packages/protocol/docs/etna/ANCHORLESS.md)
+at `c12c37ab`.
 
 ## Block rules
 
-Etna switches the EVM from Osaka to Amsterdam, the execution layer of Glamsterdam. It keeps
-the Osaka header and Engine API payload types. Blocks carry no block access list or slot number,
-so `SLOTNUM` returns zero. Unzen continues to use Osaka.
+Etna activates Amsterdam execution, headers and payloads together. Unzen keeps Osaka rules.
+The last Unzen block, or the genesis header on a new chain, keeps its original hash.
+`SLOTNUM` returns the absolute L2 height even across a change of generation.
 
 Etna keeps fee sharing, EIP-4396 base fees and strict post-Shasta timestamp ordering. It removes
 zk gas metering and the anchor transaction. Golden-touch transactions are ordinary and a block
@@ -26,6 +26,8 @@ may be empty. EIP-2935 and EIP-4788 run in every block. Imports execute the comp
 | `extraData`                    | 29 bytes: `[100(1) \| generation(6) \| anchorBlockNumber(6) \| missBitmap(16)]`.    |
 | `withdrawalsRoot`              | The empty withdrawals root; the body carries no withdrawals.                        |
 | `blobGasUsed`, `excessBlobGas` | `0`.                                                                                |
+| `slotNumber`                   | The block number.                                                                   |
+| `blockAccessListHash`          | Keccak-256 of the RLP-encoded EIP-7928 block access list.                            |
 | `requestsHash`                 | `sha256("")`.                                                                       |
 | `difficulty`                   | `0`.                                                                                |
 
@@ -84,14 +86,14 @@ The builder uses the attributes' `baseFeePerGas`; import checks the EIP-4396 val
 
 | Operation                           | Before Etna                                                  | Etna                                                         |
 | ----------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------ |
-| Start a build                       | `engine_forkchoiceUpdatedV2`                                 | `engine_forkchoiceUpdatedV3`                                 |
-| Set the head with `null` attributes | `engine_forkchoiceUpdatedV2` or `engine_forkchoiceUpdatedV3` | `engine_forkchoiceUpdatedV2` or `engine_forkchoiceUpdatedV3` |
-| Read a build                        | `engine_getPayloadV2`                                        | `engine_getPayloadV5`                                        |
-| Import a payload                    | `engine_newPayloadV2`                                        | `engine_newPayloadV4`                                        |
+| Start a build                       | `engine_forkchoiceUpdatedV2`                                 | `engine_forkchoiceUpdatedV4`                                 |
+| Set the head with `null` attributes | `engine_forkchoiceUpdatedV2` or `engine_forkchoiceUpdatedV4` | `engine_forkchoiceUpdatedV2` or `engine_forkchoiceUpdatedV4` |
+| Read a build                        | `engine_getPayloadV2`                                        | `engine_getPayloadV6`                                        |
+| Import a payload                    | `engine_newPayloadV2`                                        | `engine_newPayloadV5`                                        |
 
 V2 has no field for the Etna root, so it rejects Etna payloads and build attributes with `-38005`.
-V3, V4 and V5 serve Etna only, so they reject earlier targets with `-38005`. `newPayloadV4` and
-`getPayloadV5` use the standard Osaka types; FCUv3 attributes keep Taiko's `baseFeePerGas`,
+V4, V5 and V6 serve Etna only, so they reject earlier targets with `-38005`. `newPayloadV5` and
+`getPayloadV6` use the standard Amsterdam types. FCUv4 attributes keep Taiko's `baseFeePerGas`,
 `blockMetadata` and `l1Origin` (see [FCU attributes](#fcu-attributes)). A head-only FCU works on
 either version for any head. On Unzen, `getPayloadV2.blockValue` carries the header difficulty (the
 block's zk gas), and the `newPayloadV2` payload returns it as `headerDifficulty`.
@@ -105,27 +107,39 @@ untouched. Non-`VALID` FCU results return their payload status.
 
 A pre-Etna ID uses version byte 2 and hashes no root, so a V2 request keeps its earlier ID with or
 without the zero root.
-An Etna ID uses the same preimage plus the nonzero `parentBeaconBlockRoot`, hashed between the
-withdrawals and the transaction-list hash. taiko-client-rs computes IDs with `payload_id_taiko`.
+For Etna, `payload_id_taiko` hashes the nonzero `parentBeaconBlockRoot`, `slotNumber` and
+`targetGasLimit` in that order between the withdrawals and the transaction-list hash.
+Both integers are eight-byte big-endian values.
 
-### V4 import
+### V5 import
 
-An Etna import is `newPayloadV4(getPayloadV5.executionPayload, [], root, [])`, where `root` is the
-one sent with the FCU that returned the payload ID: the V5 envelope does not include it. Both side
-arrays must be empty. `getPayloadV5.blockValue` sums the priority fees and the full base fees
+An Etna import is `newPayloadV5(getPayloadV6.executionPayload, [], root, [])`, where `root` is the
+one sent with the FCU that returned the payload ID: the V6 envelope does not include it. Both side
+arrays must be empty. `getPayloadV6.blockValue` sums the priority fees and the full base fees
 charged on receipt gas. An empty block pays zero.
+
+The V4 execution payload carries `slotNumber` and `blockAccessList` (RLP bytes). Only the list's
+hash appears in the header. To import a block from Comet or landing, rebuild it on its parent
+with the exact transaction list. Compare the complete header and transactions before passing
+the rebuilt payload to `newPayloadV5`. A filtered or truncated result cannot validate that block.
+For `reth_newPayload` block RLP imports, supply the list alongside the block in `bal`.
+
+[EIP-7928](https://eips.ethereum.org/EIPS/eip-7928) assigns index 0 to the block-start calls and
+index 1 to the first included transaction. The list, including system accesses, is limited to
+`gasLimit / 2000` items. The block's 124,000-byte limit counts the hash and slot in the header
+and excludes the list itself.
 
 ### Error contract
 
 | Condition                                                                                                             | Response                            |
 | --------------------------------------------------------------------------------------------------------------------- | ----------------------------------- |
-| An Etna target on a V2 method, or a target before Etna on V3, V4 or V5                                                | `-38005`                            |
+| An Etna target on a V2 method, or a target before Etna on V4, V5 or V6                                                | `-38005`                            |
 | Unknown or evicted payload ID, or `getPayload` for a failed build                                                     | `-38001`                            |
-| FCUv3 attributes without `withdrawals` or `parentBeaconBlockRoot`, or with `slotNumber`                               | `-38003`                            |
-| `targetGasLimit`, a `blockMetadata.timestamp` other than `payloadAttributes.timestamp`, or a nonzero root before Etna | `-32602`                            |
+| FCUv4 attributes missing `withdrawals`, `parentBeaconBlockRoot` or `slotNumber`                                       | `-38003`                            |
+| Invalid or missing Etna `targetGasLimit`, inconsistent timestamps, or a nonzero root before Etna                      | `-32602`                            |
 | Invalid Etna attributes: a zero root, a bad `extraData`, or a `txList` that does not decode                           | `-32602`                            |
-| Malformed V4 arguments, or an Etna payload with a zero root, withdrawals, blob gas or nonempty side arrays            | `-32602`                            |
-| A bad Etna `extraData` on import, or a block-hash mismatch                                                            | `INVALID`                           |
+| Malformed V5 arguments, zero root, withdrawals, blob gas or nonempty side arrays                                      | `-32602`                            |
+| Bad Etna `extraData`, slot, block hash or execution commitment on import                                              | `INVALID`                           |
 | Unzen zk-gas exhaustion or mismatch                                                                                   | `-32603`                            |
 | A block-start call that reverts, halts or finds no code                                                               | Not an error                        |
 | A node storage fault during the block-start call                                                                      | `-32603`                            |
@@ -138,9 +152,11 @@ retry. `getPayload` never answers it.
 ### FCU attributes
 
 Every FCU with attributes sends a `blockMetadata.timestamp` equal to `payloadAttributes.timestamp`.
-FCUv3 also sends `withdrawals: []` and the anchor state root as `parentBeaconBlockRoot`. An Etna
-target sends no `anchorTransaction` and the block's own 29-byte `blockMetadata.extraData` (Base64,
-as before).
+FCUv4 also sends `withdrawals: []`, the anchor state root as `parentBeaconBlockRoot`, the parent
+number plus one as `slotNumber` and `blockMetadata.gasLimit` as `targetGasLimit`. Etna requires the
+block's own 29-byte `blockMetadata.extraData` (Base64) and omits `anchorTransaction`.
+The application checks the configured L2 block gas limit. The EL checks agreement between
+the two gas limit attributes.
 
 `blockMetadata.txList` selects the build mode: present (even empty) means a given-list build, absent
 means a pool build. A given list uses Ethereum's block-body encoding. On Etna it must be exactly one

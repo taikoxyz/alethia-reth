@@ -50,6 +50,7 @@ where
             transactions,
             output: BlockExecutionResult { receipts, requests: _, gas_used, blob_gas_used: _ },
             state_root,
+            block_access_list_hash,
             ..
         } = input;
 
@@ -72,6 +73,12 @@ where
             U256::ZERO
         };
 
+        let is_etna = evm_env.cfg_env.spec == TaikoSpecId::ETNA;
+        if is_etna != block_access_list_hash.is_some() {
+            return Err(BlockExecutionError::msg(
+                "block access list presence does not match the Etna fork",
+            ));
+        }
         let header = Header {
             parent_hash: ctx.parent_hash,
             ommers_hash: EMPTY_OMMER_ROOT_HASH,
@@ -94,8 +101,8 @@ where
             blob_gas_used: ctx.is_unzen_active.then_some(0),
             excess_blob_gas: ctx.is_unzen_active.then_some(0),
             requests_hash,
-            block_access_list_hash: None,
-            slot_number: None,
+            block_access_list_hash,
+            slot_number: is_etna.then_some(block_env.slot_num()),
         };
 
         Ok(Block {
@@ -134,8 +141,8 @@ pub fn etna_header_length_bound(
         excess_blob_gas: Some(0),
         parent_beacon_block_root: Some(attributes.parent_beacon_block_root.unwrap_or_default()),
         requests_hash: Some(EMPTY_REQUESTS_HASH),
-        block_access_list_hash: None,
-        slot_number: None,
+        block_access_list_hash: Some(B256::ZERO),
+        slot_number: Some(parent.number + 1),
     }
     .length()
 }

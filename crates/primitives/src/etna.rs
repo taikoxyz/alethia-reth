@@ -10,7 +10,7 @@ use reth_ethereum_primitives::TransactionSigned;
 /// Consensus bound on an Etna executionBlock's length in bytes, so every block fits in one blob.
 pub const ETNA_MAX_BLOCK_BYTES: u64 = 124_000;
 
-/// JSON-RPC error code of an Etna `engine_forkchoiceUpdatedV3` whose build failed on a parent with
+/// JSON-RPC error code of an Etna `engine_forkchoiceUpdatedV4` whose build failed on a parent with
 /// pruned state. Unlike reth's `-32603` for every other build failure, it is definitive.
 pub const ENGINE_CANNOT_BUILD_ON_PARENT_CODE: i32 = -38_100;
 

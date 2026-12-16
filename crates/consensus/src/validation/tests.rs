@@ -274,7 +274,7 @@ fn pre_shasta_header_has_no_extra_data_len_rule() {
 }
 
 #[test]
-fn amsterdam_active_header_is_rejected_at_import() {
+fn amsterdam_without_etna_is_rejected_at_import() {
     let mut chain_spec = devnet_chain_spec();
     chain_spec.inner.hardforks.insert(EthereumHardfork::Amsterdam, ForkCondition::Timestamp(100));
     let consensus = test_consensus(chain_spec);
@@ -461,9 +461,7 @@ fn unzen_chain_spec() -> TaikoChainSpec {
 }
 
 fn etna_chain_spec() -> TaikoChainSpec {
-    let mut chain_spec = devnet_chain_spec();
-    chain_spec.inner.hardforks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(0));
-    chain_spec
+    TAIKO_DEVNET.clone_with_devnet_etna_timestamp(0).unwrap()
 }
 
 /// Returns a non-genesis Etna header that satisfies every header rule.
@@ -479,8 +477,45 @@ fn etna_header() -> Header {
         blob_gas_used: Some(0),
         excess_blob_gas: Some(0),
         requests_hash: Some(EMPTY_REQUESTS_HASH),
+        block_access_list_hash: Some(B256::with_last_byte(9)),
+        slot_number: Some(1),
         ..Default::default()
     }
+}
+
+#[test]
+fn etna_requires_a_bal_commitment_and_uses_absolute_height_as_slot() {
+    let consensus = test_consensus(TAIKO_DEVNET.clone_with_devnet_etna_timestamp(1).unwrap());
+    let header = Header { number: 42, slot_number: Some(42), ..etna_header() };
+    consensus.validate_header(&SealedHeader::seal_slow(header.clone())).unwrap();
+    for invalid in [
+        Header { block_access_list_hash: None, ..header.clone() },
+        Header { slot_number: None, ..header.clone() },
+        Header { slot_number: Some(1), ..header },
+    ] {
+        assert!(consensus.validate_header(&SealedHeader::seal_slow(invalid)).is_err());
+    }
+}
+
+#[test]
+fn etna_checks_the_reexecuted_access_list_hash() {
+    let consensus = test_consensus(etna_chain_spec());
+    let header = etna_header();
+    let expected = header.block_access_list_hash;
+    let block = RecoveredBlock::new_unhashed(Block { header, ..Default::default() }, vec![]);
+    let result = BlockExecutionResult::<Receipt>::default();
+    let validate = |hash| {
+        FullConsensus::<EthPrimitives>::validate_block_post_execution(
+            &consensus, &block, &result, None, hash,
+        )
+    };
+
+    validate(expected).unwrap();
+    assert!(matches!(validate(None), Err(ConsensusError::BlockAccessListHashMissing)));
+    assert!(matches!(
+        validate(Some(B256::ZERO)),
+        Err(ConsensusError::BlockAccessListHashMismatch(_))
+    ));
 }
 
 #[test]

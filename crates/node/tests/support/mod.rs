@@ -11,10 +11,10 @@ use alethia_reth_primitives::{
 use alethia_reth_rpc::eth::auth::{TaikoAuthExt, TaikoAuthExtApiServer};
 use alloy_eips::{eip2935, eip4788};
 use alloy_genesis::{Genesis, GenesisAccount};
-use alloy_hardforks::ForkCondition;
+use alloy_hardforks::{EthereumHardfork, ForkCondition};
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_rpc_types_engine::{
-    ExecutionPayloadEnvelopeV2, ExecutionPayloadEnvelopeV5, ForkchoiceState, ForkchoiceUpdated,
+    ExecutionPayloadEnvelopeV2, ExecutionPayloadEnvelopeV6, ForkchoiceState, ForkchoiceUpdated,
     PayloadAttributes,
 };
 use jsonrpsee::{core::client::ClientT, rpc_params};
@@ -142,10 +142,10 @@ pub fn fixture_staking_alloc() -> Vec<(Address, GenesisAccount)> {
     assert_eq!(staking[usize::from(AUTHORIZED)], opcode::JUMPDEST);
     assert_eq!(staking[usize::from(REVERTS)], opcode::JUMPDEST);
     let sink = vec![
-        opcode::NUMBER,
+        opcode::SLOTNUM,
         opcode::PUSH1,
         0,
-        opcode::SSTORE, // slot 0 = block number
+        opcode::SSTORE, // slot 0 = SLOTNUM
         opcode::STOP,
     ];
     [(fixture_staking_address(), staking), (STAKING_SINK, sink)]
@@ -166,6 +166,7 @@ pub fn fixture_chain_spec() -> Arc<TaikoChainSpec> {
     genesis.alloc.extend(fixture_staking_alloc());
     let mut forks = TAIKO_DEVNET_HARDFORKS.clone();
     forks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(100));
+    forks.insert(EthereumHardfork::Amsterdam, ForkCondition::Timestamp(100));
     let mut inner = ChainSpec::builder()
         .chain(genesis.config.chain_id.into())
         .genesis(genesis)
@@ -335,7 +336,7 @@ pub async fn fcu(
     head: B256,
     attrs: Option<TaikoPayloadAttributes>,
 ) -> eyre::Result<ForkchoiceUpdated> {
-    forkchoice_updated(client, "engine_forkchoiceUpdatedV3", genesis, head, attrs).await
+    forkchoice_updated(client, "engine_forkchoiceUpdatedV4", genesis, head, attrs).await
 }
 
 async fn forkchoice_updated(
@@ -442,7 +443,7 @@ pub fn with_txs(
 
 pub struct Built {
     pub id: alloy_rpc_types_engine::PayloadId,
-    /// Whether the block is served by the Etna methods (V3/V4/V5) rather than V2.
+    /// Whether the block is served by the Etna methods (V4/V5/V6) rather than V2.
     pub etna: bool,
     /// The `blockValue` of the envelope the block was read from.
     pub block_value: U256,
@@ -486,7 +487,11 @@ pub async fn build_on(
     ));
     attrs.l1_origin.block_id = U256::from(parent.number + 1);
     let etna = spec.is_etna_active(attrs.payload_attributes.timestamp);
-    let fcu_method = if etna { "engine_forkchoiceUpdatedV3" } else { "engine_forkchoiceUpdatedV2" };
+    if etna {
+        attrs.payload_attributes.slot_number = Some(parent.number + 1);
+        attrs.payload_attributes.target_gas_limit = Some(attrs.block_metadata.gas_limit);
+    }
+    let fcu_method = if etna { "engine_forkchoiceUpdatedV4" } else { "engine_forkchoiceUpdatedV2" };
     let status = forkchoice_updated(
         client,
         fcu_method,
@@ -500,14 +505,14 @@ pub async fn build_on(
     let root = attrs.payload_attributes.parent_beacon_block_root.unwrap();
     let timeout = Duration::from_secs(30);
     let (block_value, payload, data) = if etna {
-        let envelope: ExecutionPayloadEnvelopeV5 =
-            tokio::time::timeout(timeout, client.request("engine_getPayloadV5", rpc_params![id]))
+        let envelope: ExecutionPayloadEnvelopeV6 =
+            tokio::time::timeout(timeout, client.request("engine_getPayloadV6", rpc_params![id]))
                 .await??;
         let payload = serde_json::to_value(&envelope.execution_payload)?;
         (
             envelope.block_value,
             payload,
-            TaikoExecutionData::from_new_payload_v4(
+            TaikoExecutionData::from_new_payload_v5(
                 envelope.execution_payload,
                 vec![],
                 root,
@@ -546,7 +551,7 @@ pub async fn new_payload(
 ) -> eyre::Result<alloy_rpc_types_engine::PayloadStatus> {
     let (method, params) = if built.etna {
         (
-            "engine_newPayloadV4",
+            "engine_newPayloadV5",
             rpc_params![payload, Vec::<B256>::new(), built.root, Vec::<Bytes>::new()],
         )
     } else {
@@ -599,24 +604,16 @@ pub async fn assert_execution_parity(node: &TestNode, built: &Built) -> eyre::Re
     let parent = node.provider.sealed_header_by_hash(built.block.parent_hash)?.unwrap();
     let state = node.provider.history_by_block_hash(parent.hash())?;
     let recovered = built.block.clone().try_recover()?;
-    let derived = execute_derived_block(
+    let mut derived = execute_derived_block(
         &node.evm_config,
         &parent,
         &recovered,
         StateProviderDatabase::new((&state).into_evm_state_provider()),
     )?;
     assert_eq!(U256::from(derived.finalized_block_zk_gas), built.block.difficulty);
-    let root = state.state_root(derived.hashed_state)?;
+    let root = state.state_root(std::mem::take(&mut derived.hashed_state))?;
     assert_eq!(root, built.block.state_root);
-    let assembled = assemble_filtered_block(
-        &node.evm_config,
-        &parent,
-        &recovered,
-        derived.committed_transactions,
-        &derived.execution_result,
-        derived.finalized_block_zk_gas,
-        root,
-    )?;
+    let assembled = assemble_filtered_block(&node.evm_config, &parent, &recovered, derived, root)?;
     assert_eq!(assembled.header(), built.block.header());
     let witness = execution_witness(node, built.block.hash()).await?;
     let http = node.rpc_server_handle().http_client().unwrap();

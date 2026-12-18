@@ -1,5 +1,42 @@
 # Changelog
 
+## [2.0.0](https://github.com/taikoxyz/alethia-reth/compare/v1.5.1...v2.0.0) (2026-12-18)
+
+
+### ⚠ BREAKING CHANGES
+
+* **evm:** an Etna block with nonzero difficulty is invalid, and Etna blocks are not limited by zk gas.
+* **chainspec:** passing `--devnet-unzen-timestamp` fails startup as an unknown argument. `TaikoDevnetConfigExt::clone_with_devnet_unzen_timestamp`, `TAIKO_DEVNET_GENESIS_HASH_SHANGHAI`, and `TaikoNodeExtArgs::devnet_unzen_timestamp` are removed.
+
+### Features
+
+* **block:** build and validate Amsterdam blocks for Etna ([#292](https://github.com/taikoxyz/alethia-reth/issues/292)) ([1abca87](https://github.com/taikoxyz/alethia-reth/commit/1abca87928a2bea261767493cc667afe49e107e5))
+* **chainspec:** introduce the anchorless `Etna` fork ([#248](https://github.com/taikoxyz/alethia-reth/issues/248)) ([91ab570](https://github.com/taikoxyz/alethia-reth/commit/91ab570a28abc2f4ca8df3d3528ea56b176332de))
+* **evm:** drop Etna zk gas and serve Etna on the stock Engine API ([#288](https://github.com/taikoxyz/alethia-reth/issues/288)) ([1ba8a7f](https://github.com/taikoxyz/alethia-reth/commit/1ba8a7fc09c50ac5582145471c65b287dc20e51c))
+* **evm:** enable Glamsterdam execution for Etna ([#291](https://github.com/taikoxyz/alethia-reth/issues/291)) ([69974c5](https://github.com/taikoxyz/alethia-reth/commit/69974c55f45bb4eb3d506ed82f29823ea456f806))
+
+
+### Chores
+
+* **deps:** upgrade op-reth to v2.12.0 ([#290](https://github.com/taikoxyz/alethia-reth/issues/290)) ([754eb85](https://github.com/taikoxyz/alethia-reth/commit/754eb85fdcfd1cc871c7529009af198cdd6163b0))
+
+
+### Code Refactoring
+
+* **engine:** make the Etna byte limit a constant, not an attribute ([#283](https://github.com/taikoxyz/alethia-reth/issues/283)) ([7811db1](https://github.com/taikoxyz/alethia-reth/commit/7811db14abd555119b006b09d17ad8bd4f8a8747))
+
+
+### Performance Improvements
+
+* **block:** give the block assembler's noop provider the Taiko chain spec ([#289](https://github.com/taikoxyz/alethia-reth/issues/289)) ([5ede87c](https://github.com/taikoxyz/alethia-reth/commit/5ede87c3f07233a016df302f0b211bbaa94c160e))
+
+
+### Workflow
+
+* check Lean zk gas tables against production Rust sources ([#284](https://github.com/taikoxyz/alethia-reth/issues/284)) ([6ccd16f](https://github.com/taikoxyz/alethia-reth/commit/6ccd16f29e2a79982856f89b2f4a7b91a400e616))
+* **repo:** run the PR title check on pull_request and on ready ([#286](https://github.com/taikoxyz/alethia-reth/issues/286)) ([4c8a4f7](https://github.com/taikoxyz/alethia-reth/commit/4c8a4f7c4758460ae36c9fdf8543576bd7608cec))
+* **repo:** upgrade Node.js to 26.15.1 ([#293](https://github.com/taikoxyz/alethia-reth/issues/293)) ([78cfe37](https://github.com/taikoxyz/alethia-reth/commit/78cfe37d8a158ff4971e474bf3da32853e11e122))
+
 ## [1.5.1](https://github.com/taikoxyz/alethia-reth/compare/v1.5.0...v1.5.1) (2026-11-30)
 
 

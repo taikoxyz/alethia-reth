@@ -126,8 +126,9 @@ For `reth_newPayload` block RLP imports, supply the list alongside the block in 
 
 [EIP-7928](https://eips.ethereum.org/EIPS/eip-7928) assigns index 0 to the block-start calls and
 index 1 to the first included transaction. The list, including system accesses, is limited to
-`gasLimit / 2000` items. The block's 124,000-byte limit counts the hash and slot in the header
-and excludes the list itself.
+`gasLimit / 2000` items. A pool build past that limit fails. A given-list build past it still
+returns the block, and `newPayloadV5` answers `INVALID`. The block's 124,000-byte limit counts the
+hash and slot in the header and excludes the list itself.
 
 The beneficiary receives all base fees and tips. Fee accounting skips the zero treasury credit.
 Etna skips the EIP-7002 and EIP-7251 request calls after transactions, even for an empty block.
@@ -143,7 +144,7 @@ The list includes the treasury or either queue only if execution otherwise acces
 | Invalid or missing Etna `targetGasLimit`, inconsistent timestamps, or a nonzero root before Etna                      | `-32602`                            |
 | Invalid Etna attributes: a zero root, a bad `extraData`, or a `txList` that does not decode                           | `-32602`                            |
 | Malformed V5 arguments, zero root, withdrawals, blob gas or nonempty side arrays                                      | `-32602`                            |
-| Bad Etna `extraData`, slot, block hash or execution commitment on import                                              | `INVALID`                           |
+| Bad Etna `extraData`, slot, block hash, execution commitment or access-list size on import                            | `INVALID`                           |
 | Unzen zk-gas exhaustion or mismatch                                                                                   | `-32603`                            |
 | A block-start call that reverts, halts or finds no code                                                               | Not an error                        |
 | A node storage fault during the block-start call                                                                      | `-32603`                            |

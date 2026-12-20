@@ -126,9 +126,9 @@ For `reth_newPayload` block RLP imports, supply the list alongside the block in 
 
 [EIP-7928](https://eips.ethereum.org/EIPS/eip-7928) assigns index 0 to the block-start calls and
 index 1 to the first included transaction. The list, including system accesses, is limited to
-`gasLimit / 2000` items. Only import checks that limit. A build past it still returns the block,
-and `newPayloadV5` answers `INVALID`. The block's 124,000-byte limit counts the hash and slot in
-the header and excludes the list itself.
+`gasLimit / 2000` items. A pool build past that limit fails. A given-list build past it still
+returns the block, and `newPayloadV5` answers `INVALID`. The block's 124,000-byte limit counts the
+hash and slot in the header and excludes the list itself.
 
 The beneficiary receives all base fees and tips. Fee accounting skips the zero treasury credit.
 Etna skips the EIP-7002 and EIP-7251 request calls after transactions, even for an empty block.

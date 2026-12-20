@@ -367,6 +367,13 @@ where
     };
 
     let BlockBuilderOutcome { execution_result, block, block_access_list, .. } = outcome;
+    // Only pool builds check the item bound. A given list is the caller's block, and import
+    // judges it.
+    if attributes.transactions.is_none() &&
+        let Some(bal) = &block_access_list
+    {
+        bal.as_bal().validate_gas_limit(block.gas_limit).map_err(PayloadBuilderError::other)?;
+    }
 
     debug!(target: "payload_builder", id=%payload_id, sealed_block_header = ?block.sealed_header(), "sealed built block");
 

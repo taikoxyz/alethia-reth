@@ -300,9 +300,9 @@ fn etna_receipts_can_exceed_the_block_limit() -> eyre::Result<()> {
 }
 
 /// A given list builds past EIP-7928's `gasLimit / 2000` access-list items, so the block reaches
-/// `newPayloadV5`, which answers INVALID.
+/// `newPayloadV5`, which answers INVALID. A pool build past the bound fails.
 #[test]
-fn etna_access_list_item_bound_is_enforced_at_import() -> eyre::Result<()> {
+fn etna_access_list_item_bound_fails_pool_builds_and_given_list_imports() -> eyre::Result<()> {
     run_live_test(async {
         use alloy_eips::eip7928::{BlockAccessListGasError, ITEM_COST, total_bal_items};
         use alloy_rpc_types_engine::PayloadStatusEnum;
@@ -311,18 +311,21 @@ fn etna_access_list_item_bound_is_enforced_at_import() -> eyre::Result<()> {
         let client = node.auth_server_handle().http_client();
         let genesis = spec.genesis_hash();
         fcu(&client, genesis, genesis, None).await?;
-        let build_with_gas_limit = |gas_limit| {
+        let with_gas_limit = |gas_limit| {
             let mut attrs = fixture_attributes(100);
             attrs.block_metadata.gas_limit = gas_limit;
-            build(&client, spec.clone(), spec.genesis_header(), attrs)
+            attrs
         };
+        let build_on_genesis = |attrs| build(&client, spec.clone(), spec.genesis_header(), attrs);
         // An empty block's list holds only the block-start accesses.
-        let items = total_bal_items(&block_access_list(&build_with_gas_limit(30_000_000).await?));
-        let at_bound = build_with_gas_limit(items * ITEM_COST as u64).await?;
+        let items = total_bal_items(&block_access_list(
+            &build_on_genesis(with_gas_limit(30_000_000)).await?,
+        ));
+        let at_bound = build_on_genesis(with_gas_limit(items * ITEM_COST as u64)).await?;
         assert!(import(&client, &at_bound).await?.status.is_valid());
 
         let gas_limit = items * ITEM_COST as u64 - 1;
-        let over = build_with_gas_limit(gas_limit).await?;
+        let over = build_on_genesis(with_gas_limit(gas_limit)).await?;
         assert_eq!(total_bal_items(&block_access_list(&over)), items);
         let status = import(&client, &over).await?;
         let reason = BlockAccessListGasError::new(items, gas_limit).to_string();
@@ -330,6 +333,17 @@ fn etna_access_list_item_bound_is_enforced_at_import() -> eyre::Result<()> {
             matches!(&status.status, PayloadStatusEnum::Invalid { validation_error }
                 if validation_error.contains(&reason)),
             "{status:?}"
+        );
+
+        // The empty pool selects the same empty block.
+        let error = build_on_genesis(pool_mode(with_gas_limit(gas_limit)))
+            .await
+            .err()
+            .expect("a pool build past the bound fails");
+        let error = error.downcast_ref::<jsonrpsee::core::ClientError>();
+        assert!(
+            matches!(error, Some(jsonrpsee::core::ClientError::Call(call)) if call.code() == -32603),
+            "{error:?}"
         );
         Ok(())
     })

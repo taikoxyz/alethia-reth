@@ -1089,6 +1089,43 @@ mod tests {
     }
 
     #[test]
+    fn fixed_gas_blake2f_call_needs_twice_the_gas_on_etna() {
+        use opcode::{MSTORE8, PUSH1, SSTORE, STATICCALL, STOP};
+
+        for (spec, gas, succeeds) in
+            [(TaikoSpecId::UNZEN, 100, 1), (TaikoSpecId::ETNA, 100, 0), (TaikoSpecId::ETNA, 200, 1)]
+        {
+            // Calls `0x09` for 100 rounds with `gas` and stores the success flag in slot 0.
+            let code = [
+                PUSH1, 100, PUSH1, 3, MSTORE8, PUSH1, 0, PUSH1, 0, PUSH1, 213, PUSH1, 0, PUSH1, 9,
+                PUSH1, gas, STATICCALL, PUSH1, 0, SSTORE, STOP,
+            ];
+            let sender = Address::with_last_byte(0xA1);
+            let mut db = InMemoryDB::default();
+            insert_code(&mut db, PROBE, code);
+            db.insert_account_info(
+                sender,
+                AccountInfo { balance: U256::from(10).pow(U256::from(18)), ..Default::default() },
+            );
+            let mut env = replay_env(167_001);
+            env.cfg_env = env.cfg_env.with_spec_and_mainnet_gas_params(spec);
+            let mut tx = user_tx(sender, 0);
+            tx.kind = TxKind::Call(PROBE);
+            tx.gas_limit = 200_000;
+
+            let plain = TaikoEvmFactory.create_evm(db.clone(), env.clone()).transact(tx.clone());
+            let inspected = TaikoEvmFactory
+                .create_evm_with_inspector(db, env, CountingInspector::default())
+                .transact(tx);
+            for result in [plain, inspected] {
+                let result = result.expect("the transaction must execute");
+                assert!(result.result.is_success(), "{spec:?}: {:?}", result.result);
+                assert_eq!(slot_value(&result, PROBE, 0), U256::from(succeeds), "{spec:?} {gas}");
+            }
+        }
+    }
+
+    #[test]
     fn unmetered_system_call_starts_with_a_transaction_access_set() {
         let beneficiary = Address::with_last_byte(0xBB);
         let accessed = [

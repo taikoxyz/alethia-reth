@@ -8,12 +8,12 @@ use reth_revm::{
     },
     inspector::NoOpInspector,
     interpreter::interpreter::EthInterpreter,
-    precompile::{PrecompileSpecId, Precompiles},
 };
 
 use crate::{
     alloy::{TaikoEvmContext, TaikoEvmWrapper},
     evm::{TaikoEvm, TaikoEvmExtraExecutionCtx},
+    precompiles::precompiles_for,
     spec::TaikoSpecId,
     zk_gas::{adapter::ZkGasInspector, operands, schedule::schedule_for},
 };
@@ -63,9 +63,7 @@ impl EvmFactory for TaikoEvmFactory {
             .with_block(input.block_env)
             .with_db(db)
             .build_mainnet_with_inspector(ZkGasInspector::new(NoOpInspector {}, None))
-            .with_precompiles(PrecompilesMap::from_static(Precompiles::new(
-                PrecompileSpecId::from_spec_id(spec_id.into()),
-            )));
+            .with_precompiles(PrecompilesMap::from_static(precompiles_for(spec_id)));
 
         operands::install(evm.instruction.instruction_table_mut(), schedule.is_some());
 
@@ -88,9 +86,7 @@ impl EvmFactory for TaikoEvmFactory {
             .with_block(input.block_env)
             .with_db(db)
             .build_mainnet_with_inspector(ZkGasInspector::new(inspector, schedule))
-            .with_precompiles(PrecompilesMap::from_static(Precompiles::new(
-                PrecompileSpecId::from_spec_id(spec_id.into()),
-            )));
+            .with_precompiles(PrecompilesMap::from_static(precompiles_for(spec_id)));
 
         operands::install(evm.instruction.instruction_table_mut(), schedule.is_some());
 

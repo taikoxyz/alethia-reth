@@ -82,6 +82,17 @@ Etna targets carry no 1,000,000-gas anchor reserve in `blockMetadata.gasLimit` o
 the child block's: 4 seconds for every Etna block, the first included, and 2 seconds before Etna.
 The builder uses the attributes' `baseFeePerGas`; import checks the EIP-4396 value.
 
+### Precompile prices
+
+Etna replaces these Amsterdam prices:
+
+- BLAKE2F (`0x09`): `2 × rounds` gas.
+
+All other precompiles keep their Amsterdam prices. The prices apply to every call in an Etna block,
+the block-start call included. They come from the proposal in
+[taiko-mono#22553](https://github.com/taikoxyz/taiko-mono/issues/22553), which the pinned `SPEC.md`
+does not yet include.
+
 ## Engine API methods
 
 | Operation                           | Before Etna                                                  | Etna                                                         |

@@ -87,6 +87,8 @@ The builder uses the attributes' `baseFeePerGas`; import checks the EIP-4396 val
 Etna replaces these Amsterdam prices:
 
 - BLAKE2F (`0x09`): `2 × rounds` gas.
+- MODEXP (`0x05`): `max(500, multiplication_complexity × max(4, iterations))` gas, with the
+  complexity and iteration count of [EIP-7883](https://eips.ethereum.org/EIPS/eip-7883).
 
 All other precompiles keep their Amsterdam prices. The prices apply to every call in an Etna block,
 the block-start call included. They come from the proposal in

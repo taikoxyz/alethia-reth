@@ -2,9 +2,10 @@
 
 use std::sync::LazyLock;
 
+use alloy_primitives::U256;
 use reth_revm::precompile::{
     EthPrecompileOutput, Precompile, PrecompileId, PrecompileOutput, PrecompileResult,
-    PrecompileSpecId, Precompiles, blake2, u64_to_address,
+    PrecompileSpecId, Precompiles, blake2, modexp, u64_to_address,
 };
 
 use crate::spec::TaikoSpecId;
@@ -12,11 +13,17 @@ use crate::spec::TaikoSpecId;
 /// Gas per BLAKE2F round on Etna.
 const ETNA_BLAKE2F_ROUND_GAS: u64 = 2;
 
+/// Fewest iterations a MODEXP call pays for on Etna.
+const ETNA_MODEXP_MIN_ITERATIONS: u64 = 4;
+
 /// Amsterdam's precompiles at Etna's prices.
 static ETNA_PRECOMPILES: LazyLock<Precompiles> = LazyLock::new(|| {
     let mut precompiles =
         Precompiles::new(PrecompileSpecId::from_spec_id(TaikoSpecId::ETNA.into())).clone();
-    precompiles.extend([Precompile::new(PrecompileId::Blake2F, u64_to_address(9), etna_blake2f)]);
+    precompiles.extend([
+        Precompile::new(PrecompileId::ModExp, u64_to_address(5), etna_modexp),
+        Precompile::new(PrecompileId::Blake2F, u64_to_address(9), etna_blake2f),
+    ]);
     precompiles
 });
 
@@ -34,6 +41,20 @@ fn etna_blake2f(input: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResul
     let result = blake2::run(input, gas_limit / ETNA_BLAKE2F_ROUND_GAS).map(|output| {
         EthPrecompileOutput::new(output.gas_used * ETNA_BLAKE2F_ROUND_GAS, output.bytes)
     });
+    Ok(PrecompileOutput::from_eth_result(result, reservoir))
+}
+
+/// Returns the EIP-7883 price of a MODEXP call for at least [`ETNA_MODEXP_MIN_ITERATIONS`].
+/// EIP-7883 counts `n` iterations for the one-byte exponent `1 << n`.
+fn etna_modexp_gas(base_len: u64, exp_len: u64, mod_len: u64, exp_highp: &U256) -> u64 {
+    let floor_exponent = U256::from(1u64 << ETNA_MODEXP_MIN_ITERATIONS);
+    let floor = modexp::osaka_gas_calc(base_len, 1, mod_len, &floor_exponent);
+    modexp::osaka_gas_calc(base_len, exp_len, mod_len, exp_highp).max(floor)
+}
+
+/// Runs MODEXP at [`etna_modexp_gas`], within the EIP-7823 input limits.
+fn etna_modexp(input: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResult {
+    let result = modexp::run_inner::<_, true>(input, gas_limit, 500, etna_modexp_gas);
     Ok(PrecompileOutput::from_eth_result(result, reservoir))
 }
 
@@ -92,5 +113,44 @@ mod tests {
 
         input[..4].fill(0xff);
         assert_out_of_gas(TaikoSpecId::ETNA, 9, &input, 8_589_934_589);
+    }
+
+    #[test]
+    fn etna_modexp_costs_at_least_four_iterations() {
+        /// `7^exponent % 100` with a base and a modulus of `len` bytes.
+        fn modexp_input(len: usize, exponent: &[u8]) -> Vec<u8> {
+            let header = [len, exponent.len(), len].map(|len| U256::from(len).to_be_bytes::<32>());
+            let mut input = header.concat();
+            input.resize(96 + len, 0);
+            input[95 + len] = 7;
+            input.extend_from_slice(exponent);
+            input.resize(96 + 2 * len + exponent.len(), 0);
+            *input.last_mut().unwrap() = 100;
+            input
+        }
+
+        for (len, exponent, unzen, etna) in [
+            (256, &[3][..], 2_048, 8_192),
+            (256, &[15], 6_144, 8_192),
+            (256, &[16], 8_192, 8_192),
+            (256, &[32], 10_240, 10_240),
+            (32, &[3], 500, 500),
+            (56, &[3], 500, 500),
+            (64, &[3], 500, 512),
+            // An empty exponent counts as one iteration and a 33-byte one as at least 16.
+            (1_024, &[], 32_768, 131_072),
+            (256, &[0; 33], 32_768, 32_768),
+        ] {
+            let input = modexp_input(len, exponent);
+            assert_price(TaikoSpecId::UNZEN, 5, &input, unzen);
+            assert_price(TaikoSpecId::ETNA, 5, &input, etna);
+        }
+
+        // 7^3 = 343.
+        let output = assert_price(TaikoSpecId::ETNA, 5, &modexp_input(32, &[3]), 500);
+        assert_eq!(output, U256::from(43).to_be_bytes_vec());
+
+        let output = run(TaikoSpecId::ETNA, 5, &modexp_input(1_025, &[3]), u64::MAX);
+        assert_eq!(output.halt_reason(), Some(&PrecompileHalt::ModexpEip7823LimitSize));
     }
 }

@@ -457,6 +457,74 @@ fn first_etna_build_clears_empty_staking_account_with_sparse_trie_enabled() -> e
     })
 }
 
+/// The code budget filters the local pool, never a committed transaction list.
+#[test]
+fn etna_pool_skips_cold_code_overflow_but_import_accepts_the_same_transaction() -> eyre::Result<()>
+{
+    run_live_test(async {
+        use alloy_genesis::GenesisAccount;
+        use alloy_primitives::{Address, Bytes};
+        use reth_revm::state::bytecode::opcode;
+
+        // The first transaction reads 2,340 distinct 28 KiB programs then reverts.
+        // Its code still counts. One more distinct program takes the block over 64 MiB.
+        let driver = Address::with_last_byte(0x58);
+        let extra = Address::with_last_byte(0x59);
+        let mut program = Vec::new();
+        let mut alloc = Vec::new();
+        for id in 0x1000_u16..0x1000 + 2340 {
+            let [hi, lo] = id.to_be_bytes();
+            program.extend([opcode::PUSH2, hi, lo, opcode::EXTCODESIZE, opcode::POP]);
+            let mut code = vec![0; 28 * 1024];
+            code[1..3].copy_from_slice(&[hi, lo]);
+            let mut address = Address::ZERO;
+            address[18..].copy_from_slice(&[hi, lo]);
+            alloc.push((address, GenesisAccount { code: Some(code.into()), ..Default::default() }));
+        }
+        let repeat = alloc[0].0;
+        program.extend([opcode::PUSH0, opcode::PUSH0, opcode::REVERT]);
+        alloc.push((driver, GenesisAccount { code: Some(program.into()), ..Default::default() }));
+        alloc.push((
+            extra,
+            GenesisAccount { code: Some(vec![0; 28 * 1024].into()), ..Default::default() },
+        ));
+        let spec = fixture_chain_spec_with_alloc(alloc);
+        let node = launch_test_node(spec.clone()).await?;
+        let client = node.auth_server_handle().http_client();
+        let http = node.rpc_server_handle().http_client().unwrap();
+        let genesis = spec.genesis_hash();
+        fcu(&client, genesis, genesis, None).await?;
+        let parent =
+            build(&client, spec.clone(), spec.genesis_header(), fixture_attributes(100)).await?;
+        canonicalize(&client, genesis, &parent).await?;
+        wait_for_pool_fork(&node, true).await?;
+
+        let first = sign_eip1559(POOL_SENDER_KEY, 0, 30, 8_000_000, 0, driver, Bytes::new());
+        let over = sign_eip1559(GOLDEN_TOUCH_KEY, 0, 20, 100_000, 0, extra, Bytes::new());
+        let fits = sign_eip1559(POOL_SENDER_KEY, 1, 10, 100_000, 0, repeat, Bytes::new());
+        for tx in [&first, &over, &fits] {
+            send_raw(&http, tx).await?;
+        }
+        let next = |attrs| build(&client, spec.clone(), parent.block.header(), attrs);
+        let attrs = fixture_attributes(104);
+        let pool = next(pool_mode(attrs.clone())).await?;
+        let selected = [first.clone(), fits];
+        assert_eq!(pool.block.body().transactions, selected);
+        let expected = next(with_txs(attrs.clone(), &selected)).await?;
+        assert_eq!(pool.block.hash(), expected.block.hash());
+        assert_eq!(pool.block_value, expected.block_value);
+        assert!(import(&client, &pool).await?.status.is_valid());
+
+        let committed = [first, over];
+        let replay = next(with_txs(attrs, &committed)).await?;
+        assert_eq!(replay.block.body().transactions, committed);
+        assert!(block_access_list(&replay).iter().count() >= 2341);
+        let status = import(&client, &replay).await?;
+        assert!(status.status.is_valid(), "{status:?}");
+        Ok(())
+    })
+}
+
 #[test]
 fn etna_given_list_preserves_driver_order_and_obeys_the_byte_limit() -> eyre::Result<()> {
     run_live_test(async {

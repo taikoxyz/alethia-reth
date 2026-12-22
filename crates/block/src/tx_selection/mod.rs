@@ -10,7 +10,7 @@ use alloy_primitives::{Address, B256};
 use op_alloy_flz::tx_estimated_size_fjord_bytes;
 use reth_ethereum_primitives::{EthPrimitives, TransactionSigned};
 use reth_evm::{
-    block::{BlockExecutionError, BlockValidationError},
+    block::{BlockExecutionError, BlockValidationError, CommitChanges, TxResult},
     execute::BlockBuilder,
 };
 use reth_primitives_traits::transaction::error::InvalidTransactionError;
@@ -25,15 +25,18 @@ use self::{
         DaRatioState, ListLimitCheck, block_bytes_error, da_limit_error, exceeds_list_limits,
         lists_empty_error,
     },
-    overflow::ZkGasBudgetExceeded,
+    overflow::ProvingBudgetExceeded,
 };
 use crate::executor::{BlockGas, TxSelectionExecutor, is_zk_gas_limit_exceeded};
 
+/// Distinct bytecode accounting for Etna pool builds.
+mod code;
 /// DA-limit checking and adaptive zlib sizing helpers.
 mod limits;
-/// Memory of zk gas overflows and the execution state each happened at.
+/// Memory of proving budget overflows and the execution state each happened at.
 mod overflow;
 
+pub use code::EtnaCodeBudget;
 pub use limits::zlib_compressed_len;
 pub use overflow::{ZkOverflowMemory, advance_selection_state, selection_state_seed};
 
@@ -57,10 +60,10 @@ fn limit_exceeded_error(
     }
 }
 
-/// Returns the pool error that skips a transaction overflowing the block zk gas budget, along
+/// Returns the pool error that skips a transaction overflowing the block proving budget, along
 /// with its sender's later transactions.
-fn zk_gas_budget_error() -> InvalidPoolTransactionError {
-    InvalidPoolTransactionError::Other(Box::new(ZkGasBudgetExceeded))
+fn proving_budget_error() -> InvalidPoolTransactionError {
+    InvalidPoolTransactionError::Other(Box::new(ProvingBudgetExceeded))
 }
 
 /// Configuration for transaction selection.
@@ -133,15 +136,43 @@ pub const DEFAULT_DA_ZLIB_GUARD_BYTES: u64 = 4 * 1024;
 /// can use up only their own allowance and cannot stop selection for smaller transactions.
 const SMALL_TRANSACTION_GAS_LIMIT: u64 = 1_000_000;
 
+/// Select from the pool without a local code cap, including for RPC preselection.
+/// See [`select_and_execute_pool_transactions_with_budget`] for overflow and cancellation behavior.
+pub fn select_and_execute_pool_transactions<B, Pool>(
+    builder: &mut B,
+    pool: &Pool,
+    config: &TxSelectionConfig,
+    overflows: &ZkOverflowMemory,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<SelectionOutcome, BlockExecutionError>
+where
+    B: BlockBuilder<Primitives = EthPrimitives>,
+    B::Executor: TxSelectionExecutor,
+    Pool: TransactionPool<Transaction: PoolTransaction<Consensus = TransactionSigned>>,
+{
+    select_and_execute_pool_transactions_with_budget(
+        builder,
+        pool,
+        config,
+        overflows,
+        None,
+        is_cancelled,
+    )
+}
+
 /// Selects and executes transactions from the pool.
 ///
 /// This function iterates through the best transactions in the pool, applying
 /// the configured filters and limits, and executes them against the provided
 /// block builder.
 ///
-/// # Zk gas overflows
+/// # Proving budget overflows
 ///
-/// A transaction that overflows the block zk gas budget is left out, together with its sender's
+/// Only Etna pool builds supply a code budget. Check the execution result before committing
+/// the candidate so a skipped transaction contributes no state, gas, receipts or BAL entries.
+/// Code and zk gas overflows share the retry allowances below.
+///
+/// A transaction that overflows a block proving budget is left out, together with its sender's
 /// later transactions, and selection moves on to the next candidate. `overflows` remembers each
 /// such transaction with the execution state it ran against. That state starts at
 /// [`TxSelectionConfig::state_seed`] and advances with every transaction this call commits.
@@ -166,8 +197,9 @@ const SMALL_TRANSACTION_GAS_LIMIT: u64 = 1_000_000;
 /// * `builder` - The block builder to execute transactions against.
 /// * `pool` - The transaction pool to select from.
 /// * `config` - Configuration for transaction selection.
-/// * `overflows` - Transactions that overflowed the zk gas budget, with the state each overflowed
+/// * `overflows` - Transactions that overflowed a proving budget, with the state each overflowed
 ///   at; updated as selection runs.
+/// * `code_budget` - Per-build distinct code allowance, absent for RPC and pre-Etna selection.
 /// * `is_cancelled` - A function that returns true if selection should be cancelled.
 ///
 /// # Returns
@@ -175,11 +207,12 @@ const SMALL_TRANSACTION_GAS_LIMIT: u64 = 1_000_000;
 /// * `Ok(SelectionOutcome::Cancelled)` - If cancelled during selection.
 /// * `Ok(SelectionOutcome::Completed(lists))` - If selection completed successfully.
 /// * `Err(err)` - If a fatal execution error occurred.
-pub fn select_and_execute_pool_transactions<B, Pool>(
+pub fn select_and_execute_pool_transactions_with_budget<B, Pool>(
     builder: &mut B,
     pool: &Pool,
     config: &TxSelectionConfig,
     overflows: &ZkOverflowMemory,
+    mut code_budget: Option<EtnaCodeBudget>,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<SelectionOutcome, BlockExecutionError>
 where
@@ -187,7 +220,7 @@ where
     B::Executor: TxSelectionExecutor,
     Pool: TransactionPool<Transaction: PoolTransaction<Consensus = TransactionSigned>>,
 {
-    // Each zk gas overflow budget below sums transaction gas limits up to this cap.
+    // Each overflow budget below sums transaction gas limits up to this cap.
     let overflow_gas_cap = config.gas_limit_per_list;
     overflows.retain(|tx_hash| pool.contains(tx_hash));
     // Digest of the execution state the next candidate runs against.
@@ -269,18 +302,18 @@ where
             continue;
         }
 
-        // Skip a remembered zk gas overflow at the state it overflowed at, or once the re-run
+        // Skip a remembered overflow at the state it overflowed at, or once the re-run
         // allowance is used up.
         let tx_hash = *pool_tx.hash();
         let remembered = overflows.state(&tx_hash);
         if remembered == Some(state) {
-            trace!(target: "tx_selection", ?tx_hash, "skipping transaction that overflowed the zk gas budget at this state");
-            best_txs.mark_invalid(&pool_tx, zk_gas_budget_error());
+            trace!(target: "tx_selection", ?tx_hash, "skipping transaction that overflowed the proving budget at this state");
+            best_txs.mark_invalid(&pool_tx, proving_budget_error());
             continue;
         }
         if remembered.is_some() && rerun_overflow_gas >= overflow_gas_cap {
-            trace!(target: "tx_selection", ?tx_hash, rerun_overflow_gas, "skipping remembered zk gas overflow: re-run allowance used up");
-            best_txs.mark_invalid(&pool_tx, zk_gas_budget_error());
+            trace!(target: "tx_selection", ?tx_hash, rerun_overflow_gas, "skipping remembered overflow: re-run allowance used up");
+            best_txs.mark_invalid(&pool_tx, proving_budget_error());
             continue;
         }
         // Skip an unremembered large candidate once large first-time overflows used up their
@@ -288,7 +321,7 @@ where
         let is_large = pool_tx.gas_limit() > SMALL_TRANSACTION_GAS_LIMIT;
         if remembered.is_none() && is_large && large_first_time_overflow_gas >= overflow_gas_cap {
             trace!(target: "tx_selection", ?tx_hash, large_first_time_overflow_gas, "skipping large transaction: large first-time overflow allowance used up");
-            best_txs.mark_invalid(&pool_tx, zk_gas_budget_error());
+            best_txs.mark_invalid(&pool_tx, proving_budget_error());
             continue;
         }
 
@@ -342,33 +375,24 @@ where
 
         // 7. Execute transaction
         if remembered.is_some() {
-            trace!(target: "tx_selection", ?tx_hash, "re-running transaction that overflowed the zk gas budget at another state");
+            trace!(target: "tx_selection", ?tx_hash, "re-running transaction that overflowed the proving budget at another state");
         }
-        let gas_used = match builder.execute_transaction(tx.clone()) {
-            Ok(gas_output) => gas_output.tx_gas_used(),
-            Err(err) if is_zk_gas_limit_exceeded(&err) => {
-                // Clear the exhaustion this candidate left so the next one can run, and remember
-                // the overflow at this state.
-                builder.executor_mut().clear_zk_gas_exhaustion();
-                overflows.record(tx_hash, state);
-                best_txs.mark_invalid(&pool_tx, zk_gas_budget_error());
-                if remembered.is_some() {
-                    rerun_overflow_gas = rerun_overflow_gas.saturating_add(pool_tx.gas_limit());
-                    trace!(target: "tx_selection", ?tx_hash, rerun_overflow_gas, "skipping transaction that overflowed the zk gas budget again");
-                } else if is_large {
-                    large_first_time_overflow_gas =
-                        large_first_time_overflow_gas.saturating_add(pool_tx.gas_limit());
-                    trace!(target: "tx_selection", ?tx_hash, large_first_time_overflow_gas, "skipping large transaction that overflowed the zk gas budget");
+        let executed = match &mut code_budget {
+            Some(budget) => builder.execute_transaction_with_commit_condition(tx.clone(), |output| {
+                if budget.try_include(&output.result().state) {
+                    CommitChanges::Yes
                 } else {
-                    small_first_time_overflow_gas =
-                        small_first_time_overflow_gas.saturating_add(pool_tx.gas_limit());
-                    if small_first_time_overflow_gas >= overflow_gas_cap {
-                        trace!(target: "tx_selection", ?tx_hash, small_first_time_overflow_gas, "stopping selection: small first-time zk gas overflows reached the cap");
-                        break;
-                    }
-                    trace!(target: "tx_selection", ?tx_hash, small_first_time_overflow_gas, "skipping transaction that overflowed the zk gas budget");
+                    trace!(target: "tx_selection", ?tx_hash, "skipping transaction over the Etna code budget");
+                    CommitChanges::No
                 }
-                continue;
+            }),
+            None => builder.execute_transaction(tx.clone()).map(Some),
+        };
+        let gas_output = match executed {
+            Ok(output) => output,
+            Err(err) if is_zk_gas_limit_exceeded(&err) => {
+                builder.executor_mut().clear_zk_gas_exhaustion();
+                None
             }
             Err(BlockExecutionError::Validation(BlockValidationError::InvalidTx {
                 error, ..
@@ -392,6 +416,29 @@ where
             // Fatal error - stop selection
             Err(err) => return Err(err),
         };
+
+        let Some(gas_output) = gas_output else {
+            overflows.record(tx_hash, state);
+            best_txs.mark_invalid(&pool_tx, proving_budget_error());
+            if remembered.is_some() {
+                rerun_overflow_gas = rerun_overflow_gas.saturating_add(pool_tx.gas_limit());
+                trace!(target: "tx_selection", ?tx_hash, rerun_overflow_gas, "skipping transaction that overflowed the proving budget again");
+            } else if is_large {
+                large_first_time_overflow_gas =
+                    large_first_time_overflow_gas.saturating_add(pool_tx.gas_limit());
+                trace!(target: "tx_selection", ?tx_hash, large_first_time_overflow_gas, "skipping large transaction that overflowed the proving budget");
+            } else {
+                small_first_time_overflow_gas =
+                    small_first_time_overflow_gas.saturating_add(pool_tx.gas_limit());
+                if small_first_time_overflow_gas >= overflow_gas_cap {
+                    trace!(target: "tx_selection", ?tx_hash, small_first_time_overflow_gas, "stopping selection: small first-time proving budget overflows reached the cap");
+                    break;
+                }
+                trace!(target: "tx_selection", ?tx_hash, small_first_time_overflow_gas, "skipping transaction that overflowed the proving budget");
+            }
+            continue;
+        };
+        let gas_used = gas_output.tx_gas_used();
 
         // 8. Record successful transaction
         state = advance_selection_state(state, tx_hash);

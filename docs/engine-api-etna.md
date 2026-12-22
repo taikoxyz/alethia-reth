@@ -180,6 +180,24 @@ included.
 - **Pool.** The builder selects by effective tip within the budgets. Before Etna, a transaction
   above the zk-gas limit is dropped with its sender's later nonces.
 
+### Local code budget for Etna pool builds
+
+When `blockMetadata.txList` is absent, the Etna builder budgets **64 MiB (67,108,864 bytes)**
+for distinct contract code. It counts original byte lengths once per code hash, starting with
+the mandatory block-start calls. Reads from reverted calls and `EXTCODESIZE` count too.
+For EIP-7702 the builder counts both the replaced delegation and its replacement.
+Mandatory calls always run. If they exhaust the budget, the pool can add only transactions
+that need no additional code.
+
+The builder executes each candidate before deciding whether to commit it. An exact fit is
+allowed. On overflow, the builder skips the candidate and its sender's later nonces for this
+selection. Other senders can still fit. The existing overflow retry allowances bound repeated
+work. A transaction that exceeds 64 MiB by itself may never be picked by this builder.
+
+This policy applies only to local transaction selection. It does not change fees, gas accounting,
+RPC preselection, given-list builds, or import. A valid block from another proposer can exceed
+the budget. The limit covers code bytes only and does not bound total witness size or proving cost.
+
 ### Byte limit
 
 Every Etna build keeps `rlp([header, [tx…]])` within 124,000 bytes (`ETNA_MAX_BLOCK_BYTES`), with

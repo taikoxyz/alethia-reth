@@ -1,7 +1,7 @@
-//! Memory of transactions that overflowed the block zk gas budget during selection.
+//! Memory of transactions that overflowed a block proving budget during selection.
 //!
-//! When a candidate overflows the zk gas budget, selection records its hash together with a
-//! digest of the execution state it ran against: the block environment from
+//! When a candidate exceeds the Unzen zk gas or Etna code budget, selection records its hash
+//! together with a digest of the execution state it ran against: the block environment from
 //! [`selection_state_seed`], advanced by [`advance_selection_state`] for every transaction
 //! committed before it. A later pass that reaches the same digest skips the transaction without
 //! executing it again. A different digest means the transaction may now fit, so it runs again,
@@ -23,7 +23,7 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
-/// Transactions that overflowed the block zk gas budget, each mapped to the digest of the
+/// Transactions that overflowed a block proving budget, each mapped to the digest of the
 /// execution state it overflowed at.
 #[derive(Debug, Default)]
 pub struct ZkOverflowMemory {
@@ -123,20 +123,20 @@ pub fn advance_selection_state(state: B256, tx: TxHash) -> B256 {
     hasher.finalize()
 }
 
-/// Error raised when a transaction overflows the block zk gas budget.
+/// Error raised when a transaction overflows a block proving budget.
 #[derive(Debug)]
-pub(crate) struct ZkGasBudgetExceeded;
+pub(crate) struct ProvingBudgetExceeded;
 
-impl Display for ZkGasBudgetExceeded {
-    /// Formats the zk gas budget exceeded error message.
+impl Display for ProvingBudgetExceeded {
+    /// Explains why this candidate was skipped for the current block.
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str("transaction exceeds the block zk gas budget")
+        f.write_str("transaction exceeds a block proving budget")
     }
 }
 
-impl Error for ZkGasBudgetExceeded {}
+impl Error for ProvingBudgetExceeded {}
 
-impl PoolTransactionError for ZkGasBudgetExceeded {
+impl PoolTransactionError for ProvingBudgetExceeded {
     /// Indicates that this error does not represent a bad transaction.
     fn is_bad_transaction(&self) -> bool {
         false
@@ -258,8 +258,8 @@ mod tests {
     }
 
     #[test]
-    fn zk_gas_budget_exceeded_is_not_a_bad_transaction() {
-        assert!(!ZkGasBudgetExceeded.is_bad_transaction());
-        assert!(ZkGasBudgetExceeded.as_any().is::<ZkGasBudgetExceeded>());
+    fn proving_budget_exceeded_is_not_a_bad_transaction() {
+        assert!(!ProvingBudgetExceeded.is_bad_transaction());
+        assert!(ProvingBudgetExceeded.as_any().is::<ProvingBudgetExceeded>());
     }
 }

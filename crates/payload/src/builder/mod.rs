@@ -26,7 +26,7 @@ use alethia_reth_block::{
     assembler::{TaikoBlockAssembler, etna_header_length_bound},
     config::{TaikoEvmConfig, TaikoNextBlockEnvAttributes},
     factory::TaikoBlockExecutorFactory,
-    tx_selection::{ZkOverflowMemory, selection_state_seed},
+    tx_selection::{EtnaCodeBudget, ZkOverflowMemory, selection_state_seed},
 };
 use alethia_reth_chainspec::{hardfork::TaikoHardforks, spec::TaikoChainSpec};
 use alethia_reth_consensus::validation::ANCHOR_V3_V4_GAS_LIMIT;
@@ -56,7 +56,8 @@ pub struct TaikoPayloadBuilder<Client, Pool, EvmConfig = TaikoEvmConfig> {
     pool: Pool,
     /// EVM configuration for payload building.
     evm_config: EvmConfig,
-    /// Zk gas overflows remembered across mempool selections; clones share the same memory.
+    /// Proving budget overflows remembered across mempool selections; clones share the same
+    /// memory.
     zk_overflows: Arc<ZkOverflowMemory>,
 }
 
@@ -212,7 +213,7 @@ fn ensure_within_max_block_bytes(
 
 /// Build a Taiko payload for the given parent/header and job attributes.
 ///
-/// `zk_overflows` carries zk gas overflows from earlier mempool selections into this one.
+/// `zk_overflows` carries proving budget overflows from earlier mempool selections into this one.
 #[inline]
 fn taiko_payload<EvmConfig, Client, Pool>(
     evm_config: &EvmConfig,
@@ -332,10 +333,12 @@ where
                 base_fee,
                 gas_limit,
                 zk_overflows,
+                code_budget: is_etna
+                    .then(|| EtnaCodeBudget::after_pre_execution(reth_evm::Evm::db(builder.evm()))),
                 tx_bytes_budget,
             };
 
-            match execute_pool_transactions(&mut builder, &pool, &client, &ctx, &cancel)? {
+            match execute_pool_transactions(&mut builder, &pool, &client, ctx, &cancel)? {
                 ExecutionOutcome::Cancelled => return Ok(BuildOutcome::Cancelled),
                 ExecutionOutcome::Completed(fees) => fees,
             }

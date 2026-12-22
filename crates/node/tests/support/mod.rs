@@ -161,8 +161,16 @@ pub fn fixture_staking_alloc() -> Vec<(Address, GenesisAccount)> {
 /// The fixture chain: `fixtures/etna-genesis.json` plus [`fixture_staking_alloc`], with Etna from
 /// timestamp 100.
 pub fn fixture_chain_spec() -> Arc<TaikoChainSpec> {
+    fixture_chain_spec_with_alloc([])
+}
+
+/// Build the same Etna fixture with additional test accounts in the genesis state.
+pub fn fixture_chain_spec_with_alloc(
+    alloc: impl IntoIterator<Item = (Address, GenesisAccount)>,
+) -> Arc<TaikoChainSpec> {
     let mut genesis: Genesis =
         serde_json::from_str(include_str!("../fixtures/etna-genesis.json")).unwrap();
+    genesis.alloc.extend(alloc);
     genesis.alloc.extend(fixture_staking_alloc());
     let mut forks = TAIKO_DEVNET_HARDFORKS.clone();
     forks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(100));

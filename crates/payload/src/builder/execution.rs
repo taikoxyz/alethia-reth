@@ -24,8 +24,9 @@ use tracing::{debug, trace, warn};
 use alethia_reth_block::{
     executor::{TxSelectionExecutor, is_zk_gas_limit_exceeded},
     tx_selection::{
-        DEFAULT_DA_ZLIB_GUARD_BYTES, SelectionOutcome, TxSelectionConfig, ZkOverflowMemory,
-        advance_selection_state, select_and_execute_pool_transactions,
+        DEFAULT_DA_ZLIB_GUARD_BYTES, EtnaCodeBudget, SelectionOutcome, TxSelectionConfig,
+        ZkOverflowMemory, advance_selection_state,
+        select_and_execute_pool_transactions_with_budget,
     },
 };
 use alethia_reth_chainspec::{hardfork::TaikoHardforks, spec::TaikoChainSpec};
@@ -64,7 +65,9 @@ pub(super) struct PoolExecutionContext<'a> {
     pub(super) base_fee: u64,
     /// Block gas limit.
     pub(super) gas_limit: u64,
-    /// Zk gas overflows remembered across this builder's selection calls.
+    /// Code already loaded at block start, only for Etna pool selection.
+    pub(super) code_budget: Option<EtnaCodeBudget>,
+    /// Proving budget overflows remembered across this builder's selection calls.
     pub(super) zk_overflows: &'a ZkOverflowMemory,
     /// Cap on the summed [`etna_tx_length`] of the selected transactions: `Some` on Etna builds,
     /// derived from [`ETNA_MAX_BLOCK_BYTES`](alethia_reth_primitives::etna::ETNA_MAX_BLOCK_BYTES)
@@ -158,7 +161,7 @@ pub(super) fn execute_pool_transactions<Client, Pool>(
     builder: &mut impl BlockBuilder<Primitives = EthPrimitives, Executor: TxSelectionExecutor>,
     pool: &Pool,
     client: &Client,
-    ctx: &PoolExecutionContext<'_>,
+    ctx: PoolExecutionContext<'_>,
     cancel: &CancelOnDrop,
 ) -> Result<ExecutionOutcome, PayloadBuilderError>
 where
@@ -229,9 +232,14 @@ where
         max_tx_bytes_per_list: ctx.tx_bytes_budget,
     };
 
-    match select_and_execute_pool_transactions(builder, pool, &config, ctx.zk_overflows, || {
-        cancel.is_cancelled()
-    }) {
+    match select_and_execute_pool_transactions_with_budget(
+        builder,
+        pool,
+        &config,
+        ctx.zk_overflows,
+        ctx.code_budget,
+        || cancel.is_cancelled(),
+    ) {
         Ok(SelectionOutcome::Cancelled) => Ok(ExecutionOutcome::Cancelled),
         Ok(SelectionOutcome::Completed(lists)) => {
             // Calculate total fees from the executed transactions.
@@ -473,7 +481,7 @@ pub(super) mod tests {
             &mut builder,
             &pool,
             &client,
-            &PoolExecutionContext {
+            PoolExecutionContext {
                 anchor_tx: Some(&anchor_tx),
                 parent_header: &parent_header,
                 block_state_seed: B256::ZERO,
@@ -482,6 +490,7 @@ pub(super) mod tests {
                 base_fee: 0,
                 gas_limit: 30_000_000,
                 zk_overflows: &overflows,
+                code_budget: None,
                 tx_bytes_budget: None,
             },
             &cancel,
@@ -551,7 +560,7 @@ pub(super) mod tests {
             &mut builder,
             &pool,
             &client,
-            &PoolExecutionContext {
+            PoolExecutionContext {
                 anchor_tx: Some(&anchor_tx),
                 parent_header: &parent_header,
                 block_state_seed,
@@ -560,6 +569,7 @@ pub(super) mod tests {
                 base_fee: 0,
                 gas_limit,
                 zk_overflows: &overflows,
+                code_budget: None,
                 tx_bytes_budget: None,
             },
             &cancel,
@@ -638,7 +648,7 @@ pub(super) mod tests {
             &mut builder,
             pool,
             &test_client((**chain_spec).clone()),
-            &PoolExecutionContext {
+            PoolExecutionContext {
                 anchor_tx: Some(anchor_tx),
                 parent_header: &parent_header,
                 block_state_seed: selection_state_seed(B256::repeat_byte(0x66), &env, &[]),
@@ -647,6 +657,7 @@ pub(super) mod tests {
                 base_fee: 0,
                 gas_limit: 29_000_000,
                 zk_overflows: overflows,
+                code_budget: None,
                 tx_bytes_budget: None,
             },
             &CancelOnDrop::default(),

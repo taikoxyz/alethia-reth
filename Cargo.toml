@@ -69,6 +69,7 @@ jsonrpsee-types = "0.26.0"
 op-alloy-flz = { version = "0.13.1", default-features = false }
 
 # data encoding
+base64 = "0.22.1"
 flate2 = "1.1.5"
 parity-scale-codec = "3.2.1"
 

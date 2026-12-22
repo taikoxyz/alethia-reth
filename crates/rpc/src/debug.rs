@@ -1,5 +1,7 @@
 //! Proof-history backed overrides for selected `debug_` RPC methods.
 
+mod pages;
+
 use crate::proof_state::{
     ProofHistoryReadiness, ProofHistoryStateProviderFactory, flatten_blocking_task,
 };
@@ -69,6 +71,19 @@ pub trait TaikoDebugWitnessApi {
         mode: Option<ExecutionWitnessMode>,
     ) -> RpcResult<ExecutionWitness>;
 
+    /// Returns the canonical witness as base64 RLP with hashes in place of code.
+    #[method(name = "executionWitnessManifestV1")]
+    async fn execution_witness_manifest_v1(&self, block_hash: B256) -> RpcResult<String>;
+
+    /// Returns the longest prefix of the requested codes fitting one base64-wrapped RLP page.
+    /// Pass the executed block hash from the manifest and resume at the first unreturned hash.
+    #[method(name = "executionWitnessCodesV1")]
+    async fn execution_witness_codes_v1(
+        &self,
+        block_hash: B256,
+        hashes: Vec<B256>,
+    ) -> RpcResult<String>;
+
     /// Replays an explicit transaction list on top of the requested block's parent state and
     /// returns the generated execution witness.
     #[method(name = "executionWitnessForTxList")]
@@ -132,18 +147,39 @@ where
         }
     }
 
-    /// Re-executes the requested canonical block and returns the generated witness.
-    async fn execution_witness_for_id(
+    /// Executes once, formatting the result on the same blocking worker as the EVM replay.
+    async fn execution_witness_for_id<T: Send + 'static>(
         &self,
         block_id: BlockId,
         mode: ExecutionWitnessMode,
-    ) -> Result<ExecutionWitness, Eth::Error> {
+        format: impl FnOnce(B256, B256, ExecutionWitness) -> Result<T, EthApiError> + Send + 'static,
+    ) -> Result<T, Eth::Error> {
         let block = self
             .eth_api
             .recovered_block(block_id)
             .await?
             .ok_or(EthApiError::HeaderNotFound(block_id))?;
-        self.execution_witness_for_block(block, mode).await
+        let evm_config = self.eth_api.evm_config().clone();
+        let header_provider = self.provider.clone();
+        self.with_block_state(block.parent_hash(), move |state_provider| {
+            let db = StateProviderDatabase::new(state_provider.into_evm_state_provider());
+            let block_executor = evm_config.executor(db);
+            // The record borrows the post-execution state, so assemble it inside the closure.
+            let mut witness = None;
+            block_executor
+                .execute_with_state_closure(&*block, |statedb: &State<_>| {
+                    witness = Some(ExecutionWitnessRecord::new(statedb).into_execution_witness(
+                        state_provider,
+                        &header_provider,
+                        block.header().number(),
+                        mode,
+                    ));
+                })
+                .map_err(EthApiError::from)?;
+            let witness = witness.ok_or(EthApiError::InternalEthError)??;
+            format(block.hash(), block.parent_hash(), witness)
+        })
+        .await
     }
 
     /// Replays the explicit transaction list on top of the requested block's parent state.
@@ -162,62 +198,31 @@ where
         self.execution_witness_for_tx_list_block(block, tx_list, mode, options).await
     }
 
-    /// Re-executes the provided block against proof-history backed parent state and returns the
-    /// generated witness.
-    async fn execution_witness_for_block(
+    /// Runs proof-history lookups and response assembly under the witness concurrency limit.
+    async fn with_block_state<T: Send + 'static>(
         &self,
-        block: Arc<RecoveredBlock<Block>>,
-        mode: ExecutionWitnessMode,
-    ) -> Result<ExecutionWitness, Eth::Error> {
-        let block_number = block.header().number();
-        let parent_block = BlockId::Hash(block.parent_hash().into());
-        let (parent_number, canonical_state) = self
-            .state_provider_factory
-            .resolve_block_state(parent_block)
-            .await
-            .map_err(EthApiError::from)?;
-        let factory = self.state_provider_factory.clone();
-        let evm_config = self.eth_api.evm_config().clone();
-        let header_provider = self.provider.clone();
-        // Acquire an owned permit and move it into the blocking closure: a permit held only by
-        // this (cancellable) future would be released on client disconnect while the
-        // non-abortable blocking work keeps running, letting cancelled requests bypass the cap.
+        block_hash: B256,
+        read: impl FnOnce(&dyn StateProvider) -> Result<T, EthApiError> + Send + 'static,
+    ) -> Result<T, Eth::Error> {
+        // The blocking task outlives a cancelled request, so it must own the permit.
         let permit = self
             .semaphore
             .clone()
             .acquire_owned()
             .await
             .expect("witness request semaphore is never closed");
-
-        // Block re-execution and witness assembly are CPU/I/O heavy; keep them off the async
-        // RPC workers.
+        let (block_number, canonical_state) = self
+            .state_provider_factory
+            .resolve_block_state(BlockId::hash(block_hash))
+            .await
+            .map_err(EthApiError::from)?;
+        let factory = self.state_provider_factory.clone();
         let witness_task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let state_provider = factory
-                .state_provider_at(canonical_state, parent_number)
-                .map_err(EthApiError::from)?;
-            let db = StateProviderDatabase::new((&*state_provider).into_evm_state_provider());
-            let block_executor = evm_config.executor(db);
-            // The record borrows the post-execution `State`, so the witness is assembled inside
-            // the closure while that state is still alive.
-            let mut witness = None;
-
-            block_executor
-                .execute_with_state_closure(&*block, |statedb: &State<_>| {
-                    witness = Some(ExecutionWitnessRecord::new(statedb).into_execution_witness(
-                        &*state_provider,
-                        &header_provider,
-                        block_number,
-                        mode,
-                    ));
-                })
-                .map_err(EthApiError::from)?;
-
-            // The closure runs whenever execution succeeds, so `None` is unreachable here.
-            witness.ok_or(EthApiError::InternalEthError)?.map_err(EthApiError::from)
+            let state_provider = factory.state_provider_at(canonical_state, block_number)?;
+            read(&*state_provider)
         })
         .await;
-
         Ok(flatten_blocking_task(witness_task)?)
     }
 
@@ -246,7 +251,7 @@ where
         let evm_config = self.eth_api.evm_config().clone();
         let chain_spec = self.eth_api.provider().chain_spec();
         let header_provider = self.provider.clone();
-        // Owned permit moved into the closure; see `execution_witness_for_block`.
+        // Owned permit moved into the closure; see `with_block_state`.
         let permit = self
             .semaphore
             .clone()
@@ -294,9 +299,11 @@ where
         block: BlockNumberOrTag,
         mode: Option<ExecutionWitnessMode>,
     ) -> RpcResult<ExecutionWitness> {
-        self.execution_witness_for_id(block.into(), mode.unwrap_or_default())
-            .await
-            .map_err(Into::into)
+        self.execution_witness_for_id(block.into(), mode.unwrap_or_default(), |_, _, witness| {
+            Ok(witness)
+        })
+        .await
+        .map_err(Into::into)
     }
 
     /// Handles `debug_executionWitnessByBlockHash` with proof-history backed state.
@@ -305,9 +312,42 @@ where
         hash: B256,
         mode: Option<ExecutionWitnessMode>,
     ) -> RpcResult<ExecutionWitness> {
-        self.execution_witness_for_id(hash.into(), mode.unwrap_or_default())
-            .await
-            .map_err(Into::into)
+        self.execution_witness_for_id(hash.into(), mode.unwrap_or_default(), |_, _, witness| {
+            Ok(witness)
+        })
+        .await
+        .map_err(Into::into)
+    }
+
+    /// Returns the canonical witness with code references after one replay.
+    async fn execution_witness_manifest_v1(&self, block_hash: B256) -> RpcResult<String> {
+        self.execution_witness_for_id(
+            block_hash.into(),
+            ExecutionWitnessMode::Canonical,
+            pages::manifest,
+        )
+        .await
+        .map_err(Into::into)
+    }
+
+    /// Uses the executed block so the provider also sees code created in the block.
+    async fn execution_witness_codes_v1(
+        &self,
+        block_hash: B256,
+        hashes: Vec<B256>,
+    ) -> RpcResult<String> {
+        pages::validate_hashes(&hashes)?;
+        // `with_block_state` reports an unknown block as an internal error.
+        if !self.provider.is_known(block_hash).map_err(EthApiError::from)? {
+            return Err(EthApiError::HeaderNotFound(block_hash.into()).into());
+        }
+        self.with_block_state(block_hash, move |provider| {
+            pages::codes(&hashes, |hash| {
+                Ok(provider.bytecode_by_hash(hash)?.map(|code| code.original_bytes()))
+            })
+        })
+        .await
+        .map_err(Into::into)
     }
 
     /// Handles `debug_executionWitnessForTxList` with proof-history backed parent state.

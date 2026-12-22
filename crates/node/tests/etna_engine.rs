@@ -503,6 +503,98 @@ fn first_staking_block_attributes() -> TaikoPayloadAttributes {
     with_extra(with_txs(fixture_attributes(100), &[tx]), 1, 5)
 }
 
+#[test]
+fn witness_pages_reconstruct_the_canonical_debug_witness() -> eyre::Result<()> {
+    use alloy_primitives::{Bytes, keccak256};
+    use alloy_rpc_types_debug::ExecutionWitness;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use jsonrpsee::{core::client::ClientT, rpc_params};
+
+    // Decode the public wire format independently of the server's encoder.
+    #[derive(alloy_rlp::RlpDecodable)]
+    struct Manifest {
+        block: B256,
+        parent: B256,
+        headers: Vec<Bytes>,
+        state: Vec<Bytes>,
+        keys: Vec<Bytes>,
+        hashes: Vec<B256>,
+    }
+
+    run_live_test(async {
+        let spec = fixture_chain_spec();
+        let genesis = spec.genesis_hash();
+        let node = launch_test_node(spec.clone()).await?;
+        let auth = node.auth_server_handle().http_client();
+        fcu(&auth, genesis, genesis, None).await?;
+        // Deploy a one-byte runtime that is absent from the parent state.
+        let create = sign_eip1559(
+            POOL_SENDER_KEY,
+            0,
+            7,
+            1_000_000,
+            0,
+            alloy_primitives::TxKind::Create,
+            Bytes::from_static(&[0x60, 0x42, 0x5f, 0x53, 0x60, 1, 0x5f, 0xf3]),
+        );
+        let attrs = with_txs(fixture_attributes(100), &[create]);
+        let built = build(&auth, spec.clone(), spec.genesis_header(), attrs).await?;
+        canonicalize(&auth, genesis, &built).await?;
+        let hash = built.block.hash();
+        let legacy = execution_witness(&node, hash).await?;
+        let runtime = Bytes::from_static(&[0x42]);
+        assert!(legacy.codes.contains(&runtime));
+        let http = node.rpc_server_handle().http_client().unwrap();
+        let mut expected: ExecutionWitness = http
+            .request("debug_executionWitnessByBlockHash", rpc_params![hash, "canonical"])
+            .await?;
+        assert_eq!(legacy.headers, expected.headers);
+        let raw: String =
+            http.request("debug_executionWitnessManifestV1", rpc_params![hash]).await?;
+        let mut manifest: Manifest = alloy_rlp::decode_exact(STANDARD.decode(raw)?)?;
+        assert_eq!((manifest.block, manifest.parent), (hash, genesis));
+        assert_eq!(manifest.headers, expected.headers);
+        // The proof-history provider can return the same trie preimages in a different order.
+        manifest.state.sort();
+        expected.state.sort();
+        manifest.keys.sort();
+        expected.keys.sort();
+        assert_eq!(manifest.keys, expected.keys);
+        assert_eq!(manifest.state, expected.state);
+        assert!(manifest.hashes.len() > 1);
+        assert_eq!(manifest.hashes, expected.codes.iter().map(keccak256).collect::<Vec<_>>());
+
+        let mut codes = Vec::new();
+        for hashes in manifest.hashes.chunks(2) {
+            let page: String = http
+                .request("debug_executionWitnessCodesV1", rpc_params![manifest.block, hashes])
+                .await?;
+            let decoded: Vec<Bytes> = alloy_rlp::decode_exact(STANDARD.decode(page)?)?;
+            assert_eq!(decoded.iter().map(keccak256).collect::<Vec<_>>(), hashes);
+            codes.extend(decoded);
+        }
+        assert_eq!(codes, expected.codes);
+        let created: String = http
+            .request("debug_executionWitnessCodesV1", rpc_params![hash, [keccak256(&runtime)]])
+            .await?;
+        assert_eq!(alloy_rlp::decode_exact::<Vec<Bytes>>(STANDARD.decode(created)?)?, [runtime]);
+
+        // Missing code must not appear as an empty program or a truncated successful response.
+        let missing = [manifest.hashes[0], B256::ZERO];
+        let unknown = B256::repeat_byte(0xee);
+        for (method, params, code) in [
+            ("debug_executionWitnessCodesV1", rpc_params![hash, missing], -32002),
+            ("debug_executionWitnessCodesV1", rpc_params![unknown, [B256::ZERO]], -32001),
+            ("debug_executionWitnessManifestV1", rpc_params![unknown], -32001),
+        ] {
+            let error = http.request::<String, _>(method, params).await.unwrap_err();
+            let jsonrpsee::core::client::Error::Call(error) = error else { panic!("{error}") };
+            assert_eq!(error.code(), code, "{method}: {error}");
+        }
+        Ok(())
+    })
+}
+
 /// Every Etna block calls the staking mock with its own generation and miss bitmap, on the builder
 /// and on the importer. The call stays out of receipts, the logs bloom, gasUsed and call traces,
 /// and leaves the system caller without nonce or balance.

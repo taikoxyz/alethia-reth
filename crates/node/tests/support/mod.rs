@@ -378,7 +378,7 @@ pub fn sign_eip1559(
     tip: u128,
     gas_limit: u64,
     value: u64,
-    target: Address,
+    target: impl Into<alloy_primitives::TxKind>,
     input: Bytes,
 ) -> reth_ethereum_primitives::TransactionSigned {
     use alloy_consensus::{SignableTransaction, Signed, TxEip1559};

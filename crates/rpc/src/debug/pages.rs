@@ -5,6 +5,7 @@ use alloy_primitives::{B256, Bytes, keccak256};
 use alloy_rlp::{Encodable, Header, RlpEncodable};
 use alloy_rpc_types_debug::ExecutionWitness;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use jsonrpsee_types::{ErrorObject, error::OVERSIZED_RESPONSE_CODE};
 use reth_rpc_eth_types::EthApiError;
 use std::collections::BTreeSet;
 
@@ -14,6 +15,13 @@ const MAX_MANIFEST_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Limit reads independently of the byte budget, including for very small contracts.
 const MAX_HASHES: usize = 256;
+/// EIP-1474 "resource unavailable", distinct from the code for an unknown block.
+const MISSING_CODE_ERROR: i32 = -32002;
+
+/// Reports a permanent size failure with the code of an oversized JSON-RPC response.
+fn oversized(message: &'static str) -> EthApiError {
+    EthApiError::other(ErrorObject::borrowed(OVERSIZED_RESPONSE_CODE, message, None))
+}
 
 /// The field order defines the V1 RLP wire format. All list elements are byte strings.
 #[derive(RlpEncodable)]
@@ -48,7 +56,7 @@ pub(super) fn manifest(
         code_hashes: codes.into_iter().map(keccak256).collect(),
     };
     if manifest.length() > MAX_MANIFEST_BYTES {
-        return Err(EthApiError::EvmCustom("witness manifest exceeds 32 MiB".into()));
+        return Err(oversized("witness manifest exceeds 32 MiB"));
     }
     Ok(STANDARD.encode(alloy_rlp::encode(manifest)))
 }
@@ -73,9 +81,10 @@ pub(super) fn codes(
     let mut page = Vec::with_capacity(hashes.len());
     let mut payload_length = 0;
     for hash in hashes {
-        let code = lookup(hash)?
-            .filter(|bytes| !bytes.is_empty())
-            .ok_or_else(|| EthApiError::EvmCustom(format!("missing witness code for {hash}")))?;
+        let code = lookup(hash)?.filter(|bytes| !bytes.is_empty()).ok_or_else(|| {
+            let message = format!("missing witness code for {hash}");
+            EthApiError::other(ErrorObject::owned(MISSING_CODE_ERROR, message, None::<()>))
+        })?;
         let next = Header { list: true, payload_length: payload_length + code.length() };
         if next.length_with_payload() > MAX_PAGE_BYTES {
             break;
@@ -87,7 +96,7 @@ pub(super) fn codes(
         payload_length = next.payload_length;
     }
     if page.is_empty() {
-        return Err(EthApiError::EvmCustom("witness code exceeds 4 MiB page".into()));
+        return Err(oversized("witness code exceeds 4 MiB page"));
     }
     Ok(STANDARD.encode(alloy_rlp::encode(page)))
 }
@@ -96,6 +105,12 @@ pub(super) fn codes(
 mod tests {
     use super::*;
     use alloy_rlp::decode_exact;
+    use jsonrpsee_types::error::INTERNAL_ERROR_CODE;
+
+    /// Returns the JSON-RPC code a client sees for a failed request.
+    fn code(result: Result<String, EthApiError>) -> i32 {
+        ErrorObject::from(result.unwrap_err()).code()
+    }
 
     #[test]
     fn manifest_carries_header_bytes_and_hashes_instead_of_code() {
@@ -122,7 +137,7 @@ mod tests {
         let node = Bytes::from(vec![0x31; 1024]);
         let witness =
             ExecutionWitness { state: vec![node; MAX_MANIFEST_BYTES / 1024], ..Default::default() };
-        assert!(manifest(B256::ZERO, B256::ZERO, witness).is_err());
+        assert_eq!(code(manifest(B256::ZERO, B256::ZERO, witness)), -32008);
     }
 
     #[test]
@@ -137,15 +152,19 @@ mod tests {
 
     #[test]
     fn page_fails_on_missing_empty_or_mismatched_code() {
-        let code = Bytes::from_static(&[0x60, 0x00]);
-        let hashes = [keccak256(&code), keccak256([0x01])];
-        for invalid in [None, Some(Bytes::new()), Some(code.clone())] {
+        let valid = Bytes::from_static(&[0x60, 0x00]);
+        let hashes = [keccak256(&valid), keccak256([0x01])];
+        for (invalid, expected) in [
+            (None, -32002),
+            (Some(Bytes::new()), -32002),
+            (Some(valid.clone()), INTERNAL_ERROR_CODE),
+        ] {
             let result = codes(&hashes, |hash| {
-                Ok(if *hash == hashes[0] { Some(code.clone()) } else { invalid.clone() })
+                Ok(if *hash == hashes[0] { Some(valid.clone()) } else { invalid.clone() })
             });
-            assert!(result.is_err());
+            assert_eq!(code(result), expected);
         }
-        assert!(codes(&[keccak256([])], |_| Ok(Some(Bytes::new()))).is_err());
+        assert_eq!(code(codes(&[keccak256([])], |_| Ok(Some(Bytes::new())))), -32002);
     }
 
     #[test]
@@ -165,6 +184,6 @@ mod tests {
         assert_eq!(decode_exact::<Vec<Bytes>>(&next).unwrap(), [tail]);
 
         let oversized = Bytes::from(vec![0x42; MAX_PAGE_BYTES - 7]);
-        assert!(codes(&[keccak256(&oversized)], |_| Ok(Some(oversized.clone()))).is_err());
+        assert_eq!(code(codes(&[keccak256(&oversized)], |_| Ok(Some(oversized.clone())))), -32008);
     }
 }

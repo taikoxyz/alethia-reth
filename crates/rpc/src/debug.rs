@@ -337,6 +337,10 @@ where
         hashes: Vec<B256>,
     ) -> RpcResult<String> {
         pages::validate_hashes(&hashes)?;
+        // `with_block_state` reports an unknown block as an internal error.
+        if !self.provider.is_known(block_hash).map_err(EthApiError::from)? {
+            return Err(EthApiError::HeaderNotFound(block_hash.into()).into());
+        }
         self.with_block_state(block_hash, move |provider| {
             pages::codes(&hashes, |hash| {
                 Ok(provider.bytecode_by_hash(hash)?.map(|code| code.original_bytes()))

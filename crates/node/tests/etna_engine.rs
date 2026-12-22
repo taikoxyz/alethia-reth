@@ -581,11 +581,16 @@ fn witness_pages_reconstruct_the_canonical_debug_witness() -> eyre::Result<()> {
 
         // Missing code must not appear as an empty program or a truncated successful response.
         let missing = [manifest.hashes[0], B256::ZERO];
-        assert!(
-            http.request::<String, _>("debug_executionWitnessCodesV1", rpc_params![hash, missing])
-                .await
-                .is_err()
-        );
+        let unknown = B256::repeat_byte(0xee);
+        for (method, params, code) in [
+            ("debug_executionWitnessCodesV1", rpc_params![hash, missing], -32002),
+            ("debug_executionWitnessCodesV1", rpc_params![unknown, [B256::ZERO]], -32001),
+            ("debug_executionWitnessManifestV1", rpc_params![unknown], -32001),
+        ] {
+            let error = http.request::<String, _>(method, params).await.unwrap_err();
+            let jsonrpsee::core::client::Error::Call(error) = error else { panic!("{error}") };
+            assert_eq!(error.code(), code, "{method}: {error}");
+        }
         Ok(())
     })
 }

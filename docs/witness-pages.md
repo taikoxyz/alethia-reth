@@ -48,7 +48,17 @@ to the binary size. The RPC server's response limit also applies.
 3. Advance by the number of codes **returned**. Repeat until every hash has a
    verified preimage. Reconstruct the code list in manifest order.
 
-Unknown blocks, unavailable state, missing code and invalid page requests
-return RPC errors. Never replace a missing preimage with empty code. On a
-temporary failure, retry with the same block hash and the outstanding hashes.
-If the target block changes, get a new manifest.
+Never replace a missing preimage with empty code. The methods use
+these JSON-RPC error codes:
+
+| Code | Cause |
+| --- | --- |
+| `-32001` | The block is unknown |
+| `-32002` | The node has no code for a requested hash |
+| `-32008` | The manifest or a single code exceeds its size limit. A retry cannot succeed |
+| `-32601` | The node does not serve paged witnesses |
+| `-32602` | The parameters are invalid, such as an empty or duplicate hash list |
+
+Other codes report node failures, such as unavailable state. On a temporary
+failure, retry with the same block hash and the outstanding hashes. If the
+target block changes, get a new manifest.

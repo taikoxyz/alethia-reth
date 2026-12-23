@@ -26,7 +26,13 @@ then decode exactly one RLP list with these fields in order.
 
 The manifest corresponds to `debug_executionWitnessByBlockHash(blockHash, "canonical")`.
 Check the block and parent against the expected header. Preserve header order.
-State and key order can vary across replays. The binary manifest limit is 32 MiB.
+State and key order can vary across replays.
+
+Only the RPC server's response limit bounds the manifest size. The operator
+sets it in MiB with `--rpc.max-response-size`. Base64 makes the response a
+third larger than the binary manifest, so the default of 160 MiB carries about
+120 MiB of RLP. A larger manifest fails with `-32008` until the operator raises
+the flag. Set your client's own response limit to match.
 
 ## Fetch missing code
 
@@ -55,7 +61,7 @@ these JSON-RPC error codes:
 | --- | --- |
 | `-32001` | The block is unknown |
 | `-32002` | The node has no code for a requested hash |
-| `-32008` | The manifest or a single code exceeds its size limit. A retry cannot succeed |
+| `-32008` | The response exceeds the RPC server's limit, or a single code exceeds the 4 MiB page. A retry cannot succeed unless the operator raises `--rpc.max-response-size`. The page limit is fixed |
 | `-32601` | The node does not serve paged witnesses |
 | `-32602` | The parameters are invalid, such as an empty or duplicate hash list |
 

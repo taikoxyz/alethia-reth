@@ -9,8 +9,6 @@ use jsonrpsee_types::{ErrorObject, error::OVERSIZED_RESPONSE_CODE};
 use reth_rpc_eth_types::EthApiError;
 use std::collections::BTreeSet;
 
-/// Maximum binary manifest size in bytes, before the JSON transport's base64 expansion.
-const MAX_MANIFEST_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum binary code page size in bytes, including RLP framing.
 const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Limit reads independently of the byte budget, including for very small contracts.
@@ -41,11 +39,8 @@ struct Manifest {
 }
 
 /// Replaces the canonical code list with references while preserving every other witness field.
-pub(super) fn manifest(
-    block_hash: B256,
-    parent_hash: B256,
-    witness: ExecutionWitness,
-) -> Result<String, EthApiError> {
+/// Only the RPC server's response limit bounds the size, so the operator controls it.
+pub(super) fn manifest(block_hash: B256, parent_hash: B256, witness: ExecutionWitness) -> String {
     let ExecutionWitness { headers, state, keys, codes } = witness;
     let manifest = Manifest {
         block_hash,
@@ -55,10 +50,7 @@ pub(super) fn manifest(
         keys,
         code_hashes: codes.into_iter().map(keccak256).collect(),
     };
-    if manifest.length() > MAX_MANIFEST_BYTES {
-        return Err(oversized("witness manifest exceeds 32 MiB"));
-    }
-    Ok(STANDARD.encode(alloy_rlp::encode(manifest)))
+    STANDARD.encode(alloy_rlp::encode(manifest))
 }
 
 /// Reject malformed page requests before acquiring a permit or opening a state snapshot.
@@ -105,7 +97,10 @@ pub(super) fn codes(
 mod tests {
     use super::*;
     use alloy_rlp::decode_exact;
-    use jsonrpsee_types::error::INTERNAL_ERROR_CODE;
+    use jsonrpsee_core::server::{MethodResponse, ResponsePayload};
+    use jsonrpsee_types::{Id, error::INTERNAL_ERROR_CODE};
+    use reth_node_core::args::RpcServerArgs;
+    use reth_rpc_builder::config::RethRpcServerConfig;
 
     /// Returns the JSON-RPC code a client sees for a failed request.
     fn code(result: Result<String, EthApiError>) -> i32 {
@@ -122,7 +117,7 @@ mod tests {
             keys: vec![Bytes::from_static(&[0x34])],
             codes: vec![Bytes::from(vec![0x56; 24 * 1024])],
         };
-        let raw = STANDARD.decode(manifest(block, parent, witness).unwrap()).unwrap();
+        let raw = STANDARD.decode(manifest(block, parent, witness)).unwrap();
         let mut expected = vec![0xf8, 0x6b, 0xa0];
         expected.extend_from_slice(block.as_slice());
         expected.push(0xa0);
@@ -133,11 +128,19 @@ mod tests {
     }
 
     #[test]
-    fn manifest_rejects_oversized_metadata() {
-        let node = Bytes::from(vec![0x31; 1024]);
-        let witness =
-            ExecutionWitness { state: vec![node; MAX_MANIFEST_BYTES / 1024], ..Default::default() };
-        assert_eq!(code(manifest(B256::ZERO, B256::ZERO, witness)), -32008);
+    fn only_the_server_response_limit_bounds_the_manifest() {
+        const SIZE: usize = 32 * 1024 * 1024;
+        let state = vec![Bytes::from(vec![0; SIZE])];
+        let result =
+            manifest(B256::ZERO, B256::ZERO, ExecutionWitness { state, ..Default::default() });
+        // The server builds each response with this function and its configured limit.
+        let error_code = |limit| {
+            let payload = ResponsePayload::success_borrowed(&result);
+            MethodResponse::response(Id::Null, payload, limit).as_error_code()
+        };
+        let default_limit = RpcServerArgs::default().rpc_max_response_size_bytes() as usize;
+        assert_eq!(error_code(default_limit), None);
+        assert_eq!(error_code(SIZE), Some(-32008));
     }
 
     #[test]

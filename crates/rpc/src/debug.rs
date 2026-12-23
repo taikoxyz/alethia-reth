@@ -324,7 +324,7 @@ where
         self.execution_witness_for_id(
             block_hash.into(),
             ExecutionWitnessMode::Canonical,
-            pages::manifest,
+            |block, parent, witness| Ok(pages::manifest(block, parent, witness)),
         )
         .await
         .map_err(Into::into)

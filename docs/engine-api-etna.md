@@ -82,15 +82,19 @@ Etna targets carry no 1,000,000-gas anchor reserve in `blockMetadata.gasLimit` o
 the child block's: 4 seconds for every Etna block, the first included, and 2 seconds before Etna.
 The builder uses the attributes' `baseFeePerGas`; import checks the EIP-4396 value.
 
-### Precompile prices
+### Gas prices
 
 Etna replaces these Amsterdam prices:
 
+- Cold account access: 5,048 gas, up from 3,000. `BALANCE`, `EXTCODESIZE`, `EXTCODECOPY`,
+  `EXTCODEHASH`, the `CALL` family, `SELFDESTRUCT` and EIP-7702 delegation targets pay it. The
+  charges for a transaction's recipient and for contract creation do not change.
+- Access list: 6,228 gas per address, up from 4,180. Storage keys keep their price.
 - BLAKE2F (`0x09`): `2 × rounds` gas.
 - MODEXP (`0x05`): `max(500, multiplication_complexity × max(6, iterations))` gas, with the
   complexity and iteration count of [EIP-7883](https://eips.ethereum.org/EIPS/eip-7883).
 
-All other precompiles keep their Amsterdam prices. The prices apply to every call in an Etna block,
+All other operations keep their Amsterdam prices. The prices apply to every call in an Etna block,
 the block-start call included. They come from the proposal in
 [taiko-mono#22553](https://github.com/taikoxyz/taiko-mono/issues/22553), which the pinned `SPEC.md`
 does not yet include.

@@ -1286,7 +1286,7 @@ mod test {
         let caller = Address::with_last_byte(0x31);
         let probe = Address::with_last_byte(0xC0);
         // Stores the gas difference around `PUSH20 staking BALANCE POP GAS`, which is the BALANCE
-        // cost plus 7: 107 for a warm address and 3,007 for a cold one.
+        // cost plus 7: 107 for a warm address and 5,055 for a cold one.
         let mut balance_cost = vec![opcode::GAS, opcode::PUSH20];
         balance_cost.extend_from_slice(staking.as_slice());
         balance_cost.extend_from_slice(&[
@@ -1307,7 +1307,7 @@ mod test {
         );
 
         assert_eq!(state.storage(staking, U256::ZERO).expect("db read"), U256::from(1u64));
-        assert_eq!(state.storage(probe, U256::ZERO).expect("db read"), U256::from(3_007u64));
+        assert_eq!(state.storage(probe, U256::ZERO).expect("db read"), U256::from(5_055u64));
     }
 
     #[test]

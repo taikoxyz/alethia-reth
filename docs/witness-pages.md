@@ -61,10 +61,21 @@ these JSON-RPC error codes:
 | --- | --- |
 | `-32001` | The block is unknown |
 | `-32002` | The node has no code for a requested hash |
-| `-32008` | The response exceeds the RPC server's limit, or a single code exceeds the 4 MiB page. A retry cannot succeed unless the operator raises `--rpc.max-response-size`. The page limit is fixed |
+| `-32008` | The response exceeds the RPC server's limit, or a single code exceeds the 4 MiB page |
 | `-32601` | The node does not serve paged witnesses |
 | `-32602` | The parameters are invalid, such as an empty or duplicate hash list |
 
 Other codes report node failures, such as unavailable state. On a temporary
 failure, retry with the same block hash and the outstanding hashes. If the
 target block changes, get a new manifest.
+
+Repeating the same request does not clear `-32008`. The fix depends on what is
+too large:
+
+- **The manifest exceeds the server's response limit.** Ask the operator to
+  raise `--rpc.max-response-size`.
+- **A code page exceeds the server's response limit.** Request fewer hashes. If
+  a single hash still fails, ask the operator to raise the limit. Every page
+  fits a limit of 6 MiB or more.
+- **A single code exceeds the 4 MiB page.** The page limit is fixed, so raising
+  the server's limit does not help.

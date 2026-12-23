@@ -14,7 +14,7 @@ use crate::spec::TaikoSpecId;
 const ETNA_BLAKE2F_ROUND_GAS: u64 = 2;
 
 /// Fewest iterations a MODEXP call pays for on Etna.
-const ETNA_MODEXP_MIN_ITERATIONS: u64 = 4;
+const ETNA_MODEXP_MIN_ITERATIONS: u64 = 6;
 
 /// Amsterdam's precompiles at Etna's prices.
 static ETNA_PRECOMPILES: LazyLock<Precompiles> = LazyLock::new(|| {
@@ -116,7 +116,7 @@ mod tests {
     }
 
     #[test]
-    fn etna_modexp_costs_at_least_four_iterations() {
+    fn etna_modexp_costs_at_least_six_iterations() {
         /// `7^exponent % 100` with a base and a modulus of `len` bytes.
         fn modexp_input(len: usize, exponent: &[u8]) -> Vec<u8> {
             let header = [len, exponent.len(), len].map(|len| U256::from(len).to_be_bytes::<32>());
@@ -130,15 +130,15 @@ mod tests {
         }
 
         for (len, exponent, unzen, etna) in [
-            (256, &[3][..], 2_048, 8_192),
-            (256, &[15], 6_144, 8_192),
-            (256, &[16], 8_192, 8_192),
-            (256, &[32], 10_240, 10_240),
+            (256, &[3][..], 2_048, 12_288),
+            (256, &[32], 10_240, 12_288),
+            (256, &[64], 12_288, 12_288),
+            (256, &[128], 14_336, 14_336),
             (32, &[3], 500, 500),
-            (56, &[3], 500, 500),
-            (64, &[3], 500, 512),
+            (48, &[3], 500, 500),
+            (56, &[3], 500, 588),
             // An empty exponent counts as one iteration and a 33-byte one as at least 16.
-            (1_024, &[], 32_768, 131_072),
+            (1_024, &[], 32_768, 196_608),
             (256, &[0; 33], 32_768, 32_768),
         ] {
             let input = modexp_input(len, exponent);

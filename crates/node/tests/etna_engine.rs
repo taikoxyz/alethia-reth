@@ -394,6 +394,41 @@ fn devnet_etna_genesis_serves_preselection_and_pending_simulation() -> eyre::Res
     })
 }
 
+/// Etna refuses a zero beacon root, so blocks simulated on an Etna parent keep its root. Before
+/// Etna the default stays zero, also after a block that overrides it.
+#[test]
+fn simulated_blocks_inherit_the_beacon_root_from_etna_on() -> eyre::Result<()> {
+    run_live_test(async {
+        use jsonrpsee::{core::client::ClientT, rpc_params};
+        use serde_json::{Value, json};
+        let spec = fixture_chain_spec();
+        let node = launch_test_node(spec.clone()).await?;
+        let client = node.auth_server_handle().http_client();
+        let genesis = spec.genesis_hash();
+        fcu(&client, genesis, genesis, None).await?;
+        let http = node.rpc_server_handle().http_client().unwrap();
+        let root = B256::with_last_byte(0x2a);
+        let calls = json!({"blockStateCalls": [{"blockOverrides": {"beaconRoot": root}}, {}]});
+        let blocks: Vec<Value> =
+            http.request("eth_simulateV1", rpc_params![calls, "latest"]).await?;
+        assert_eq!(blocks[0]["parentBeaconBlockRoot"], json!(root));
+        assert_eq!(blocks[1]["parentBeaconBlockRoot"], json!(B256::ZERO));
+
+        let head =
+            build(&client, spec.clone(), spec.genesis_header(), fixture_attributes(100)).await?;
+        canonicalize(&client, genesis, &head).await?;
+        // The gap between the head and block 4 makes reth fill in blocks 2 and 3.
+        let calls = json!({"blockStateCalls": [{"blockOverrides": {"number": "0x4"}}]});
+        let blocks: Vec<Value> =
+            http.request("eth_simulateV1", rpc_params![calls, "latest"]).await?;
+        assert_eq!(blocks.len(), 3);
+        for block in blocks {
+            assert_eq!(block["parentBeaconBlockRoot"], json!(head.root));
+        }
+        Ok(())
+    })
+}
+
 #[test]
 fn first_etna_build_clears_empty_staking_account_with_sparse_trie_enabled() -> eyre::Result<()> {
     run_live_test(async {

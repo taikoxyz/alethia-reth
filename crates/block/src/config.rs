@@ -438,11 +438,17 @@ where
 
 #[cfg(feature = "net")]
 impl BuildPendingEnv<Header> for TaikoNextBlockEnvAttributes {
-    /// Builds a [`ConfigureEvm::NextBlockEnvCtx`] for pending block.
+    /// Builds a [`ConfigureEvm::NextBlockEnvCtx`] for a simulated or local pending block.
+    ///
+    /// Etna refuses a zero beacon root, so a simulated block without its own keeps the one of an
+    /// Etna parent. A pending block, the only one without overrides, gets none and fails before it
+    /// executes pool transactions.
     fn build_pending_env(
         parent: &SealedHeader<Header>,
         block_overrides: Option<&alloy_rpc_types_eth::BlockOverrides>,
     ) -> Self {
+        // Only Etna headers commit to a block access list.
+        let etna_root = parent.block_access_list_hash.and(parent.parent_beacon_block_root);
         Self {
             timestamp: parent.timestamp.saturating_add(12),
             suggested_fee_recipient: parent.beneficiary,
@@ -450,7 +456,8 @@ impl BuildPendingEnv<Header> for TaikoNextBlockEnvAttributes {
             gas_limit: parent.gas_limit,
             extra_data: parent.extra_data.clone(),
             base_fee_per_gas: parent.base_fee_per_gas.unwrap_or_default(),
-            parent_beacon_block_root: block_overrides.and_then(|overrides| overrides.beacon_root),
+            parent_beacon_block_root: block_overrides
+                .and_then(|overrides| overrides.beacon_root.or(etna_root)),
         }
     }
 }
@@ -558,6 +565,20 @@ mod tests {
             .expect("pending Unzen context should build");
 
         assert_eq!(ctx.parent_beacon_block_root, Some(root));
+    }
+
+    /// Without a root the block fails before it executes pool transactions. It could not be
+    /// assembled anyway, because reth's pending builder makes no block access list.
+    #[cfg(feature = "net")]
+    #[test]
+    fn local_pending_env_takes_no_beacon_root_from_an_etna_parent() {
+        let parent = SealedHeader::seal_slow(Header {
+            parent_beacon_block_root: Some(B256::repeat_byte(0x33)),
+            block_access_list_hash: Some(B256::repeat_byte(0x44)),
+            ..Header::default()
+        });
+        let attributes = TaikoNextBlockEnvAttributes::build_pending_env(&parent, None);
+        assert_eq!(attributes.parent_beacon_block_root, None);
     }
 
     #[cfg(feature = "net")]

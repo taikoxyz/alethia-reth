@@ -221,7 +221,12 @@ where
         base_fee: ctx.base_fee,
         gas_limit_per_list: ctx.gas_limit,
         max_da_bytes_per_list: BYTES_PER_BLOB as u64,
-        da_size_zlib_guard_bytes: DEFAULT_DA_ZLIB_GUARD_BYTES,
+        // Etna's byte budget keeps even the uncompressed list below the DA limit.
+        da_size_zlib_guard_bytes: if ctx.tx_bytes_budget.is_some() {
+            0
+        } else {
+            DEFAULT_DA_ZLIB_GUARD_BYTES
+        },
         max_lists: 1,
         min_tip: 0,
         locals: vec![],

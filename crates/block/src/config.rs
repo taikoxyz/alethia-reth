@@ -438,7 +438,8 @@ where
 
 #[cfg(feature = "net")]
 impl BuildPendingEnv<Header> for TaikoNextBlockEnvAttributes {
-    /// Builds a [`ConfigureEvm::NextBlockEnvCtx`] for pending block.
+    /// Builds a [`ConfigureEvm::NextBlockEnvCtx`] for a pending or simulated block. Without an
+    /// override it keeps the parent's beacon root, because Etna refuses a zero one.
     fn build_pending_env(
         parent: &SealedHeader<Header>,
         block_overrides: Option<&alloy_rpc_types_eth::BlockOverrides>,
@@ -450,7 +451,9 @@ impl BuildPendingEnv<Header> for TaikoNextBlockEnvAttributes {
             gas_limit: parent.gas_limit,
             extra_data: parent.extra_data.clone(),
             base_fee_per_gas: parent.base_fee_per_gas.unwrap_or_default(),
-            parent_beacon_block_root: block_overrides.and_then(|overrides| overrides.beacon_root),
+            parent_beacon_block_root: block_overrides
+                .and_then(|overrides| overrides.beacon_root)
+                .or(parent.parent_beacon_block_root),
         }
     }
 }

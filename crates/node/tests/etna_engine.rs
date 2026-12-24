@@ -394,6 +394,33 @@ fn devnet_etna_genesis_serves_preselection_and_pending_simulation() -> eyre::Res
     })
 }
 
+/// Etna refuses a zero beacon root, so simulated blocks keep the one of the head.
+#[test]
+fn simulated_etna_blocks_inherit_the_beacon_root() -> eyre::Result<()> {
+    run_live_test(async {
+        use jsonrpsee::{core::client::ClientT, rpc_params};
+        use serde_json::{Value, json};
+        let spec = fixture_chain_spec();
+        let node = launch_test_node(spec.clone()).await?;
+        let client = node.auth_server_handle().http_client();
+        let genesis = spec.genesis_hash();
+        fcu(&client, genesis, genesis, None).await?;
+        let head =
+            build(&client, spec.clone(), spec.genesis_header(), fixture_attributes(100)).await?;
+        canonicalize(&client, genesis, &head).await?;
+        let http = node.rpc_server_handle().http_client().unwrap();
+        // The gap between the head and block 4 makes reth fill in blocks 2 and 3.
+        let calls = json!({"blockStateCalls": [{"blockOverrides": {"number": "0x4"}}]});
+        let blocks: Vec<Value> =
+            http.request("eth_simulateV1", rpc_params![calls, "latest"]).await?;
+        assert_eq!(blocks.len(), 3);
+        for block in blocks {
+            assert_eq!(block["parentBeaconBlockRoot"], json!(head.root));
+        }
+        Ok(())
+    })
+}
+
 #[test]
 fn first_etna_build_clears_empty_staking_account_with_sparse_trie_enabled() -> eyre::Result<()> {
     run_live_test(async {

@@ -1,19 +1,22 @@
+use std::sync::LazyLock;
+
 use alloy_evm::{Database, EvmEnv, EvmFactory};
 use reth_evm::precompiles::PrecompilesMap;
 use reth_revm::{
     Context, Inspector, MainBuilder, MainContext,
     context::{
-        BlockEnv, DBErrorMarker, TxEnv,
+        BlockEnv, CfgEnv, DBErrorMarker, TxEnv,
         result::{EVMError, HaltReason},
     },
+    context_interface::cfg::{GasId, GasParams},
     inspector::NoOpInspector,
     interpreter::interpreter::EthInterpreter,
-    precompile::{PrecompileSpecId, Precompiles},
 };
 
 use crate::{
     alloy::{TaikoEvmContext, TaikoEvmWrapper},
     evm::{TaikoEvm, TaikoEvmExtraExecutionCtx},
+    precompiles::precompiles_for,
     spec::TaikoSpecId,
     zk_gas::{adapter::ZkGasInspector, operands, schedule::schedule_for},
 };
@@ -25,6 +28,29 @@ fn etna_fee_context(spec_id: TaikoSpecId) -> Option<TaikoEvmExtraExecutionCtx> {
     spec_id.is_enabled_in(TaikoSpecId::ETNA).then(|| {
         TaikoEvmExtraExecutionCtx::for_anchorless_block(u64::from(ETNA_BASEFEE_SHARING_PCTG))
     })
+}
+
+/// Gas that Etna adds to each cold account access and to each access-list address. It is flat
+/// because revm learns a code's length only after reading it. A charge by length could run out of
+/// gas after the read, which leaves the code in the witness for the price of the access alone.
+const ETNA_COLD_ACCOUNT_SURCHARGE: u64 = 2_048;
+
+/// Amsterdam's gas table with [`ETNA_COLD_ACCOUNT_SURCHARGE`].
+static ETNA_GAS_PARAMS: LazyLock<GasParams> = LazyLock::new(|| {
+    let mut params = GasParams::new_spec(TaikoSpecId::ETNA.into());
+    let surcharged = [GasId::cold_account_additional_cost(), GasId::tx_access_list_address_cost()]
+        .map(|id| (id, params.get(id) + ETNA_COLD_ACCOUNT_SURCHARGE));
+    params.override_gas(surcharged);
+    params
+});
+
+/// Installs [`ETNA_GAS_PARAMS`] on Etna. Earlier forks keep their gas table.
+fn with_etna_gas_params(cfg: CfgEnv<TaikoSpecId>) -> CfgEnv<TaikoSpecId> {
+    if cfg.spec.is_enabled_in(TaikoSpecId::ETNA) {
+        cfg.with_gas_params(ETNA_GAS_PARAMS.clone())
+    } else {
+        cfg
+    }
 }
 
 /// A factory type for creating instances of the Taiko EVM given a certain input.
@@ -59,13 +85,11 @@ impl EvmFactory for TaikoEvmFactory {
         let spec_id = input.cfg_env.spec;
         let schedule = schedule_for(spec_id);
         let mut evm = Context::mainnet()
-            .with_cfg(input.cfg_env)
+            .with_cfg(with_etna_gas_params(input.cfg_env))
             .with_block(input.block_env)
             .with_db(db)
             .build_mainnet_with_inspector(ZkGasInspector::new(NoOpInspector {}, None))
-            .with_precompiles(PrecompilesMap::from_static(Precompiles::new(
-                PrecompileSpecId::from_spec_id(spec_id.into()),
-            )));
+            .with_precompiles(PrecompilesMap::from_static(precompiles_for(spec_id)));
 
         operands::install(evm.instruction.instruction_table_mut(), schedule.is_some());
 
@@ -84,13 +108,11 @@ impl EvmFactory for TaikoEvmFactory {
         let spec_id = input.cfg_env.spec;
         let schedule = schedule_for(spec_id);
         let mut evm = Context::mainnet()
-            .with_cfg(input.cfg_env)
+            .with_cfg(with_etna_gas_params(input.cfg_env))
             .with_block(input.block_env)
             .with_db(db)
             .build_mainnet_with_inspector(ZkGasInspector::new(inspector, schedule))
-            .with_precompiles(PrecompilesMap::from_static(Precompiles::new(
-                PrecompileSpecId::from_spec_id(spec_id.into()),
-            )));
+            .with_precompiles(PrecompilesMap::from_static(precompiles_for(spec_id)));
 
         operands::install(evm.instruction.instruction_table_mut(), schedule.is_some());
 

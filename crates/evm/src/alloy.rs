@@ -642,6 +642,7 @@ pub fn decode_anchor_system_call_data(bytes: &Bytes) -> Option<(u64, u64)> {
 mod tests {
     use alethia_reth_primitives::etna::ETNA_BLOCK_START_CALL_GAS;
     use alloy_eips::{
+        eip2930::{AccessList, AccessListItem},
         eip2935::HISTORY_STORAGE_ADDRESS,
         eip4788::{BEACON_ROOTS_ADDRESS, BEACON_ROOTS_CODE},
     };
@@ -1089,6 +1090,96 @@ mod tests {
     }
 
     #[test]
+    fn fixed_gas_blake2f_call_needs_twice_the_gas_on_etna() {
+        use opcode::{MSTORE8, PUSH1, SSTORE, STATICCALL, STOP};
+
+        for (spec, gas, succeeds) in
+            [(TaikoSpecId::UNZEN, 100, 1), (TaikoSpecId::ETNA, 100, 0), (TaikoSpecId::ETNA, 200, 1)]
+        {
+            // Calls `0x09` for 100 rounds with `gas` and stores the success flag in slot 0.
+            let code = [
+                PUSH1, 100, PUSH1, 3, MSTORE8, PUSH1, 0, PUSH1, 0, PUSH1, 213, PUSH1, 0, PUSH1, 9,
+                PUSH1, gas, STATICCALL, PUSH1, 0, SSTORE, STOP,
+            ];
+            let sender = Address::with_last_byte(0xA1);
+            let mut db = InMemoryDB::default();
+            insert_code(&mut db, PROBE, code);
+            db.insert_account_info(
+                sender,
+                AccountInfo { balance: U256::from(10).pow(U256::from(18)), ..Default::default() },
+            );
+            let mut env = replay_env(167_001);
+            env.cfg_env = env.cfg_env.with_spec_and_mainnet_gas_params(spec);
+            let mut tx = user_tx(sender, 0);
+            tx.kind = TxKind::Call(PROBE);
+            tx.gas_limit = 200_000;
+
+            let plain = TaikoEvmFactory.create_evm(db.clone(), env.clone()).transact(tx.clone());
+            let inspected = TaikoEvmFactory
+                .create_evm_with_inspector(db, env, CountingInspector::default())
+                .transact(tx);
+            for result in [plain, inspected] {
+                let result = result.expect("the transaction must execute");
+                assert!(result.result.is_success(), "{spec:?}: {:?}", result.result);
+                assert_eq!(slot_value(&result, PROBE, 0), U256::from(succeeds), "{spec:?} {gas}");
+            }
+        }
+    }
+
+    #[test]
+    fn etna_charges_2048_more_for_a_cold_account_before_reading_its_code() {
+        let sender = Address::with_last_byte(0xA1);
+        let target = Address::with_last_byte(0xA3);
+        let code_hash = B256::repeat_byte(0xC0);
+        let mut db = InMemoryDB::default();
+        insert_code(&mut db, PROBE, [opcode::PUSH1, 0xA3, opcode::EXTCODESIZE, opcode::STOP]);
+        // Only a code read adds this hash to the cached contracts.
+        db.insert_account_info(target, AccountInfo { code_hash, code: None, ..Default::default() });
+        db.insert_account_info(
+            sender,
+            AccountInfo { balance: U256::from(10).pow(U256::from(18)), ..Default::default() },
+        );
+
+        // The call pays 15,000 gas, 203 for the opcodes with a warm target, and either
+        // 2,900 + 2,048 for a cold one or 4,180 + 2,048 to list it.
+        for (listed, price) in [(false, 20_151), (true, 21_431)] {
+            for (gas_limit, succeeds) in [(price - 1, false), (price, true)] {
+                let mut tx = user_tx(sender, 0);
+                tx.kind = TxKind::Call(PROBE);
+                tx.gas_limit = gas_limit;
+                if listed {
+                    tx.tx_type = 1;
+                    tx.chain_id = Some(167_001);
+                    tx.access_list = AccessList(vec![AccessListItem {
+                        address: target,
+                        storage_keys: Vec::new(),
+                    }]);
+                }
+
+                let mut plain = TaikoEvmFactory.create_evm(db.clone(), etna_env());
+                let mut inspected = TaikoEvmFactory.create_evm_with_inspector(
+                    db.clone(),
+                    etna_env(),
+                    CountingInspector::default(),
+                );
+                let runs = [
+                    (plain.transact(tx.clone()), &plain.db_mut().cache.contracts),
+                    (inspected.transact(tx), &inspected.db_mut().cache.contracts),
+                ];
+                for (result, contracts) in runs {
+                    let result = result.expect("the transaction must execute").result;
+                    assert_eq!(result.is_success(), succeeds, "{listed} {gas_limit}: {result:?}");
+                    assert_eq!(
+                        contracts.contains_key(&code_hash),
+                        succeeds,
+                        "{listed} {gas_limit}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn unmetered_system_call_starts_with_a_transaction_access_set() {
         let beneficiary = Address::with_last_byte(0xBB);
         let accessed = [
@@ -1101,7 +1192,7 @@ mod tests {
             Address::with_last_byte(0x99),
         ];
         // For each address, stores the gas difference around `PUSH20 a BALANCE POP GAS`, which
-        // is the BALANCE cost plus 7: 107 for a warm address and 3,007 for a cold one.
+        // is the BALANCE cost plus 7: 107 for a warm address and 5,055 for a cold one.
         let mut code = Vec::new();
         for (slot, address) in (0u8..).zip(accessed) {
             code.extend_from_slice(&[opcode::GAS, opcode::PUSH20]);
@@ -1144,7 +1235,7 @@ mod tests {
         assert!(result.result.is_success(), "{:?}", result.result);
         let costs: Vec<_> =
             (0..accessed.len() as u64).map(|slot| slot_value(&result, PROBE, slot)).collect();
-        assert_eq!(costs, [107u64, 107, 107, 107, 3_007, 3_007, 3_007].map(U256::from));
+        assert_eq!(costs, [107u64, 107, 107, 107, 5_055, 5_055, 5_055].map(U256::from));
     }
 
     #[test]

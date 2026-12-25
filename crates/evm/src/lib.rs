@@ -12,6 +12,8 @@ pub mod execution;
 pub mod factory;
 /// Taiko-specific handler behavior for fee sharing and anchor processing.
 pub mod handler;
+/// Precompile sets by fork.
+mod precompiles;
 /// Taiko hardfork spec identifiers and conversions.
 pub mod spec;
 /// Fork-scoped zk gas schedules for Taiko consensus.

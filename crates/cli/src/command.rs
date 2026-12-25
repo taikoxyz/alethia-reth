@@ -126,7 +126,7 @@ impl<C: ChainSpecParser, Ext: clap::Args + fmt::Debug> TaikoNodeCommand<C, Ext> 
 }
 
 /// Applies `--devnet-etna-timestamp` to `chain`, failing startup on any chain other than Taiko
-/// devnet or an alloc-only variant of it.
+/// devnet or a variant of it that differs only in alloc and chain id.
 fn apply_devnet_etna_override<S: TaikoDevnetConfigExt>(
     chain: &mut Arc<S>,
     timestamp: Option<u64>,
@@ -135,7 +135,8 @@ fn apply_devnet_etna_override<S: TaikoDevnetConfigExt>(
     let overridden = chain.clone_with_devnet_etna_timestamp(timestamp).ok_or_else(|| {
         eyre::eyre!(
             "--devnet-etna-timestamp (ALETHIA_RETH_DEVNET_ETNA_TIMESTAMP) {timestamp} requires \
-             the canonical Taiko devnet genesis, or a variant that differs only in alloc"
+             the canonical Taiko devnet genesis, or a variant that differs only in alloc and \
+             chain id"
         )
     })?;
     *chain = Arc::new(overridden);
@@ -258,11 +259,21 @@ mod tests {
     use std::sync::Arc;
 
     use alethia_reth_node::chainspec::{
-        TAIKO_DEVNET, TAIKO_MAINNET, hardfork::TaikoHardfork, spec::TaikoExecutorSpec,
+        TAIKO_DEVNET, TAIKO_MAINNET,
+        hardfork::TaikoHardfork,
+        spec::{MissingEtnaStakingAddress, TaikoChainSpec, TaikoExecutorSpec},
     };
     use alloy_hardforks::ForkCondition;
+    use reth::chainspec::EthChainSpec;
 
     use super::{apply_devnet_etna_override, prepare_chain_spec};
+
+    /// Parses canonical devnet's genesis relabelled with `chain_id`, as `--chain <file>` does.
+    fn devnet_genesis_with_chain_id(chain_id: u64) -> Arc<TaikoChainSpec> {
+        let mut genesis = TAIKO_DEVNET.genesis().clone();
+        genesis.config.chain_id = chain_id;
+        Arc::new(TaikoChainSpec::from(genesis))
+    }
 
     #[test]
     fn devnet_etna_override_applies_only_to_the_canonical_devnet() {
@@ -283,6 +294,15 @@ mod tests {
     fn startup_refuses_etna_without_a_staking_address() {
         let mut devnet = TAIKO_DEVNET.clone();
         prepare_chain_spec(&mut devnet, 0, Some(0)).unwrap();
+        let mut custom = devnet_genesis_with_chain_id(167_100);
+        prepare_chain_spec(&mut custom, 0, Some(0)).unwrap();
+        assert!(custom.is_etna_active(0));
+        // The devnet override keeps the genesis chain id, so these ids still lack an address.
+        for chain_id in [167_000, 167_013] {
+            let mut relabelled = devnet_genesis_with_chain_id(chain_id);
+            let err = prepare_chain_spec(&mut relabelled, 0, Some(0)).unwrap_err();
+            assert_eq!(err.downcast_ref(), Some(&MissingEtnaStakingAddress { chain_id }));
+        }
         let mut mainnet = TAIKO_MAINNET.clone();
         prepare_chain_spec(&mut mainnet, 0, None).unwrap();
 

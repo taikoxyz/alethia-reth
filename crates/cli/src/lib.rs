@@ -61,9 +61,10 @@ pub struct TaikoCliExtArgs {
     )]
     pub devnet_unzen_timestamp: u64,
 
-    /// Activate Etna at this Unix timestamp on canonical devnet or an alloc-only Genesis variant.
+    /// Activate Etna at this Unix timestamp on canonical devnet or a Genesis variant of it.
     ///
-    /// All fields outside alloc must match canonical devnet. Zero activates Etna at genesis.
+    /// All fields outside alloc and chain id must match canonical devnet. Zero activates Etna at
+    /// genesis.
     #[arg(
         long,
         env = "ALETHIA_RETH_DEVNET_ETNA_TIMESTAMP",

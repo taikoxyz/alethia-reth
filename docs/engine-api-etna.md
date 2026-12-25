@@ -200,9 +200,10 @@ address, or `null` on a chain without one.
 ## Devnet flags
 
 `--devnet-etna-timestamp <TIMESTAMP>` (`ALETHIA_RETH_DEVNET_ETNA_TIMESTAMP`) schedules Etna on
-canonical Taiko devnet or a custom genesis that differs from it only in `alloc`; on any other chain
-it fails startup. `0` activates Etna at genesis. A usable Etna devnet needs an `alloc` that
-predeploys EIP-2935, EIP-4788, an L2 `SignalService` with `usesBeaconRoots = true` and the
-`EtnaStaking` proxy, and works only with `0`. Offline commands such as `stage run` and `re-execute`
-do not apply the override. `--devnet-unzen-timestamp` is unchanged and applies only to canonical devnet. A nonzero value
-combined with `--devnet-etna-timestamp` fails startup.
+canonical Taiko devnet or a custom genesis that differs from it only in `alloc` and
+`config.chainId`; on any other chain it fails startup. `0` activates Etna at genesis. A usable Etna
+devnet needs an `alloc` that predeploys EIP-2935, EIP-4788, an L2 `SignalService` with
+`usesBeaconRoots = true` and the chain's `EtnaStaking` proxy, and works only with `0`. Offline
+commands such as `stage run` and `re-execute` do not apply the override. `--devnet-unzen-timestamp`
+is unchanged and applies only to canonical devnet. A nonzero value combined with
+`--devnet-etna-timestamp` fails startup.

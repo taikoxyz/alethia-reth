@@ -215,8 +215,9 @@ pub trait TaikoDevnetConfigExt {
     where
         Self: Sized;
     /// Returns a devnet spec activating Etna at `timestamp` (zero: at genesis), preserving custom
-    /// allocations. Returns `None` unless every Genesis field outside `alloc` matches canonical
-    /// devnet, or when the spec activates Unzen other than canonical devnet does.
+    /// allocations and chain id. Returns `None` unless every Genesis field outside `alloc` and
+    /// `config.chainId` matches canonical devnet, or when the spec activates Unzen other than
+    /// canonical devnet does.
     fn clone_with_devnet_etna_timestamp(&self, timestamp: u64) -> Option<Self>
     where
         Self: Sized;
@@ -265,7 +266,7 @@ impl TaikoDevnetConfigExt for TaikoChainSpec {
         Some(cloned)
     }
     /// Rebuilds the spec from canonical devnet's fork table plus Etna at `timestamp`, keeping the
-    /// custom `alloc`.
+    /// custom `alloc` and chain id.
     fn clone_with_devnet_etna_timestamp(&self, timestamp: u64) -> Option<Self>
     where
         Self: Sized,
@@ -280,6 +281,7 @@ impl TaikoDevnetConfigExt for TaikoChainSpec {
         let genesis = self.genesis().clone();
         let mut comparable_genesis = genesis.clone();
         comparable_genesis.alloc = TAIKO_DEVNET.genesis().alloc.clone();
+        comparable_genesis.config.chain_id = TAIKO_DEVNET.genesis().config.chain_id;
         if comparable_genesis != *TAIKO_DEVNET.genesis() {
             return None;
         }
@@ -492,9 +494,10 @@ mod test {
         );
     }
 
-    fn alloc_only_devnet_genesis() -> Genesis {
+    fn custom_devnet_genesis() -> Genesis {
         let mut genesis: Genesis =
             serde_json::from_str(include_str!("genesis/devnet.json")).unwrap();
+        genesis.config.chain_id = 167_100;
         let system_contracts: Genesis =
             serde_json::from_str(include_str!("../../node/tests/fixtures/etna-genesis.json"))
                 .unwrap();
@@ -518,8 +521,8 @@ mod test {
     }
 
     #[test]
-    fn alloc_only_devnet_override_rebuilds_the_parsed_genesis_header() {
-        let genesis = alloc_only_devnet_genesis();
+    fn custom_devnet_override_rebuilds_the_parsed_genesis_header() {
+        let genesis = custom_devnet_genesis();
         let parsed = TaikoChainSpec::from(genesis.clone());
         // The JSON parser cached a pre-Cancun/Prague header. Replacing forks cannot fix it.
         assert_eq!(parsed.genesis_header().parent_beacon_block_root, None);
@@ -529,8 +532,13 @@ mod test {
         for timestamp in [0, 100] {
             let overridden = parsed
                 .clone_with_devnet_etna_timestamp(timestamp)
-                .expect("alloc-only devnet JSON must accept the explicit override");
+                .expect("custom devnet JSON must accept the explicit override");
             assert_eq!(overridden.genesis(), &genesis);
+            assert_eq!(overridden.chain().id(), 167_100);
+            assert_eq!(
+                overridden.etna_staking_address(),
+                Some(alloy_primitives::address!("1671000000000000000000000000000000010003"))
+            );
             let expected_header = Header {
                 state_root: parsed.genesis_header().state_root,
                 ..TAIKO_DEVNET.genesis_header().clone()
@@ -548,10 +556,9 @@ mod test {
     }
 
     #[test]
-    fn devnet_override_rejects_non_alloc_genesis_changes() {
+    fn devnet_override_rejects_genesis_changes_outside_alloc_and_chain_id() {
         type Change = (&'static str, fn(&mut Genesis));
         let changes: &[Change] = &[
-            ("chainId", |g| g.config.chain_id += 1),
             ("extra field addition", |g| {
                 g.config.extra_fields.insert("etnaTime".into(), 0.into());
             }),
@@ -561,7 +568,7 @@ mod test {
             ("extraData", |g| g.extra_data = alloy_primitives::bytes!("01")),
         ];
         for (name, change) in changes {
-            let mut genesis = alloc_only_devnet_genesis();
+            let mut genesis = custom_devnet_genesis();
             change(&mut genesis);
             assert!(
                 TaikoChainSpec::from(genesis).clone_with_devnet_etna_timestamp(0).is_none(),

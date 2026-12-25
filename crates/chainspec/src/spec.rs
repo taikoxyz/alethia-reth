@@ -556,7 +556,7 @@ mod test {
     }
 
     #[test]
-    fn devnet_override_rejects_non_alloc_genesis_changes() {
+    fn devnet_override_rejects_genesis_changes_outside_alloc_and_chain_id() {
         type Change = (&'static str, fn(&mut Genesis));
         let changes: &[Change] = &[
             ("extra field addition", |g| {

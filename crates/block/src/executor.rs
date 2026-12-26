@@ -1,9 +1,9 @@
 //! Taiko block executor integrating anchor pre-execution and tx filtering.
 use alethia_reth_chainspec::spec::TaikoChainSpec;
 use alethia_reth_evm::evm::{TaikoEvm, TaikoEvmTypes};
-use alloy_consensus::{Transaction, TxReceipt};
 #[cfg(feature = "prover")]
-use alloy_consensus::{Typed2718, transaction::Recovered};
+use alloy_consensus::transaction::Recovered;
+use alloy_consensus::{Transaction, TxReceipt};
 use alloy_eips::{
     Encodable2718,
     eip2935::HISTORY_STORAGE_ADDRESS,
@@ -364,16 +364,8 @@ impl<Spec: TaikoExecutorSpec + EthChainSpec> TaikoBlockExecutor<'_, Spec> {
         let mut committed_transactions = Vec::new();
         for (idx, tx) in transactions.into_iter().enumerate() {
             let is_anchor_transaction = requires_legacy_anchor && idx == 0;
-            if !requires_legacy_anchor && tx.inner().is_eip4844() {
-                continue;
-            }
-            if !is_anchor_transaction && tx.signer() == Address::ZERO {
-                continue;
-            }
-
-            let committed_tx = Recovered::new_unchecked((*tx.inner()).clone(), tx.signer());
             if self.try_execute_filtered(tx, is_anchor_transaction)? {
-                committed_transactions.push(committed_tx);
+                committed_transactions.push(tx.cloned());
             }
             if self.zk_gas_exhausted {
                 break;
@@ -393,14 +385,27 @@ impl<Spec: TaikoExecutorSpec + EthChainSpec> TaikoBlockExecutor<'_, Spec> {
 /// Shares the non-anchor failure policy between candidate derivation and legacy prover execution.
 #[cfg(any(feature = "prover", not(feature = "std")))]
 impl<Spec: TaikoExecutorSpec + EthChainSpec> TaikoBlockExecutor<'_, Spec> {
-    /// Executes `tx` and returns `Ok(true)` if it committed, `Ok(false)` if it was filtered as a
-    /// recoverable non-anchor failure, or `Err` for fatal / anchor errors.
+    /// Returns whether the candidate committed. Skip disallowed types, missing signers and
+    /// recoverable errors for non-anchors. A disallowed anchor or execution failure is fatal.
     fn try_execute_filtered(
         &mut self,
         tx: impl ExecutorTx<Self>,
         is_anchor_transaction: bool,
     ) -> Result<bool, BlockExecutionError> {
-        match self.execute_transaction(tx) {
+        let (tx_env, tx) = tx.into_parts();
+        if !alethia_reth_primitives::transaction::is_allowed_tx_type(tx.tx()) {
+            if is_anchor_transaction {
+                return Err(BlockExecutionError::Validation(BlockValidationError::msg(
+                    "anchor transaction type is not allowed",
+                )));
+            }
+            return Ok(false);
+        }
+        if !is_anchor_transaction && *tx.signer() == Address::ZERO {
+            return Ok(false);
+        }
+
+        match self.execute_transaction((tx_env, tx)) {
             Ok(_) => Ok(true),
             // We don't allow the anchor transaction to be discarded even if it would otherwise be a
             // recoverable failure; this should never happen in practice.
@@ -805,13 +810,7 @@ impl<Spec: TaikoExecutorSpec + EthChainSpec> TaikoBlockExecutor<'_, Spec> {
         }
 
         for (idx, tx) in transactions.into_iter().enumerate() {
-            let is_anchor_transaction = idx == 0;
-            let (tx_env, tx) = tx.into_parts();
-            // Check transaction signature at first, if invalid, skip it directly.
-            if !is_anchor_transaction && *tx.signer() == Address::ZERO {
-                continue;
-            }
-            self.try_execute_filtered((tx_env, tx), is_anchor_transaction)?;
+            self.try_execute_filtered(tx, idx == 0)?;
             if self.zk_gas_exhausted {
                 break;
             }

@@ -17,7 +17,10 @@ use alloy_consensus::{BlockHeader, transaction::Recovered};
 use alloy_eips::{BlockId, BlockNumberOrTag};
 use alloy_primitives::{Address, B256, Bytes};
 use alloy_rpc_types_debug::ExecutionWitness;
-use evm2::evm::{Cache, CacheDB, Db, DynDatabase};
+use evm2::{
+    bytecode::Bytecode,
+    evm::{Cache, CacheDB, Db, DynDatabase},
+};
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 use reth_ethereum::{EthPrimitives, TransactionSigned};
 use reth_ethereum_primitives::Block;
@@ -382,8 +385,9 @@ fn replay_for_witness<'tx, DB: DynDatabase>(
             continue;
         }
 
+        let mut delegations = Vec::new();
         let result = executor.execute_transaction_with_commit_condition(tx, |_, changes| {
-            record_created_contracts(&mut created, changes);
+            record_witness_changes(changes, &mut created, &mut delegations);
             CommitChanges::Yes
         });
         if let Err(err) = result {
@@ -393,6 +397,17 @@ fn replay_for_witness<'tx, DB: DynDatabase>(
             if is_zk_gas_limit_exceeded(&err) {
                 break;
             }
+            continue;
+        }
+
+        // Keep block-local delegations inline on their authorities. A cache hit would hide a
+        // parent code read for another authority that delegates to the same target.
+        let cache = &mut executor.evm_mut().overlay_db_mut().cache;
+        for (authority, code) in delegations {
+            if let Some(Some(info)) = cache.accounts.get_mut(&authority) {
+                cache.contracts.remove(&info.code_hash);
+                info.code = Some(code);
+            }
         }
     }
 
@@ -401,12 +416,27 @@ fn replay_for_witness<'tx, DB: DynDatabase>(
     Ok(output.state)
 }
 
-/// Mirrors revm's cache for contracts created in this block. Later transactions read
-/// their slots from the EVM overlay, so those reads never reach the parent database.
-/// The final bundle supplies constructor writes and takes precedence over cached reads.
-fn record_created_contracts(created: &mut Cache, changes: evm2::TxStateChanges<'_>) {
+/// Records contract code and slot reads served by the overlay, plus delegations to
+/// restore after commit. The final bundle supplies constructor writes.
+fn record_witness_changes(
+    changes: evm2::TxStateChanges<'_>,
+    created: &mut Cache,
+    delegations: &mut Vec<(Address, Bytecode)>,
+) {
     for account in changes.account_changes() {
-        if account.created {
+        // evm2 strips inline code even on a nonce or balance change. In that case
+        // `account.code` is empty because the code hash stayed the same.
+        if let Some(code) = account.current.and_then(|info| info.code.as_ref()) &&
+            code.is_eip7702() &&
+            account.is_info_changed()
+        {
+            delegations.push((account.address, code.clone()));
+        }
+
+        if account.selfdestructed && account.current.is_none() {
+            // The deployed code is still part of the witness, but its slots are gone.
+            created.storage.remove(&account.address);
+        } else if account.created {
             created.storage.entry(account.address).or_default();
             if let Some((hash, code)) = account.code {
                 created.contracts.insert(hash, code.clone());

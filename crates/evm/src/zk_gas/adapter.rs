@@ -85,7 +85,40 @@ impl<I> ZkGasInspector<I> {
     }
 }
 
+impl<I: Inspector<TaikoEvmTypes>> ZkGasInspector<I> {
+    /// Restores gas before the inspector sees the halt. Finishing the step here lets ordinary
+    /// steps avoid saving state across the recovery call.
+    #[cold]
+    fn finish_halted_step(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, TaikoEvmTypes>,
+        stop: InstrStop,
+    ) {
+        if let Some(step) = &self.pending {
+            step.operands.restore_halt_gas(interp, step.opcode, step.gas_before, stop);
+        }
+        self.finish_step(interp);
+    }
+
+    /// Clears the pending step, forwards the callback, and charges the step if it was pending.
+    #[inline(always)]
+    fn finish_step(&mut self, interp: &mut Interpreter<'_, '_, TaikoEvmTypes>) {
+        let step = self.pending.take();
+        self.inner.step_end(interp);
+        let Some(step) = step else {
+            return;
+        };
+        let gas_after = interp.gas().remaining();
+        if let Some(meter) = interp.host().ext_mut().meter.as_mut() &&
+            step.charge(meter, gas_after, false).is_err()
+        {
+            abort(interp);
+        }
+    }
+}
+
 /// Raises an execution error that cannot be caught by a parent CALL.
+#[cold]
 fn abort(interp: &mut Interpreter<'_, '_, TaikoEvmTypes>) {
     let stop = interp.fail(ExecutionError::Fatal(AnyError::new(ZkGasLimitExceeded)));
     interp.set_stop(stop);
@@ -118,22 +151,13 @@ impl<I: Inspector<TaikoEvmTypes>> Inspector<TaikoEvmTypes> for ZkGasInspector<I>
 
     /// Charges the completed step unless a dispatch hook already charged it.
     fn step_end(&mut self, interp: &mut Interpreter<'_, '_, TaikoEvmTypes>) {
-        let Some(step) = self.pending.take() else {
-            self.inner.step_end(interp);
-            return;
-        };
         if let Err(stop) = interp.result() &&
             stop.is_out_of_gas() &&
             stop != InstrStop::OutOfGas
         {
-            step.operands.restore_halt_gas(interp, step.opcode, step.gas_before, stop);
-        }
-        self.inner.step_end(interp);
-        let gas_after = interp.gas().remaining();
-        if let Some(meter) = interp.host().ext_mut().meter.as_mut() &&
-            step.charge(meter, gas_after, false).is_err()
-        {
-            abort(interp);
+            self.finish_halted_step(interp, stop);
+        } else {
+            self.finish_step(interp);
         }
     }
 

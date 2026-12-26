@@ -1,5 +1,7 @@
 //! Unzen instruction ordering and charges on exceptional halts.
 
+use core::num::NonZeroU8;
+
 use evm2::{
     OpcodeConfig,
     interpreter::{
@@ -50,6 +52,26 @@ fn unzen_create2(cx: _) -> Result {
     create_with(stack, cx.gas, cx.state, true, |_, _, _| Ok(()), |_, _, _, _| Ok(()))
 }
 
+/// Zero-based stack depth of the byte count used to recover gas after a halt.
+/// None of these counts occupies the top stack slot, so zero can represent a missing depth.
+const LENGTH_DEPTH: [Option<NonZeroU8>; 256] = {
+    let mut depths = [None; 256];
+    depths[op::KECCAK256 as usize] = NonZeroU8::new(1);
+    depths[op::LOG0 as usize] = NonZeroU8::new(1);
+    depths[op::LOG1 as usize] = NonZeroU8::new(1);
+    depths[op::LOG2 as usize] = NonZeroU8::new(1);
+    depths[op::LOG3 as usize] = NonZeroU8::new(1);
+    depths[op::LOG4 as usize] = NonZeroU8::new(1);
+    depths[op::CALLDATACOPY as usize] = NonZeroU8::new(2);
+    depths[op::CODECOPY as usize] = NonZeroU8::new(2);
+    depths[op::MCOPY as usize] = NonZeroU8::new(2);
+    depths[op::RETURNDATACOPY as usize] = NonZeroU8::new(2);
+    depths[op::CREATE as usize] = NonZeroU8::new(2);
+    depths[op::CREATE2 as usize] = NonZeroU8::new(2);
+    depths[op::EXTCODECOPY as usize] = NonZeroU8::new(3);
+    depths
+};
+
 /// Inputs needed if evm2 clears the remaining gas before the step-end hook.
 #[derive(Default)]
 pub(super) struct StepOperands {
@@ -61,25 +83,20 @@ pub(super) struct StepOperands {
 
 impl StepOperands {
     /// Saves length before it is popped and the memory baseline before either CALL range can grow.
-    #[inline]
+    #[inline(always)]
     pub(super) fn capture(interp: &Interpreter<'_, '_, TaikoEvmTypes>) -> Self {
-        let len = match interp.opcode() {
-            op::KECCAK256 | op::LOG0..=op::LOG4 => interp.stack().peek(1),
-            op::CALLDATACOPY | op::CODECOPY | op::MCOPY => interp.stack().peek(2),
-            // The return buffer and initcode limits are checked before charging for bytes.
-            op::RETURNDATACOPY => {
-                interp.stack().peek(2).filter(|len| *len <= interp.return_data().len())
-            }
-            op::CREATE | op::CREATE2 => {
-                interp.stack().peek(2).filter(|len| *len <= interp.version().max_initcode_size)
-            }
-            op::EXTCODECOPY => interp.stack().peek(3),
-            _ => None,
+        let opcode = interp.opcode();
+        let memory_cost = interp.gas().memory().expansion_cost;
+        let Some(depth) = LENGTH_DEPTH[usize::from(opcode)] else {
+            return Self { len: None, memory_cost };
         };
-        Self {
-            len: len.and_then(|word| u64::try_from(word).ok()),
-            memory_cost: interp.gas().memory().expansion_cost,
-        }
+        // The return buffer and initcode limits are checked before charging for bytes.
+        let len = interp.stack().peek(usize::from(depth.get())).filter(|len| match opcode {
+            op::RETURNDATACOPY => *len <= interp.return_data().len(),
+            op::CREATE | op::CREATE2 => *len <= interp.version().max_initcode_size,
+            _ => true,
+        });
+        Self { len: len.and_then(|word| u64::try_from(word).ok()), memory_cost }
     }
 
     /// Recovers the gas visible to the Unzen meter before frame settlement.

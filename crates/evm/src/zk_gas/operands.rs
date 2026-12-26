@@ -5,7 +5,7 @@ use core::num::NonZeroU8;
 use evm2::{
     OpcodeConfig,
     interpreter::{
-        Host, InstrStop, Interpreter,
+        Host, InstrStop, Interpreter, Word,
         gas::{BASE, VERYLOW},
         instructions::create_with,
         op,
@@ -17,14 +17,38 @@ use evm2_macros::instruction;
 
 use crate::evm::TaikoEvmTypes;
 
-/// Preserves Osaka's inactive instruction costs and CREATE2 validation order on Unzen only.
+/// Installs the Unzen overrides without changing the base Osaka table.
 pub(crate) const fn install(config: &mut OpcodeConfig<TaikoEvmTypes>) {
+    if cfg!(all(target_os = "zkvm", target_arch = "riscv32")) {
+        config.set_instruction::<guest_blockhash>(op::BLOCKHASH, config.static_gas(op::BLOCKHASH));
+    }
     // The reference table takes the static charge even though these instructions are inactive.
     config.set_instruction::<inactive>(op::SLOTNUM, BASE as u16);
     config.set_instruction::<inactive>(op::DUPN, VERYLOW as u16);
     config.set_instruction::<inactive>(op::SWAPN, VERYLOW as u16);
     config.set_instruction::<inactive>(op::EXCHANGE, VERYLOW as u16);
     config.set_instruction::<unzen_create2>(op::CREATE2, config.static_gas(op::CREATE2));
+}
+
+/// The RISC Zero witness already indexes the verified ancestors by number. Avoid building
+/// a second, ordered cache. An explicitly populated overlay still takes precedence.
+#[instruction(EvmTypes = TaikoEvmTypes)]
+fn guest_blockhash(cx: _, [number]: [Word]) -> Result<out> {
+    let host = cx.state.host();
+    let hash = if let Some(distance) = host.block_env().number.checked_sub(*number) &&
+        distance != 0 &&
+        distance <= evm2::constants::BLOCK_HASH_HISTORY
+    {
+        let result = if host.overlay_db().cache.block_hashes.is_empty() {
+            host.database_mut().get_block_hash(number)
+        } else {
+            host.block_hash(number)
+        };
+        result.map_err(|err| cx.state.fail(err))?.into()
+    } else {
+        Word::ZERO
+    };
+    out.write(hash);
 }
 
 /// Rejects the inactive instructions after charging their static cost.
@@ -84,11 +108,12 @@ pub(super) struct StepOperands {
 impl StepOperands {
     /// Saves length before it is popped and the memory baseline before either CALL range can grow.
     #[inline(always)]
-    pub(super) fn capture(interp: &Interpreter<'_, '_, TaikoEvmTypes>) -> Self {
+    pub(super) fn capture(&mut self, interp: &Interpreter<'_, '_, TaikoEvmTypes>) {
         let opcode = interp.opcode();
-        let memory_cost = interp.gas().memory().expansion_cost;
+        self.memory_cost = interp.gas().memory().expansion_cost;
         let Some(depth) = LENGTH_DEPTH[usize::from(opcode)] else {
-            return Self { len: None, memory_cost };
+            self.len = None;
+            return;
         };
         // The return buffer and initcode limits are checked before charging for bytes.
         let len = interp.stack().peek(usize::from(depth.get())).filter(|len| match opcode {
@@ -96,7 +121,7 @@ impl StepOperands {
             op::CREATE | op::CREATE2 => *len <= interp.version().max_initcode_size,
             _ => true,
         });
-        Self { len: len.and_then(|word| u64::try_from(word).ok()), memory_cost }
+        self.len = len.and_then(|word| u64::try_from(word).ok());
     }
 
     /// Recovers the gas visible to the Unzen meter before frame settlement.
@@ -191,6 +216,72 @@ mod tests {
         };
         let result = evm.execute_message(&mut message).unwrap();
         (result.stop, evm.meter().unwrap().tx_zk_gas_used())
+    }
+
+    #[test]
+    fn guest_blockhash_matches_osaka_at_window_edges_and_respects_overrides() {
+        use alloy_primitives::B256;
+        use evm2::{EvmConfig, ExecutionConfig, SpecId};
+        use reth_evm_ethereum::EvmFactory;
+
+        struct Guest;
+        impl EvmConfig<TaikoEvmTypes> for Guest {
+            const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
+            const OPCODE_CONFIG: &'static OpcodeConfig<TaikoEvmTypes> = &{
+                let mut config = OpcodeConfig::base::<Self>();
+                config.set_instruction::<guest_blockhash>(
+                    op::BLOCKHASH,
+                    config.static_gas(op::BLOCKHASH),
+                );
+                config
+            };
+        }
+
+        let run = |guest: bool, number: Word, override_hash: bool| {
+            let spec = TaikoSpecId::UNZEN;
+            let mut env =
+                EthEvmEnv { spec, version: Version::new(spec.into()), block: Default::default() };
+            env.block.number = Word::from(300);
+            let mut evm = TaikoEvmFactory.create_evm(InMemoryDB::default(), env);
+            if guest {
+                evm.set_execution_config(
+                    ExecutionConfig::for_config::<Guest>(),
+                    spec,
+                    TaikoEvmFactory.tx_registry(spec),
+                    TaikoEvmFactory.precompiles(spec),
+                );
+            }
+            if override_hash {
+                evm.overlay_db_mut().insert_block_hash(&number, &B256::repeat_byte(42));
+            }
+            let mut code = vec![op::PUSH32];
+            code.extend(number.to_be_bytes::<32>());
+            code.extend([
+                op::BLOCKHASH,
+                op::PUSH0,
+                op::MSTORE,
+                op::PUSH1,
+                32,
+                op::PUSH0,
+                op::RETURN,
+            ]);
+            let mut msg = MessageExt {
+                code: Bytecode::new_legacy(code.into()),
+                gas_limit: 100_000,
+                ..Default::default()
+            };
+            let result = evm.execute_message(&mut msg).unwrap();
+            if guest && !override_hash {
+                assert!(evm.overlay_db().cache.block_hashes.is_empty());
+            }
+            assert_eq!(result.stop, InstrStop::Return);
+            (result.output, result.gas.remaining(), evm.meter().unwrap().tx_zk_gas_used())
+        };
+        for number in [43, 44, 299, 300, 301].map(Word::from).into_iter().chain([Word::MAX]) {
+            for override_hash in [false, true] {
+                assert_eq!(run(true, number, override_hash), run(false, number, override_hash));
+            }
+        }
     }
 
     #[test]

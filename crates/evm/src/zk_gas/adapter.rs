@@ -94,7 +94,10 @@ impl<I: Inspector<TaikoEvmTypes>> ZkGasInspector<I> {
         interp: &mut Interpreter<'_, '_, TaikoEvmTypes>,
         stop: InstrStop,
     ) {
-        if let Some(step) = &self.pending {
+        if stop.is_out_of_gas() &&
+            stop != InstrStop::OutOfGas &&
+            let Some(step) = &self.pending
+        {
             step.operands.restore_halt_gas(interp, step.opcode, step.gas_before, stop);
         }
         self.finish_step(interp);
@@ -132,15 +135,16 @@ impl<I: Inspector<TaikoEvmTypes>> Inspector<TaikoEvmTypes> for ZkGasInspector<I>
 
     /// Saves the instruction and its available gas before any execution or inspector changes.
     fn step(&mut self, interp: &mut Interpreter<'_, '_, TaikoEvmTypes>) {
-        self.pending = Some(PendingStep {
+        let step = self.pending.insert(PendingStep {
             opcode: interp.opcode(),
             gas_before: interp.gas().remaining(),
-            operands: StepOperands::capture(interp),
+            operands: StepOperands::default(),
             #[cfg(any(test, feature = "zk-gas-trace"))]
             depth: usize::from(interp.message().depth) + 1,
             #[cfg(any(test, feature = "zk-gas-trace"))]
             pc: interp.pc(),
         });
+        step.operands.capture(interp);
         self.inner.step(interp);
         // evm2 skips step_end if the inspector stops before dispatch. The next callback may
         // already belong to the parent frame or another top-level message.
@@ -151,10 +155,7 @@ impl<I: Inspector<TaikoEvmTypes>> Inspector<TaikoEvmTypes> for ZkGasInspector<I>
 
     /// Charges the completed step unless a dispatch hook already charged it.
     fn step_end(&mut self, interp: &mut Interpreter<'_, '_, TaikoEvmTypes>) {
-        if let Err(stop) = interp.result() &&
-            stop.is_out_of_gas() &&
-            stop != InstrStop::OutOfGas
-        {
+        if let Err(stop) = interp.result() {
             self.finish_halted_step(interp, stop);
         } else {
             self.finish_step(interp);
@@ -292,7 +293,7 @@ impl PendingStep {
         let charge = if spawned {
             meter.charge_spawn_opcode(self.opcode)
         } else {
-            meter.charge_opcode(self.opcode, self.gas_before.saturating_sub(gas_after))
+            meter.charge_step(self.opcode, self.gas_before, gas_after)
         };
         #[cfg(any(test, feature = "zk-gas-trace"))]
         if meter.is_tracing() {

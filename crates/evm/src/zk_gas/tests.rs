@@ -208,6 +208,70 @@ fn meter_rejects_block_budget_plus_one() {
 }
 
 #[test]
+fn measured_steps_match_full_width_charges_at_word_and_budget_boundaries() {
+    let word = u64::from(u32::MAX);
+    for limit in [0, UNZEN_ZK_GAS_SCHEDULE.block_limit, word, word + 1, u64::MAX] {
+        for multiplier in [0, 1, 47, u16::MAX] {
+            let mut schedule = ZkGasSchedule { block_limit: limit, ..UNZEN_ZK_GAS_SCHEDULE };
+            schedule.opcode_multipliers[0] = multiplier;
+            let mut meter = ZkGasMeter::new(&schedule);
+            for (before, after) in [
+                (1, 2),
+                (word, word - 1),
+                (word, 0),
+                (word + 1, word),
+                (word + 1, 0),
+                (0, u64::MAX),
+                (u64::MAX, 0),
+                (0, 0),
+            ] {
+                let expected = u128::from(before.saturating_sub(after)) * u128::from(multiplier);
+                let used = meter.tx_zk_gas_used();
+                let fits = expected <= u128::from(limit - used);
+                assert_eq!(meter.charge_step(0, before, after).is_ok(), fits);
+                assert_eq!(
+                    meter.tx_zk_gas_used(),
+                    if fits { used + expected as u64 } else { used }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn reservation_survives_reset_and_is_excluded_from_the_commit_trace() {
+    use super::trace::{TraceLog, TraceRecord::Event, ZkGasTraceEvent::*};
+    let schedule =
+        ZkGasSchedule { block_limit: 11, tx_intrinsic_zk_gas: 4, ..UNZEN_ZK_GAS_SCHEDULE };
+    let mut meter = ZkGasMeter::new(&schedule);
+    let log = TraceLog::default();
+    meter.set_trace_sink(Some(Box::new(log.clone())));
+    meter.charge_tx_intrinsic().unwrap();
+    meter.reserve_block_budget(4).unwrap();
+    assert!(meter.reserve_block_budget(4).is_err());
+    assert!(meter.charge_tx_intrinsic().is_err());
+    assert_eq!(meter.tx_zk_gas_used(), 4);
+    meter.reset_transaction();
+    assert_eq!(meter.block_zk_gas_used(), 4);
+    assert_eq!(meter.tx_zk_gas_used(), 0);
+    meter.charge_tx_intrinsic().unwrap();
+    meter.reserve_block_budget(3).unwrap();
+    meter.commit_transaction().unwrap();
+    assert_eq!(meter.block_zk_gas_used(), 11);
+    assert_eq!(meter.tx_zk_gas_used(), 0);
+    assert_eq!(
+        log.take(),
+        [
+            Event(TxIntrinsic { zk_charge: 4, ok: true }),
+            Event(TxIntrinsic { zk_charge: 4, ok: false }),
+            Event(TxReset),
+            Event(TxIntrinsic { zk_charge: 4, ok: true }),
+            Event(TxCommit { tx_zk: 4 }),
+        ]
+    );
+}
+
+#[test]
 fn meter_commit_would_exceed_agrees_with_commit_transaction_at_boundaries() {
     let schedule = schedule_for(TaikoSpecId::UNZEN).expect("Unzen schedule");
 

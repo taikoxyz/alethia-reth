@@ -10,7 +10,7 @@ use crate::model::StoredL1Origin;
 const STORED_L1_ORIGIN_COMPACT_LEN: usize = 32 + 32 + 32 + 32 + 8 + 1 + 65;
 
 impl Compact for StoredL1Origin {
-    /// Takes a buffer which can be written to. *Ideally*, it returns the length written to.
+    /// Appends a fixed-width origin row and returns the number of bytes written.
     fn to_compact<B>(&self, buf: &mut B) -> usize
     where
         B: BufMut + AsMut<[u8]>,
@@ -28,12 +28,11 @@ impl Compact for StoredL1Origin {
         len - buf.remaining_mut()
     }
 
-    /// Takes a buffer which can be read from. Returns the object and `buf` with its internal cursor
-    /// advanced (eg.`.advance(len)`).
+    /// Decodes one origin row and returns all bytes following it.
     ///
-    /// `len` can either be the `buf` remaining length, or the length of the compacted type.
+    /// # Panics
     ///
-    /// It will panic, if `len` is smaller than `buf.len()`.
+    /// Panics if `len` exceeds the buffer length or cannot hold a complete row.
     fn from_compact(buf: &[u8], len: usize) -> (Self, &[u8]) {
         let mut cursor = std::io::Cursor::new(&buf[..len]);
 
@@ -77,6 +76,7 @@ impl Compact for StoredL1Origin {
 }
 
 impl reth_db_api::table::Compress for StoredL1Origin {
+    /// Owned bytes of a single fixed-width MDBX origin record.
     type Compressed = Vec<u8>;
 
     /// Compresses data to a given buffer.
@@ -86,11 +86,8 @@ impl reth_db_api::table::Compress for StoredL1Origin {
 }
 
 impl reth_db_api::table::Decompress for StoredL1Origin {
-    /// Decompresses owned data coming from the database.
+    /// Rejects truncated or oversized database rows before decoding any fields.
     fn decompress(value: &[u8]) -> Result<Self, DecompressError> {
-        // `from_compact` reads a fixed-size layout with panicking cursor reads and returns any
-        // trailing bytes separately, so reject every non-exact row here instead of panicking or
-        // silently ignoring corruption.
         if value.len() != STORED_L1_ORIGIN_COMPACT_LEN {
             return Err(DecompressError::new(std::io::Error::other(format!(
                 "StoredL1Origin row has invalid length: got {} bytes, expected \
@@ -112,10 +109,10 @@ mod test {
     #[test]
     fn test_stored_l1_origin_compact() {
         let stored = StoredL1Origin {
-            block_id: U256::random(),
-            l2_block_hash: B256::random(),
-            l1_block_height: U256::random(),
-            l1_block_hash: B256::random(),
+            block_id: U256::from(42),
+            l2_block_hash: B256::repeat_byte(0xac),
+            l1_block_height: U256::from(112),
+            l1_block_hash: B256::repeat_byte(0xbe),
             build_payload_args_id: [1u8; 8],
             is_forced_inclusion: true,
             signature: [1u8; 65],
@@ -133,10 +130,10 @@ mod test {
     #[test]
     fn test_decompress_truncated_row_returns_error() {
         let stored = StoredL1Origin {
-            block_id: U256::random(),
-            l2_block_hash: B256::random(),
-            l1_block_height: U256::random(),
-            l1_block_hash: B256::random(),
+            block_id: U256::from(42),
+            l2_block_hash: B256::repeat_byte(0xac),
+            l1_block_height: U256::from(112),
+            l1_block_hash: B256::repeat_byte(0xbe),
             build_payload_args_id: [1u8; 8],
             is_forced_inclusion: true,
             signature: [1u8; 65],
@@ -157,10 +154,10 @@ mod test {
     #[test]
     fn test_decompress_oversized_row_returns_error() {
         let stored = StoredL1Origin {
-            block_id: U256::random(),
-            l2_block_hash: B256::random(),
-            l1_block_height: U256::random(),
-            l1_block_hash: B256::random(),
+            block_id: U256::from(42),
+            l2_block_hash: B256::repeat_byte(0xac),
+            l1_block_height: U256::from(112),
+            l1_block_hash: B256::repeat_byte(0xbe),
             build_payload_args_id: [1u8; 8],
             is_forced_inclusion: true,
             signature: [1u8; 65],
@@ -176,10 +173,10 @@ mod test {
     #[test]
     fn test_stored_l1_origin_compress_decompress() {
         let stored = StoredL1Origin {
-            block_id: U256::random(),
-            l2_block_hash: B256::random(),
-            l1_block_height: U256::random(),
-            l1_block_hash: B256::random(),
+            block_id: U256::from(42),
+            l2_block_hash: B256::repeat_byte(0xac),
+            l1_block_height: U256::from(112),
+            l1_block_hash: B256::repeat_byte(0xbe),
             build_payload_args_id: [1u8; 8],
             is_forced_inclusion: true,
             signature: [1u8; 65],

@@ -7,7 +7,7 @@
 //! (`get_proof_window`).
 
 use alloy_eips::{BlockNumHash, NumHash, eip1898::BlockWithParent};
-use reth_evm::{ConfigureEvm, execute::Executor};
+use reth_evm::{ConfigureEvm, database::StateProviderDatabase, execute::Executor};
 use reth_optimism_trie::{
     BlockStateDiff, OpProofsStorage, OpProofsStorageError, OpProofsStore,
     api::{OpProofsProviderRO, OpProofsProviderRw},
@@ -18,7 +18,6 @@ use reth_provider::{
     DatabaseProviderFactory, HashedPostStateProvider, StateProvider, StateProviderFactory,
     StateReader, StateRootProvider,
 };
-use reth_revm::database::StateProviderDatabase;
 use reth_trie_common::{HashedPostStateSorted, updates::TrieUpdatesSorted};
 use std::{sync::Arc, time::Instant};
 use tracing::info;
@@ -91,7 +90,7 @@ where
         );
 
         let db = StateProviderDatabase::new((&state_provider).into_evm_state_provider());
-        let block_executor = self.evm_config.batch_executor(db);
+        let block_executor = self.evm_config.executor(db);
 
         let execution_result = block_executor.execute(&(*block).clone())?;
 

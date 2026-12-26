@@ -8,7 +8,8 @@ use reth_basic_payload_builder::{
 use reth_errors::RethError;
 use reth_ethereum::{Block, EthPrimitives};
 use reth_evm::{
-    ConfigureEvm,
+    BlockExecutor, ConfigureEvm, EvmEnv, OnStateHook,
+    database::StateProviderDatabase,
     execute::{BlockBuilder, BlockBuilderOutcome},
 };
 use reth_evm_ethereum::RethReceiptBuilder;
@@ -19,7 +20,6 @@ use reth_primitives_traits::SealedBlock;
 use reth_provider::{
     BlockReader, ChainSpecProvider, EvmStateProvider, StateProvider, StateProviderFactory,
 };
-use reth_revm::{database::StateProviderDatabase, db::State};
 use tracing::{debug, warn};
 
 use alethia_reth_block::{
@@ -279,30 +279,30 @@ where
             .map(|provider| provider as &dyn EvmStateProvider)
             .unwrap_or(&evm_state_provider),
     );
-    let mut db = State::builder()
-        .with_database(cached_reads.as_db_mut(state))
-        .with_bundle_update()
-        .with_bal_builder_if(is_etna)
-        .build();
+    let db = cached_reads.as_db_mut(state);
 
     debug!(target: "payload_builder", id=%payload_id, parent_hash=?parent_header.hash(), parent_number=parent_header.number, "building new payload");
 
     // New-mode pool selection starts from this payload's parent and block environment.
     let block_state_seed = selection_state_seed(parent_header.hash(), &env_attributes, &[]);
     let mut builder = evm_config
-        .builder_for_next_block(&mut db, &parent_header, env_attributes)
+        .builder_for_next_block(db, &parent_header, env_attributes)
         .map_err(PayloadBuilderError::other)?;
 
-    // If we have a state-root task, wire a state hook that streams per-tx state diffs. Hooks
-    // are delivered through the `State` database in reth v2.4.0.
-    if let Some(task) = state_root_handle.as_mut() {
-        reth_evm::Evm::db_mut(builder.evm_mut())
-            .set_state_hook(Some(Box::new(task.take_state_hook())));
+    if is_etna {
+        builder.executor_mut().enable_block_access_list_builder();
     }
+    // Stream committed changes, including system calls, to the sparse trie task.
+    let use_state_root_task = if let Some(task) = state_root_handle.as_mut() {
+        let mut hook = task.take_state_hook();
+        builder.set_state_hook(move |update| hook.on_state(update))
+    } else {
+        false
+    };
 
     builder.apply_pre_execution_changes().map_err(PayloadBuilderError::other)?;
 
-    let base_fee = builder.evm_mut().block.basefee;
+    let base_fee = builder.evm_env().block_base_fee();
 
     let mut total_fees = match &attributes.transactions {
         Some(transactions) => {
@@ -342,29 +342,22 @@ where
         }
     };
 
-    let outcome = if let Some(mut handle) = state_root_handle {
-        // Drop the state hook so the trie task sees the final state updates and can finalize.
-        reth_evm::Evm::db_mut(builder.evm_mut()).set_state_hook(None);
-
-        // The sparse trie computes alongside transaction execution, so this usually just waits
-        // for the last root/trie update. If that pipeline fails, fall back to synchronous state
-        // root computation inside `finish`.
+    // Finishing the executor drops its hook before the callback waits for the trie task.
+    let outcome = builder.finish_with_state_root(state_provider.as_ref(), |_| {
+        let Some(mut handle) = state_root_handle.filter(|_| use_state_root_task) else {
+            return Ok(None);
+        };
         match handle.state_root() {
             Ok(outcome) => {
                 debug!(target: "payload_builder", id=%payload_id, state_root=?outcome.state_root, "received state root from sparse trie");
-                builder.finish(
-                    state_provider.as_ref(),
-                    Some((outcome.state_root, Arc::unwrap_or_clone(outcome.trie_updates))),
-                )?
+                Ok(Some((outcome.state_root, Arc::unwrap_or_clone(outcome.trie_updates))))
             }
             Err(err) => {
                 warn!(target: "payload_builder", id=%payload_id, %err, "sparse trie failed, falling back to sync state root");
-                builder.finish(state_provider.as_ref(), None)?
+                Ok(None)
             }
         }
-    } else {
-        builder.finish(state_provider.as_ref(), None)?
-    };
+    })?;
 
     let BlockBuilderOutcome { execution_result, block, block_access_list, .. } = outcome;
     // Only pool builds check the item bound. A given list is the caller's block, and import
@@ -407,14 +400,14 @@ mod tests {
     use alloy_primitives::{Address, B256, Bytes, Log, Signature, TxKind, U256};
     use alloy_rlp::Encodable;
     use alloy_rpc_types_engine::{PayloadAttributes as EthPayloadAttributes, PayloadId};
+    use evm2::block::BlockExecutionResult;
     use reth_basic_payload_builder::PayloadConfig;
     use reth_ethereum::{Receipt, TransactionSigned};
     use reth_evm::{
-        block::BlockExecutionResult,
+        BundleState,
         execute::{BlockAssembler, BlockAssemblerInput},
     };
     use reth_primitives_traits::SealedHeader;
-    use reth_revm::db::BundleState;
     use reth_storage_api::noop::NoopProvider;
     use std::sync::Arc;
 

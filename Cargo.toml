@@ -12,45 +12,40 @@ members = [
     "crates/primitives",
     "crates/rpc",
     "crates/rpc-types",
+    "vendor/reth-optimism-trie",
 ]
 resolver = "2"
 
 [workspace.package]
 version = "1.5.1"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 license = "MIT"
 
 [workspace.dependencies]
 # alloy
 alloy-chains = { version = "0.2.33", default-features = false }
-alloy-consensus = { version = "2.5.0", default-features = false }
-alloy-eips = { version = "2.5.0", default-features = false }
-alloy-evm = { version = "0.39.0", default-features = false }
-alloy-genesis = { version = "2.5.0", default-features = false }
-alloy-hardforks = "0.4.11"
-alloy-json-rpc = { version = "2.5.0", default-features = false }
-alloy-network = { version = "2.5.0", default-features = false }
+alloy-consensus = { version = "2.7.0", default-features = false }
+alloy-eips = { version = "2.7.0", default-features = false }
+alloy-genesis = { version = "2.7.0", default-features = false }
+alloy-hardforks = "0.4.12"
+alloy-json-rpc = { version = "2.7.0", default-features = false }
 alloy-primitives = { version = "1.6.1", default-features = false, features = [
     "map-foldhash",
 ] }
 alloy-rlp = { version = "0.3.16", default-features = false, features = [
     "core-net",
 ] }
-alloy-rpc-client = { version = "2.5.0", default-features = false }
-alloy-rpc-types-debug = { version = "2.5.0", default-features = false }
-alloy-rpc-types-engine = { version = "2.5.0", default-features = false }
-alloy-rpc-types-eth = { version = "2.5.0", default-features = false }
-alloy-rpc-types-trace = { version = "2.5.0", default-features = false }
-alloy-rpc-types-txpool = { version = "2.5.0", default-features = false }
-alloy-serde = { version = "2.5.0", default-features = false }
-alloy-signer = { version = "2.5.0", default-features = false }
-alloy-signer-local = { version = "2.5.0", default-features = false }
+alloy-rpc-client = { version = "2.7.0", default-features = false }
+alloy-rpc-types-debug = { version = "2.7.0", default-features = false }
+alloy-rpc-types-engine = { version = "2.7.0", default-features = false }
+alloy-rpc-types-eth = { version = "2.7.0", default-features = false }
+alloy-serde = { version = "2.7.0", default-features = false }
+alloy-signer = { version = "2.7.0", default-features = false }
+alloy-signer-local = { version = "2.7.0", default-features = false }
 alloy-sol-types = { version = "1.6.1", default-features = false }
 
 # general utilities
-arbitrary = "1.3"
-async-trait = "0.1.92"
 auto_impl = "1"
 clap = "4"
 derive_more = { version = "2", default-features = false, features = ["full"] }
@@ -58,12 +53,13 @@ eyre = "0.6"
 futures-util = { version = "0.3", default-features = false }
 humantime = "2.3"
 
-# rpc
-jsonrpsee = "0.26.0"
-jsonrpsee-core = "0.26.0"
-jsonrpsee-http-client = "0.26.0"
-jsonrpsee-server = "0.26.0"
-jsonrpsee-types = "0.26.0"
+# RPC servers must share reth’s jsonrpsee types.
+alloy-transport = { version = "2.7.0", default-features = false }
+jsonrpsee = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+jsonrpsee-client-core = { package = "jsonrpsee-core", version = "0.26.0", features = ["client"] }
+jsonrpsee-client-macros = { package = "jsonrpsee-proc-macros", version = "0.26.0" }
+jsonrpsee-core = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+jsonrpsee-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 
 # optimism
 op-alloy-flz = { version = "0.13.1", default-features = false }
@@ -71,16 +67,10 @@ op-alloy-flz = { version = "0.13.1", default-features = false }
 # data encoding
 base64 = "0.22.1"
 flate2 = "1.1.5"
-parity-scale-codec = "3.2.1"
 
 # reth
-# Sourced from OP's fork (ethereum-optimism/reth) rather than paradigmxyz/reth so the pin matches
-# the reth-optimism-trie workspace exactly; see the note on that dependency below.
-# Default features minus `jit`: as of v2.4.x the reth umbrella crate enables its revmc JIT
-# by default, which drags the LLVM toolchain into every build. Alethia does not ship the JIT,
-# so the default set is spelled out without it. `reth-revm/portable` (a default) is applied
-# via this workspace's reth-revm dependency below.
-reth = { git = "https://github.com/ethereum-optimism/reth", package = "reth", tag = "op-v2.8.1-1", default-features = false, features = [
+# Keep the upstream defaults except the LLVM-dependent JIT.
+reth = { git = "https://github.com/paradigmxyz/reth", package = "reth", tag = "v2.12.1", default-features = false, features = [
     "jemalloc",
     "otlp",
     "otlp-logs",
@@ -89,77 +79,72 @@ reth = { git = "https://github.com/ethereum-optimism/reth", package = "reth", ta
     "asm-keccak",
     "gmp",
     "min-trace-logs",
-] }
-reth-basic-payload-builder = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-chain-state = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-chainspec = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1", default-features = false }
-reth-cli = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-cli-commands = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-cli-runner = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-cli-util = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-codecs = { version = "0.8.2", default-features = false }
-reth-consensus = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1", default-features = false }
-reth-consensus-common = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1", default-features = false }
-reth-db = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-db-api = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-db-common = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-engine-local = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1", default-features = false }
-reth-engine-primitives = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1", default-features = false }
-reth-engine-tree = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-errors = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1", default-features = false }
-reth-ethereum = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-ethereum-consensus = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1", default-features = false }
-reth-ethereum-engine-primitives = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1", default-features = false }
-reth-ethereum-forks = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1", default-features = false }
-reth-ethereum-primitives = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1", default-features = false }
-reth-evm = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1", default-features = false }
-reth-evm-ethereum = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1", default-features = false }
-reth-execution-cache = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-execution-types = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1", default-features = false }
-reth-network-peers = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1", default-features = false }
-reth-node-api = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-node-builder = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-node-core = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-node-ethereum = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-payload-builder = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-payload-builder-primitives = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-payload-primitives = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1", default-features = false }
-reth-payload-validator = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-primitives = { git = "https://github.com/ethereum-optimism/reth", package = "reth-ethereum-primitives", tag = "op-v2.8.1-1", default-features = false }
-reth-primitives-traits = { version = "0.8.2", default-features = false }
-reth-provider = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-prune-types = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-revm = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1", default-features = false, features = [
     "portable",
 ] }
-reth-rpc = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-rpc-api = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-rpc-builder = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-rpc-convert = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-rpc-engine-api = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-rpc-eth-api = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-rpc-eth-types = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-rpc-server-types = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-storage-api = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1", default-features = false }
-reth-storage-errors = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1", default-features = false }
-reth-storage-overlay = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-tasks = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-tracing = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-transaction-pool = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1" }
-reth-trie = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1", default-features = false }
-reth-trie-common = { git = "https://github.com/ethereum-optimism/reth", tag = "op-v2.8.1-1", default-features = false }
+reth-basic-payload-builder = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-chain-state = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-chainspec = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
+reth-cli = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-cli-commands = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-cli-util = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-codecs = { version = "0.9.0", default-features = false }
+reth-consensus = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
+reth-consensus-common = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
+reth-db = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-db-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-db-common = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-engine-local = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
+reth-engine-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
+reth-engine-tree = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-errors = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
+reth-ethereum = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-ethereum-consensus = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
+reth-ethereum-engine-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
+reth-ethereum-forks = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
+reth-ethereum-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
+reth-evm = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
+reth-evm-ethereum = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
+reth-execution-cache = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-execution-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
+reth-network-peers = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
+reth-node-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-node-builder = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-node-core = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-node-ethereum = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-payload-builder = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-payload-builder-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-payload-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
+reth-primitives = { git = "https://github.com/paradigmxyz/reth", package = "reth-ethereum-primitives", tag = "v2.12.1", default-features = false }
+reth-primitives-traits = { version = "0.9.0", default-features = false }
+reth-provider = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-prune-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-rpc = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-rpc-builder = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-rpc-convert = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-rpc-engine-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-rpc-eth-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-rpc-eth-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-rpc-server-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-storage-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
+reth-storage-errors = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
+reth-storage-overlay = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-tasks = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-tracing = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-transaction-pool = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-trie = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
+reth-trie-common = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
 
-# Use the OP release that supplies rust/op-reth/crates/trie, including the proofs-history
-# unwind fix (ethereum-optimism/optimism#23334). When upgrading, match the reth source
-# in that release's rust/Cargo.toml exactly.
-# The reth dependencies above must use the same git URL and tag (spelled identically) or the
-# graph gets two incompatible reth copies; .github/scripts/check_reth_pin.sh enforces this.
-# The Taiko live collector the crate used to carry for us lives in
-# crates/node/src/proof_history/live.rs.
-reth-optimism-trie = { git = "https://github.com/ethereum-optimism/optimism", tag = "op-reth/v2.12.0", default-features = false, features = ["serde-bincode-compat"] }
+# Proof storage and the node use the same reth types.
+reth-execution-errors = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-metrics = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-optimism-trie = { path = "vendor/reth-optimism-trie", default-features = false, features = ["serde-bincode-compat"] }
+reth-stages-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-trie-db = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 
-# revm
-revm-database-interface = { version = "43.0.1", default-features = false }
+# EVM
+corosensei = "0.3.4"
+evm2 = { version = "1.0.0", default-features = false, features = ["block", "portable"] }
+evm2-macros = "1.0.0"
 
 # serialization
 serde = { version = "1.0", default-features = false }

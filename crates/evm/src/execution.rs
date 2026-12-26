@@ -1,160 +1,206 @@
-use reth_revm::{
-    DatabaseCommit, ExecuteCommitEvm, ExecuteEvm, InspectCommitEvm, InspectEvm, Inspector,
-    context::{
-        ContextSetters, ContextTr, JournalTr,
-        result::{
-            EVMError, ExecResultAndState, ExecutionResult, HaltReason, InvalidTransaction,
-            ResultAndState,
-        },
-    },
-    handler::{EthFrame, Handler, PrecompileProvider},
-    inspector::{InspectorEvmTr, InspectorHandler, JournalExt},
-    interpreter::{InterpreterResult, interpreter::EthInterpreter},
-    state::EvmState,
+//! reth execution boundaries for the native Taiko host.
+use alloy_primitives::Address;
+use evm2::{
+    AccountInfo, Evm, ExecutedTx, Inspector, TxResult, TxResultWithState,
+    block::map_handler_error,
+    ethereum::{RecoveredTxEnvelope, TxEnvelope},
+    evm::{Cache, DynDatabase, NonStaticAny, PendingState},
+    precompiles::{MovePrecompileError, PrecompileId},
+    registry::HandlerResult,
 };
-use revm_database_interface::Database;
+use reth_evm::BlockExecutionError;
 
-use crate::{evm::TaikoEvm, handler::TaikoEvmHandler};
+use crate::{
+    evm::{TaikoEvm, TaikoEvmTypes},
+    zk_gas::adapter::ZkGasInspector,
+};
 
-/// Inspected-execution plumbing so [`TaikoEvmHandler`] can drive [`TaikoEvm`] through
-/// `inspect_run`. Inspected frames themselves run revm's default inspected interpreter loop
-/// (with `ZkGasInspector` hooks); only the accessors are delegated here. That default loop
-/// materializes exceptional halts before `step_end`, matching the production loop's charge
-/// point (see `zk_gas::runtime::run_metered_plain`).
-impl<CTX, INSP, P> InspectorEvmTr for TaikoEvm<CTX, INSP, P>
-where
-    CTX: ContextSetters<Journal: JournalTr<State = EvmState> + JournalExt>,
-    INSP: Inspector<CTX, EthInterpreter>,
-    P: PrecompileProvider<CTX, Output = InterpreterResult>,
-{
-    /// Inspector installed on the wrapped revm engine.
-    type Inspector = INSP;
+/// Executes one transaction with a borrowed tracer, keeping Unzen metering active.
+fn inspect<'tx, 'a>(
+    host: &'tx mut Evm<'a, TaikoEvmTypes>,
+    tx: &RecoveredTxEnvelope,
+    inspector: &mut dyn Inspector<TaikoEvmTypes>,
+) -> HandlerResult<ExecutedTx<'tx, 'a, TaikoEvmTypes>> {
+    if host.ext().meter.is_some() {
+        host.transact_with_inspector(tx, &mut ZkGasInspector::new(inspector))
+    } else {
+        host.transact_with_inspector(tx, inspector)
+    }
+}
 
-    /// Returns shared references to every component required by inspected execution.
-    fn all_inspector(
-        &self,
-    ) -> (
-        &Self::Context,
-        &Self::Instructions,
-        &Self::Precompiles,
-        &reth_revm::context::FrameStack<Self::Frame>,
-        &Self::Inspector,
-    ) {
-        self.inner.all_inspector()
+impl<'a> TaikoEvm<'a> {
+    /// Takes ownership of the supplied tracer without replacing the consensus gas meter.
+    pub fn set_inspector(&mut self, inspector: impl Inspector<TaikoEvmTypes> + 'static) {
+        self.inspector = Some(Box::new(inspector));
     }
 
-    /// Returns mutable references to every component required by inspected execution.
-    fn all_mut_inspector(
+    /// Borrows the active caller-supplied inspector if it has the requested concrete type.
+    pub fn inspector_mut<I: Inspector<TaikoEvmTypes> + 'static>(&mut self) -> Option<&mut I> {
+        let inspector: &mut (dyn NonStaticAny + 'static) = self.inspector.as_deref_mut()?;
+        inspector.downcast_mut()
+    }
+
+    /// Prefers the per-transaction tracer over the installed tracer. Unmetered system calls
+    /// bypass both tracing and zk gas metering. Only `std` builds switch to a dedicated stack.
+    fn run<'tx>(
+        &'tx mut self,
+        tx: &RecoveredTxEnvelope,
+        inspector: Option<&mut dyn Inspector<TaikoEvmTypes>>,
+    ) -> HandlerResult<ExecutedTx<'tx, 'a, TaikoEvmTypes>> {
+        let host = &mut self.inner;
+        let installed = &mut self.inspector;
+        let run = move || {
+            if host.ext().unmetered_system_call {
+                return host.transact_with_inspector(tx, &mut evm2::NoopInspector::default());
+            }
+            if let Some(inspector) = inspector {
+                inspect(host, tx, inspector)
+            } else if let Some(inspector) = installed.as_deref_mut() {
+                inspect(host, tx, inspector)
+            } else {
+                host.transact(tx)
+            }
+        };
+        #[cfg(feature = "std")]
+        {
+            corosensei::on_stack(&mut self.stack, run)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            run()
+        }
+    }
+
+    /// Runs a transaction, retaining evm2's explicit commit, detach or discard choice.
+    pub fn transact(
         &mut self,
-    ) -> (
-        &mut Self::Context,
-        &mut Self::Instructions,
-        &mut Self::Precompiles,
-        &mut reth_revm::context::FrameStack<Self::Frame>,
-        &mut Self::Inspector,
-    ) {
-        self.inner.all_mut_inspector()
-    }
-}
-
-// Trait that allows to replay and transact the transaction, we
-// use [`TaikoEvmHandler`] to handle the transactions execution, besides
-// that, we use the same implementation as `RevmEvm`.
-impl<CTX, INSP, P> ExecuteEvm for TaikoEvm<CTX, INSP, P>
-where
-    CTX: ContextSetters<Journal: JournalTr<State = EvmState>>,
-    P: PrecompileProvider<CTX, Output = InterpreterResult>,
-{
-    /// Output state type representing changes after execution.
-    type State = EvmState;
-    /// Transaction type.
-    type Tx = <CTX as ContextTr>::Tx;
-    /// Block type.
-    type Block = <CTX as ContextTr>::Block;
-    /// Output of transaction execution.
-    type ExecutionResult = ExecutionResult<HaltReason>;
-    /// Error type for transaction execution, encapsulating both database errors and invalid
-    /// transaction errors.
-    type Error = EVMError<<CTX::Db as Database>::Error, InvalidTransaction>;
-
-    /// Set the block.
-    fn set_block(&mut self, block: Self::Block) {
-        self.inner.set_block(block);
+        tx: &RecoveredTxEnvelope,
+    ) -> HandlerResult<ExecutedTx<'_, 'a, TaikoEvmTypes>> {
+        self.run(tx, None)
     }
 
-    /// Execute transaction and store state inside journal. Returns output of transaction execution.
-    fn transact_one(&mut self, tx: Self::Tx) -> Result<Self::ExecutionResult, Self::Error> {
-        self.inner.ctx.set_tx(tx);
-        TaikoEvmHandler::<_, _, EthFrame>::new(self.extra_execution_ctx.clone()).run(self)
-    }
-
-    /// Finalize execution, clearing the journal and returning the accumulated state changes.
-    ///
-    /// # State Management
-    /// Journal is cleared and can be used for next transaction.
-    fn finalize(&mut self) -> Self::State {
-        self.inner.journal_mut().finalize()
-    }
-
-    /// Transact the transaction that is set in the context, handle
-    /// the execution with [TaikoEvmHandler] and return the result.
-    fn replay(
+    /// Inspects a single transaction without replacing the persistent inspector.
+    pub fn transact_with_inspector(
         &mut self,
-    ) -> Result<ExecResultAndState<Self::ExecutionResult, Self::State>, Self::Error> {
-        let result: Result<_, Self::Error> =
-            TaikoEvmHandler::<_, _, EthFrame>::new(self.extra_execution_ctx.clone()).run(self);
-        // Finalize before propagating errors, mirroring revm's `ExecuteEvm::transact`: payload
-        // building and derived-block execution skip invalid transactions and keep executing on
-        // this EVM, and an errored run must not leave the journal for the next transaction.
-        let state = self.finalize();
-        Ok(ResultAndState::new(result?, state))
+        tx: &RecoveredTxEnvelope,
+        inspector: &mut dyn Inspector<TaikoEvmTypes>,
+    ) -> HandlerResult<ExecutedTx<'_, 'a, TaikoEvmTypes>> {
+        self.run(tx, Some(inspector))
+    }
+
+    /// Simulates one transaction without accepting its writes.
+    pub fn call_tx(&mut self, tx: &RecoveredTxEnvelope) -> HandlerResult<TxResult<TaikoEvmTypes>> {
+        self.transact(tx).map(ExecutedTx::discard)
     }
 }
 
-// Trait allows replay_commit and transact_commit functionality, we use the same
-// implementation as `RevmEvm`.
-impl<CTX, INSP, P> ExecuteCommitEvm for TaikoEvm<CTX, INSP, P>
-where
-    CTX: ContextSetters<Db: DatabaseCommit, Journal: JournalTr<State = EvmState>>,
-    P: PrecompileProvider<CTX, Output = InterpreterResult>,
-{
-    /// Commit the state.
-    fn commit(&mut self, state: Self::State) {
-        self.inner.db_mut().commit(state);
-    }
-}
+impl reth_evm::Evm for TaikoEvm<'_> {
+    /// Keeps the Taiko fork ID and proving budget available to inspectors.
+    type EvmTypes = TaikoEvmTypes;
+    /// All supported transaction types use Ethereum envelopes.
+    type Transaction = TxEnvelope;
 
-// Inspection trait, here we use the same implementation as `RevmEvm`.
-impl<CTX, INSP, P> InspectEvm for TaikoEvm<CTX, INSP, P>
-where
-    CTX: ContextSetters<Journal: JournalTr<State = EvmState> + JournalExt>,
-    INSP: Inspector<CTX, EthInterpreter>,
-    P: PrecompileProvider<CTX, Output = InterpreterResult>,
-{
-    type Inspector = INSP;
-
-    /// Set the inspector for the EVM.
-    ///
-    /// this function is used to change inspector during execution.
-    /// This function can't change Inspector type, changing inspector type can be done in
-    /// `Evm` with `with_inspector` function.
-    fn set_inspector(&mut self, inspector: Self::Inspector) {
-        self.inner.inspector = inspector;
+    /// Detaches the transaction result for a later commit or tracing callback.
+    fn transact(
+        &mut self,
+        tx: &RecoveredTxEnvelope,
+    ) -> Result<TxResultWithState<Self::EvmTypes>, BlockExecutionError> {
+        self.transact(tx).map(ExecutedTx::detach).map_err(map_handler_error)
     }
 
-    /// Inspect the EVM with the given inspector and transaction.
-    fn inspect_one_tx(&mut self, tx: Self::Tx) -> Result<Self::ExecutionResult, Self::Error> {
-        self.inner.set_tx(tx);
-        TaikoEvmHandler::<_, _, EthFrame>::new(self.extra_execution_ctx.clone())
-            .inspect_run(&mut self.inner)
+    /// Accepts transaction changes in the block overlay.
+    fn transact_commit(
+        &mut self,
+        tx: &RecoveredTxEnvelope,
+    ) -> Result<TxResult<Self::EvmTypes>, BlockExecutionError> {
+        self.transact(tx).map(ExecutedTx::commit).map_err(map_handler_error)
     }
-}
 
-// Inspect the commit EVM, here we use the same implementation as `RevmEvm`.
-impl<CTX, INSP, P> InspectCommitEvm for TaikoEvm<CTX, INSP, P>
-where
-    CTX: ContextSetters<Db: DatabaseCommit, Journal: JournalTr<State = EvmState> + JournalExt>,
-    INSP: Inspector<CTX, EthInterpreter>,
-    P: PrecompileProvider<CTX, Output = InterpreterResult>,
-{
+    /// Returns only the outcome of a simulation.
+    fn transact_result(
+        &mut self,
+        tx: &RecoveredTxEnvelope,
+    ) -> Result<TxResult<Self::EvmTypes>, BlockExecutionError> {
+        self.call_tx(tx).map_err(map_handler_error)
+    }
+
+    /// Returns the tracer with the detached transaction state, including Taiko fee transfers.
+    fn transact_with_inspector<I: Inspector<TaikoEvmTypes> + 'static>(
+        &mut self,
+        tx: &RecoveredTxEnvelope,
+        mut inspector: I,
+    ) -> Result<(I, TxResultWithState<Self::EvmTypes>), BlockExecutionError> {
+        let result =
+            self.transact_with_inspector(tx, &mut inspector).map_err(map_handler_error)?.detach();
+        Ok((inspector, result))
+    }
+
+    /// Replaces only the caller-supplied tracer.
+    fn set_inspector<I: Inspector<TaikoEvmTypes> + 'static>(&mut self, inspector: I) {
+        self.set_inspector(inspector);
+    }
+
+    /// Applies the observer only when the installed tracer has the requested type.
+    unsafe fn with_inspector<I, R>(&mut self, f: impl FnOnce(&mut I) -> R) -> Option<R>
+    where
+        I: Inspector<TaikoEvmTypes> + 'static,
+    {
+        self.inspector_mut().map(f)
+    }
+
+    /// Removes the caller's tracer without disturbing the consensus meter.
+    fn take_inspector(&mut self) -> Option<Box<dyn Inspector<TaikoEvmTypes> + '_>> {
+        self.inspector.take().map(|inspector| inspector as _)
+    }
+
+    /// The accepted writes and backing database used during execution.
+    fn state_db_mut(&mut self) -> &mut dyn DynDatabase {
+        self.inner.state_db_mut()
+    }
+
+    /// Accepts writes detached by a tracing callback.
+    fn commit_state(&mut self, state: &PendingState) {
+        self.inner.commit_state(state);
+    }
+
+    /// Transfers block-local reads and writes to the next execution context.
+    fn take_state_cache(&mut self) -> Cache {
+        self.inner.take_state_cache()
+    }
+
+    /// Returns all precompiles available under the selected fork.
+    fn precompile_ids(&self) -> Vec<(Address, PrecompileId)> {
+        self.inner.precompile_ids()
+    }
+
+    /// Checks the precompile table, including any RPC overrides.
+    fn has_precompile(&self, address: &Address) -> bool {
+        self.inner.has_precompile(address)
+    }
+
+    /// Reads an account through the accepted overlay without warming it.
+    fn account_info(
+        &mut self,
+        address: &Address,
+    ) -> Result<Option<AccountInfo>, BlockExecutionError> {
+        self.inner.account_info(address)
+    }
+
+    /// Applies RPC precompile relocations to the native provider.
+    fn move_precompiles(
+        &mut self,
+        moves: impl IntoIterator<Item = (Address, Address)>,
+    ) -> Result<(), MovePrecompileError> {
+        self.inner.move_precompiles(moves)
+    }
+
+    /// Lets the callback inspect transaction state in place, then discards it.
+    fn transact_and_discard<R>(
+        &mut self,
+        tx: &RecoveredTxEnvelope,
+        observe: impl FnOnce(&ExecutedTx<'_, '_, TaikoEvmTypes>) -> R,
+    ) -> Result<R, BlockExecutionError> {
+        let executed = self.transact(tx).map_err(map_handler_error)?;
+        Ok(observe(&executed))
+    }
 }

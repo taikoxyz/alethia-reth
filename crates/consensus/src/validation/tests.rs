@@ -335,6 +335,7 @@ fn unzen_post_execution_rejects_body_past_truncation_point() {
         base_fee_per_gas: Some(1),
         gas_limit: 30_000_000,
         gas_used: 0,
+        blob_gas_used: Some(0),
         receipts_root: EMPTY_ROOT_HASH,
         requests_hash: Some(result.requests.requests_hash()),
         ..Default::default()

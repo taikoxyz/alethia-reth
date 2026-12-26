@@ -169,86 +169,86 @@ pub fn assemble_filtered_block(
 mod tests {
     use std::sync::Arc;
 
-    use alloy_consensus::{Header, Signed, TxLegacy, transaction::Recovered};
-    use alloy_primitives::{Address, B256, Bytes, ChainId, Signature, TxKind, U256};
+    use alloy_consensus::{Header, Signed, transaction::Recovered};
+    use alloy_primitives::{Address, B256, Bytes, Signature, U256};
     use reth_ethereum_primitives::{Block, BlockBody};
 
     use super::*;
     use crate::{
         config::TaikoEvmConfig,
-        testutil::{BENCH_SUCCESS_TARGET, db_with_contracts},
+        testutil::{
+            BENCH_SMALL_LIMIT_TARGET, BENCH_SUCCESS_TARGET, db_with_contracts, legacy_recovered_tx,
+            unzen_chain_spec,
+        },
     };
-    use alethia_reth_chainspec::spec::TaikoChainSpec;
 
     const TEST_CALLER: Address = Address::with_last_byte(0x30);
 
     fn test_transaction(chain_id: u64, nonce: u64) -> Recovered<TransactionSigned> {
-        let tx = TxLegacy {
-            chain_id: Some(ChainId::from(chain_id)),
-            nonce,
-            gas_price: 1,
-            gas_limit: 5_000_000,
-            to: TxKind::Call(BENCH_SUCCESS_TARGET),
-            value: U256::ZERO,
-            input: Bytes::default(),
-        };
-        let signature = Signature::new(U256::from(1_u64), U256::from(2_u64), false);
-        Recovered::new_unchecked(
-            Signed::new_unchecked(tx, signature, B256::with_last_byte(TEST_CALLER.as_slice()[19]))
-                .into(),
-            TEST_CALLER,
-        )
+        legacy_recovered_tx(TEST_CALLER, BENCH_SUCCESS_TARGET, nonce, 1, chain_id, Bytes::new())
     }
 
     #[test]
-    fn execute_derived_block_skips_invalid_nonce_transaction_and_records_committed_txs() {
-        let chain_spec = Arc::new(TaikoChainSpec::default());
-        let chain_id = chain_spec.inner.chain().id();
-        let config = TaikoEvmConfig::new(chain_spec);
-        let parent_header = SealedHeader::seal_slow(Header::default());
-        let anchor_transaction = test_transaction(chain_id, 0);
-        let valid_transaction = test_transaction(chain_id, 1);
-        let invalid_transaction = test_transaction(chain_id, 99);
-        let transactions = vec![
-            anchor_transaction.clone_inner(),
-            valid_transaction.clone_inner(),
-            invalid_transaction.clone_inner(),
-        ];
-        let senders = vec![
-            anchor_transaction.signer(),
-            valid_transaction.signer(),
-            invalid_transaction.signer(),
-        ];
-        let derived_block = RecoveredBlock::new_unhashed(
-            Block {
-                header: Header {
-                    number: 1,
-                    timestamp: 1,
-                    gas_limit: 30_000_000,
-                    base_fee_per_gas: Some(0),
-                    parent_beacon_block_root: Some(B256::ZERO),
-                    ..Default::default()
-                },
-                body: BlockBody { transactions, ommers: Default::default(), withdrawals: None },
-            },
-            senders,
+    fn unzen_state_hook_matches_derived_block_filtering() {
+        use reth_evm::Executor;
+
+        let config = TaikoEvmConfig::new(Arc::new(unzen_chain_spec()));
+        let chain_id = config.chain_spec().inner.chain().id();
+        let parent = SealedHeader::seal_slow(Header::default());
+        let db = || db_with_contracts(&[(TEST_CALLER, 0)]);
+        let tx = |nonce| test_transaction(chain_id, nonce);
+        let overflow = legacy_recovered_tx(
+            TEST_CALLER,
+            BENCH_SMALL_LIMIT_TARGET,
+            2,
+            1,
+            chain_id,
+            Bytes::new(),
         );
 
-        let outcome = execute_derived_block(
-            &config,
-            &parent_header,
-            &derived_block,
-            db_with_contracts(&[(TEST_CALLER, 0)]),
-        )
-        .expect("derived block execution should skip invalid nonce tx");
+        // Skip invalid nonces but stop at zk gas exhaustion, even if the next tx would fit.
+        for txs in [vec![tx(0), tx(1), overflow, tx(2)], vec![tx(0), tx(99), tx(1)]] {
+            let (transactions, senders) = txs.into_iter().map(Recovered::into_parts).unzip();
+            let block = RecoveredBlock::new_unhashed(
+                Block {
+                    header: Header {
+                        number: 1,
+                        timestamp: 1,
+                        gas_limit: 30_000_000,
+                        base_fee_per_gas: Some(0),
+                        parent_beacon_block_root: Some(B256::ZERO),
+                        difficulty: U256::from(486_222), // Two successful calls.
+                        ..Default::default()
+                    },
+                    body: BlockBody { transactions, ..Default::default() },
+                },
+                senders,
+            );
+            let outcome = execute_derived_block(&config, &parent, &block, db()).unwrap();
+            assert_eq!(outcome.committed_transactions, [tx(0), tx(1)]);
+            assert!(config.executor(db()).execute_one(&block).is_err());
 
-        assert_eq!(outcome.committed_transactions.len(), 2);
-
-        let filtered_block =
-            assemble_filtered_block(&config, &parent_header, &derived_block, outcome, B256::ZERO)
+            let (sender, updates) = std::sync::mpsc::channel();
+            let mut executor = config.executor(db());
+            let result = executor
+                .execute_one_with_state_hook(&block, move |update| sender.send(update).unwrap())
+                .unwrap();
+            assert_eq!(result, outcome.execution_result);
+            assert_eq!(
+                HashedPostState::from_bundle_state::<KeccakKeyHasher>(
+                    executor.into_state().state()
+                ),
+                outcome.hashed_state
+            );
+            let nonces: Vec<_> = updates
+                .into_iter()
+                .filter_map(|update| Some(update.account(&TEST_CALLER)?.current.as_ref()?.nonce))
+                .collect();
+            assert_eq!(nonces, [1, 2]);
+            let filtered = assemble_filtered_block(&config, &parent, &block, outcome, B256::ZERO)
                 .expect("filtered block should assemble");
-
-        assert_eq!(filtered_block.body().transactions().count(), 2);
+            assert_eq!(filtered.body().transactions().count(), 2);
+        }
     }
 
     #[test]
@@ -320,9 +320,14 @@ mod tests {
         };
         let assert_fails = |block: &RecoveredBlock<Block>, name: &str, expected: &str| {
             let via_executor = config.executor(db_with_contracts(&accounts)).execute(block);
-            for (path, result) in
-                [("execute_block", execute_committed(block).err()), ("execute", via_executor.err())]
-            {
+            let via_hook = config
+                .executor(db_with_contracts(&accounts))
+                .execute_one_with_state_hook(block, |_| {});
+            for (path, result) in [
+                ("execute_block", execute_committed(block).err()),
+                ("execute", via_executor.err()),
+                ("execute_one_with_state_hook", via_hook.err()),
+            ] {
                 let error = result.unwrap_or_else(|| panic!("{path} {name} must fail closed"));
                 assert!(error.to_string().contains(expected), "{path} {name}: {error}");
             }

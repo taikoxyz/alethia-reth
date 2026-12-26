@@ -151,7 +151,7 @@ pub fn recovered_tx_with_gas_limit(
 }
 
 /// Builds a recovered legacy transaction with a 5M gas limit and a placeholder signature.
-fn legacy_recovered_tx(
+pub(crate) fn legacy_recovered_tx(
     caller: Address,
     to: Address,
     nonce: u64,

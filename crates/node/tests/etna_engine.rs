@@ -615,89 +615,167 @@ fn unzen_traces_preserve_anchor_exemption_and_fee_sharing() -> eyre::Result<()> 
     })
 }
 
-#[test]
-fn unzen_witness_tracks_delegations_and_same_block_storage_reads() -> eyre::Result<()> {
+async fn check_pre_etna_witnesses(
+    spec: std::sync::Arc<alethia_reth_chainspec::spec::TaikoChainSpec>,
+    mut txs: Vec<reth_ethereum_primitives::TransactionSigned>,
+    check: impl Fn(&str, &alloy_rpc_types_debug::ExecutionWitness),
+) -> eyre::Result<()> {
     use alethia_reth_primitives::addresses::get_treasury_address;
-    use alloy_consensus::{SignableTransaction, Signed, TxEip7702};
-    use alloy_eips::eip7702::Authorization;
-    use alloy_primitives::{Address, Bytes, TxKind, U256};
+    use alloy_primitives::Bytes;
     use alloy_rpc_types_debug::ExecutionWitness;
-    use alloy_signer::SignerSync;
     use serde_json::json;
 
-    run_live_test(async {
-        let spec = fixture_chain_spec();
-        let genesis = spec.genesis_hash();
-        let chain_id = spec.chain().id();
-        let node = launch_test_node(spec.clone()).await?;
-        let auth = node.auth_server_handle().http_client();
-        fcu(&auth, genesis, genesis, None).await?;
-        let anchor = signed_tx(
+    let genesis = spec.genesis_hash();
+    let node = launch_test_node(spec.clone()).await?;
+    let auth = node.auth_server_handle().http_client();
+    fcu(&auth, genesis, genesis, None).await?;
+    txs.insert(
+        0,
+        signed_tx(
             0,
             true,
-            get_treasury_address(chain_id),
+            get_treasury_address(spec.chain().id()),
             Bytes::copy_from_slice(alethia_reth_consensus::validation::ANCHOR_V4_SELECTOR),
+        ),
+    );
+    let attrs = with_txs(fixture_attributes(99), &txs);
+    let built = build(&auth, spec.clone(), spec.genesis_header(), attrs).await?;
+    assert_eq!(built.block.body().transactions, txs);
+    canonicalize(&auth, genesis, &built).await?;
+    let hash = built.block.hash();
+    let http = node.rpc_server_handle().http_client().unwrap();
+    let legacy = execution_witness(&node, hash).await?;
+    let canonical: ExecutionWitness =
+        http.request("debug_executionWitnessByBlockHash", json!([hash, "canonical"])).await?;
+    let block = alloy_eips::BlockId::hash(hash);
+    let tx_list = built.attrs.block_metadata.tx_list.unwrap();
+    for (mode, witness) in [("legacy", legacy), ("canonical", canonical)] {
+        let replay: ExecutionWitness =
+            http.request("debug_executionWitnessForTxList", json!([block, tx_list, mode])).await?;
+        check(mode, &witness);
+        check(mode, &replay);
+    }
+    Ok(())
+}
+
+#[test]
+fn unzen_witness_tracks_delegations_and_same_block_storage_reads() -> eyre::Result<()> {
+    use alloy_consensus::{SignableTransaction, Signed, TxEip7702};
+    use alloy_eips::eip7702::Authorization;
+    use alloy_genesis::GenesisAccount;
+    use alloy_primitives::{Address, Bytes, TxKind, U256};
+    use alloy_signer::SignerSync;
+
+    let existing = Address::with_last_byte(0x77);
+    let delegate = Address::with_last_byte(0x88);
+    let marker = evm2::bytecode::Bytecode::new_eip7702(delegate).original_bytes();
+    let spec = fixture_chain_spec_with(|genesis| {
+        genesis.alloc.insert(
+            existing,
+            GenesisAccount { nonce: Some(1), code: Some(marker.clone()), ..Default::default() },
         );
-        // Deploy PUSH1 0x2a SLOAD STOP, then call it from a self-authorizing sender.
-        let create = sign_eip1559(
-            POOL_SENDER_KEY,
-            0,
-            7,
-            1_000_000,
-            0,
-            TxKind::Create,
-            Bytes::from_static(&[
-                0x63, 0x60, 0x2a, 0x54, 0x00, 0x5f, 0x52, 0x60, 0x04, 0x60, 0x1c, 0xf3,
-            ]),
+        // BALANCE loads the existing authority without reading its delegation.
+        genesis.alloc.insert(
+            delegate,
+            GenesisAccount {
+                nonce: Some(1),
+                code: Some(Bytes::from_static(&[0x60, 0x77, 0x31, 0x00])),
+                ..Default::default()
+            },
         );
-        let signer: alloy_signer_local::PrivateKeySigner = POOL_SENDER_KEY.parse()?;
-        let delegate = Address::with_last_byte(0x88);
-        let authorization =
-            Authorization { chain_id: U256::from(chain_id), address: delegate, nonce: 2 };
-        let signature = signer.sign_hash_sync(&authorization.signature_hash())?;
-        let call = TxEip7702 {
-            chain_id,
-            nonce: 1,
-            gas_limit: 1_000_000,
-            max_fee_per_gas: 1_000_000_000,
-            to: signer.address().create(0),
-            authorization_list: vec![authorization.into_signed(signature)],
-            ..Default::default()
-        };
-        let signature = signer.sign_hash_sync(&call.signature_hash())?;
-        let attrs = with_txs(
-            fixture_attributes(99),
-            &[anchor, create, Signed::new_unhashed(call, signature).into()],
+    });
+    let chain_id = spec.chain().id();
+    // Deploy PUSH1 0x2a SLOAD STOP, then call it from a self-authorizing sender.
+    let create = sign_eip1559(
+        POOL_SENDER_KEY,
+        0,
+        7,
+        1_000_000,
+        0,
+        TxKind::Create,
+        Bytes::from_static(&[
+            0x63, 0x60, 0x2a, 0x54, 0x00, 0x5f, 0x52, 0x60, 0x04, 0x60, 0x1c, 0xf3,
+        ]),
+    );
+    let signer: alloy_signer_local::PrivateKeySigner = POOL_SENDER_KEY.parse()?;
+    let authorization =
+        Authorization { chain_id: U256::from(chain_id), address: delegate, nonce: 2 };
+    let signature = signer.sign_hash_sync(&authorization.signature_hash())?;
+    let call = TxEip7702 {
+        chain_id,
+        nonce: 1,
+        gas_limit: 1_000_000,
+        max_fee_per_gas: 1_000_000_000,
+        to: signer.address().create(0),
+        authorization_list: vec![authorization.into_signed(signature)],
+        ..Default::default()
+    };
+    let signature = signer.sign_hash_sync(&call.signature_hash())?;
+    // Reuse the sender's delegation across a nonce change, then load the identical
+    // marker from the existing authority. Only the last call needs its parent code.
+    let txs = [
+        create,
+        Signed::new_unhashed(call, signature).into(),
+        signed_tx_with_key(POOL_SENDER_KEY, 3, signer.address(), Bytes::new()),
+        signed_tx_with_key(POOL_SENDER_KEY, 4, signer.address(), Bytes::new()),
+        signed_tx_with_key(POOL_SENDER_KEY, 5, existing, Bytes::new()),
+    ];
+    for (calls, parent_codes) in [(&txs[..4], 0), (&txs[..], 1)] {
+        run_live_test(check_pre_etna_witnesses(spec.clone(), calls.to_vec(), |mode, w| {
+            let copies = |code: &[u8]| w.codes.iter().filter(|c| c.as_ref() == code).count();
+            let legacy = usize::from(mode == "legacy");
+            assert_eq!(copies(&marker), legacy + parent_codes, "{mode}");
+            assert_eq!(copies(&[0x60, 0x2a, 0x54, 0x00]), legacy + 1, "{mode}");
+            assert!(
+                w.keys.iter().any(|k| k.as_ref() == existing.as_slice()),
+                "{mode} missing authority"
+            );
+            assert!(
+                w.keys.iter().any(|k| k.as_ref() == U256::from(0x2a).to_be_bytes::<32>()),
+                "{mode} missing slot 0x2a"
+            );
+        }))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn shasta_witness_drops_slots_of_destroyed_same_block_contracts() -> eyre::Result<()> {
+    use alethia_reth_chainspec::hardfork::TaikoHardfork;
+    use alloy_hardforks::{EthereumHardfork, ForkCondition};
+    use alloy_primitives::{Bytes, TxKind, U256};
+
+    let mut spec = fixture_chain_spec();
+    let forks = &mut std::sync::Arc::make_mut(&mut spec).inner.hardforks;
+    forks.insert(TaikoHardfork::Unzen, ForkCondition::Timestamp(100));
+    for fork in [EthereumHardfork::Cancun, EthereumHardfork::Prague, EthereumHardfork::Osaka] {
+        forks.insert(fork, ForkCondition::Timestamp(100));
+    }
+    let signer: alloy_signer_local::PrivateKeySigner = POOL_SENDER_KEY.parse()?;
+    // Shasta still deletes a contract when a later transaction calls SELFDESTRUCT.
+    let create = sign_eip1559(
+        POOL_SENDER_KEY,
+        0,
+        7,
+        1_000_000,
+        0,
+        TxKind::Create,
+        Bytes::from_static(&[
+            0x64, 0x60, 0x2a, 0x54, 0x33, 0xff, // PUSH1 0x2a SLOAD CALLER SELFDESTRUCT
+            0x5f, 0x52, 0x60, 0x05, 0x60, 0x1b, 0xf3,
+        ]),
+    );
+    let call = signed_tx_with_key(POOL_SENDER_KEY, 1, signer.address().create(0), Bytes::new());
+    run_live_test(check_pre_etna_witnesses(spec, vec![create, call], |mode, w| {
+        assert!(
+            w.codes.iter().any(|c| c.as_ref() == [0x60, 0x2a, 0x54, 0x33, 0xff]),
+            "{mode} missing runtime"
         );
-        let built = build(&auth, spec.clone(), spec.genesis_header(), attrs).await?;
-        canonicalize(&auth, genesis, &built).await?;
-        let hash = built.block.hash();
-        let http = node.rpc_server_handle().http_client().unwrap();
-        let legacy = execution_witness(&node, hash).await?;
-        let canonical: ExecutionWitness =
-            http.request("debug_executionWitnessByBlockHash", json!([hash, "canonical"])).await?;
-        let marker = evm2::bytecode::Bytecode::new_eip7702(delegate).original_bytes();
-        let slot = U256::from(0x2a).to_be_bytes::<32>();
-        let block = alloy_eips::BlockId::hash(hash);
-        let tx_list = built.attrs.block_metadata.tx_list.unwrap();
-        for (mode, witness, expected) in
-            [("legacy", legacy, (1, 2)), ("canonical", canonical, (0, 1))]
-        {
-            let replay: ExecutionWitness = http
-                .request("debug_executionWitnessForTxList", json!([block, tx_list, mode]))
-                .await?;
-            for w in [witness, replay] {
-                let copies = |code: &[u8]| w.codes.iter().filter(|c| c.as_ref() == code).count();
-                assert_eq!(
-                    (copies(&marker), copies(&[0x60, 0x2a, 0x54, 0x00])),
-                    expected,
-                    "{mode}"
-                );
-                assert!(w.keys.iter().any(|k| k.as_ref() == slot), "{mode} missing slot 0x2a");
-            }
-        }
-        Ok(())
-    })
+        assert!(
+            !w.keys.iter().any(|k| k.as_ref() == U256::from(0x2a).to_be_bytes::<32>()),
+            "{mode} retained slot 0x2a"
+        );
+    }))
 }
 
 #[test]

@@ -169,7 +169,7 @@ pub fn assemble_filtered_block(
 mod tests {
     use std::sync::Arc;
 
-    use alloy_consensus::{Header, Signed, transaction::Recovered};
+    use alloy_consensus::{Header, Signed, TxEip4844, transaction::Recovered};
     use alloy_primitives::{Address, B256, Bytes, Signature, U256};
     use reth_ethereum_primitives::{Block, BlockBody};
 
@@ -186,6 +186,28 @@ mod tests {
 
     fn test_transaction(chain_id: u64, nonce: u64) -> Recovered<TransactionSigned> {
         legacy_recovered_tx(TEST_CALLER, BENCH_SUCCESS_TARGET, nonce, 1, chain_id, Bytes::new())
+    }
+
+    fn blob_transaction(chain_id: u64, nonce: u64, count: usize) -> Recovered<TransactionSigned> {
+        let blob = TxEip4844 {
+            chain_id,
+            nonce,
+            to: BENCH_SUCCESS_TARGET,
+            gas_limit: 100_000,
+            max_fee_per_gas: 1,
+            max_fee_per_blob_gas: 1,
+            blob_versioned_hashes: vec![B256::repeat_byte(1); count],
+            ..Default::default()
+        };
+        Recovered::new_unchecked(
+            Signed::new_unchecked(
+                blob,
+                Signature::new(U256::from(1), U256::from(2), false),
+                B256::ZERO,
+            )
+            .into(),
+            TEST_CALLER,
+        )
     }
 
     #[test]
@@ -206,10 +228,9 @@ mod tests {
             Bytes::new(),
         );
 
-        // Skip invalid nonces but stop at zk gas exhaustion, even if the next tx would fit.
-        for txs in [vec![tx(0), tx(1), overflow, tx(2)], vec![tx(0), tx(99), tx(1)]] {
+        let unzen_block = |txs: Vec<Recovered<TransactionSigned>>| {
             let (transactions, senders) = txs.into_iter().map(Recovered::into_parts).unzip();
-            let block = RecoveredBlock::new_unhashed(
+            RecoveredBlock::new_unhashed(
                 Block {
                     header: Header {
                         number: 1,
@@ -223,7 +244,19 @@ mod tests {
                     body: BlockBody { transactions, ..Default::default() },
                 },
                 senders,
-            );
+            )
+        };
+
+        // A discarded blob must leave the nonce available, even at and above Osaka's cap.
+        // Skip invalid nonces but stop at zk gas exhaustion, even if the next tx would fit.
+        for txs in [
+            vec![tx(0), tx(1), overflow, tx(2)],
+            vec![tx(0), tx(99), tx(1)],
+            vec![tx(0), blob_transaction(chain_id, 1, 1), tx(1)],
+            vec![tx(0), blob_transaction(chain_id, 1, 6), tx(1)],
+            vec![tx(0), blob_transaction(chain_id, 1, 7), tx(1)],
+        ] {
+            let block = unzen_block(txs);
             let outcome = execute_derived_block(&config, &parent, &block, db()).unwrap();
             assert_eq!(outcome.committed_transactions, [tx(0), tx(1)]);
             assert!(config.executor(db()).execute_one(&block).is_err());
@@ -249,12 +282,16 @@ mod tests {
                 .expect("filtered block should assemble");
             assert_eq!(filtered.body().transactions().count(), 2);
         }
+
+        // The mandatory anchor cannot be silently replaced by the next transaction.
+        let block = unzen_block(vec![blob_transaction(chain_id, 0, 1), tx(0), tx(1)]);
+        assert!(execute_derived_block(&config, &parent, &block, db()).is_err());
+        assert!(config.executor(db()).execute_one_with_state_hook(&block, |_| {}).is_err());
     }
 
     #[test]
     fn etna_candidate_lists_filter_but_committed_blocks_fail_closed() {
         use crate::testutil::etna_chain_spec;
-        use alloy_consensus::TxEip4844;
         use reth_evm::Executor;
         let config = TaikoEvmConfig::new(Arc::new(etna_chain_spec()));
         let parent = SealedHeader::seal_slow(Header::default());
@@ -262,23 +299,7 @@ mod tests {
         let valid = test_transaction(chain_id, 0);
         let invalid_nonce = test_transaction(chain_id, 99);
         let invalid_signature = Recovered::new_unchecked(valid.clone_inner(), Address::ZERO);
-        let blob = TxEip4844 {
-            chain_id,
-            gas_limit: 100_000,
-            max_fee_per_gas: 1,
-            max_fee_per_blob_gas: 1,
-            blob_versioned_hashes: vec![B256::repeat_byte(1)],
-            ..Default::default()
-        };
-        let blob: Recovered<TransactionSigned> = Recovered::new_unchecked(
-            Signed::new_unchecked(
-                blob,
-                Signature::new(U256::from(1), U256::from(2), false),
-                B256::ZERO,
-            )
-            .into(),
-            TEST_CALLER,
-        );
+        let blob = blob_transaction(chain_id, 0, 1);
         let etna_block = |txs: &[Recovered<TransactionSigned>]| {
             RecoveredBlock::new_unhashed(
                 Block {

@@ -536,7 +536,9 @@ pub async fn build_on(
         )
         .await??;
         let mut payload = serde_json::to_value(&envelope.execution_payload)?;
-        payload["headerDifficulty"] = serde_json::to_value(envelope.block_value)?;
+        if spec.commits_zk_gas_to_difficulty(attrs.payload_attributes.timestamp) {
+            payload["headerDifficulty"] = serde_json::to_value(envelope.block_value)?;
+        }
         payload["txHash"] = serde_json::to_value(B256::ZERO)?;
         payload["withdrawalsHash"] = serde_json::to_value(B256::ZERO)?;
         (envelope.block_value, payload.clone(), serde_json::from_value(payload)?)

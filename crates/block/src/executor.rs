@@ -159,6 +159,17 @@ impl BlockGas {
     }
 }
 
+/// Whether the executor still needs its once-per-block initialization.
+#[derive(PartialEq, Eq)]
+enum BlockStart {
+    /// The caller must run pre-execution before any anchor can receive a fee exemption.
+    Pending,
+    /// Reth may replay transactions on top of pre-execution writes from a different executor.
+    LazyAnchor,
+    /// The legacy anchor context is installed or Etna's block-start step is complete.
+    Applied,
+}
+
 /// Block executor for Taiko network.
 pub struct TaikoBlockExecutor<'a, Spec = Arc<TaikoChainSpec>> {
     /// Reference to the specification object.
@@ -181,9 +192,8 @@ pub struct TaikoBlockExecutor<'a, Spec = Arc<TaikoChainSpec>> {
     gas: BlockGas,
     /// Flag indicating that zk gas exhausted the block and later transactions must not run.
     zk_gas_exhausted: bool,
-    /// Whether `apply_pre_execution_changes` already ran its once-per-block step: the Etna
-    /// block-start call or, before Etna, the anchor context.
-    block_start_applied: bool,
+    /// Keeps the anchor nonce fixed once execution starts and prevents duplicate staking calls.
+    block_start: BlockStart,
 }
 
 impl<'a, Spec> TaikoBlockExecutor<'a, Spec> {
@@ -207,7 +217,7 @@ impl<'a, Spec> TaikoBlockExecutor<'a, Spec> {
             state_hook: None,
             spec,
             receipt_builder,
-            block_start_applied: false,
+            block_start: BlockStart::Pending,
         }
     }
 
@@ -381,7 +391,7 @@ impl<Spec: TaikoExecutorSpec + EthChainSpec> TaikoBlockExecutor<'_, Spec> {
 }
 
 /// Shares the non-anchor failure policy between candidate derivation and legacy prover execution.
-#[cfg(feature = "prover")]
+#[cfg(any(feature = "prover", not(feature = "std")))]
 impl<Spec: TaikoExecutorSpec + EthChainSpec> TaikoBlockExecutor<'_, Spec> {
     /// Executes `tx` and returns `Ok(true)` if it committed, `Ok(false)` if it was filtered as a
     /// recoverable non-anchor failure, or `Err` for fatal / anchor errors.
@@ -403,6 +413,36 @@ impl<Spec: TaikoExecutorSpec + EthChainSpec> TaikoBlockExecutor<'_, Spec> {
 }
 
 impl<Spec: TaikoExecutorSpec + EthChainSpec> TaikoBlockExecutor<'_, Spec> {
+    /// Reth's RPC replay keeps the pre-execution writes but creates a fresh executor.
+    /// Rebuild only the EVM-local anchor context before its first transaction.
+    pub(crate) fn with_anchor_replay(mut self) -> Self {
+        if !self.spec.is_etna_active(self.evm.block().timestamp.to()) {
+            self.block_start = BlockStart::LazyAnchor;
+        }
+        self
+    }
+
+    /// Snapshot the Golden Touch nonce and the header's fee split before executing the anchor.
+    fn initialize_anchor_context(&mut self) -> Result<(), BlockExecutionError> {
+        let nonce = self
+            .evm
+            .read_account_info(&Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS))
+            .map_err(BlockExecutionError::other)?
+            .map_or(0, |account| account.nonce);
+        let base_fee_share_pctg = if self.spec.is_shasta_active(self.evm.block().timestamp.to()) {
+            u64::from(decode_shasta_basefee_sharing_pctg(self.ctx.extra_data.as_ref()))
+        } else if self.spec.is_ontake_active_at_block(self.evm.block().number.to()) {
+            decode_post_ontake_extra_data(self.ctx.extra_data.clone())
+        } else {
+            0
+        };
+        self.evm
+            .set_anchor_context(base_fee_share_pctg, nonce)
+            .map_err(BlockExecutionError::other)?;
+        self.block_start = BlockStart::Applied;
+        Ok(())
+    }
+
     /// Makes the Etna block-start call `onBlockStart(generation, missBitmap)` on the spec's
     /// `EtnaStaking` proxy. Reverts and halts retain reads in the BAL but no writes.
     /// A missing proxy address or database fault is an internal error.
@@ -557,37 +597,18 @@ impl<'a, Spec: TaikoExecutorSpec + EthChainSpec> BlockExecutor for TaikoBlockExe
             .map_err(BlockExecutionError::other)?;
         self.apply_history_and_beacon_calls()?;
 
-        // Never in the genesis, whose empty extraData carries no arguments.
-        if is_etna_active {
-            if !self.block_start_applied && block_number != 0 {
-                self.apply_etna_block_start_call()?;
-            }
-            self.block_start_applied = true;
+        if self.block_start == BlockStart::Applied {
             return Ok(());
         }
-
-        if !self.block_start_applied {
-            let nonce = self
-                .evm
-                .read_account_info(&Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS))
-                .map_err(BlockExecutionError::other)?
-                .map_or(0, |account| account.nonce);
-            let base_fee_share_pctg = if self.spec.is_shasta_active(self.evm.block().timestamp.to())
-            {
-                u64::from(decode_shasta_basefee_sharing_pctg(self.ctx.extra_data.as_ref()))
-            } else if self.spec.is_ontake_active_at_block(self.evm.block().number.to()) {
-                decode_post_ontake_extra_data(self.ctx.extra_data.clone())
-            } else {
-                0
-            };
-
-            self.evm
-                .set_anchor_context(base_fee_share_pctg, nonce)
-                .map_err(BlockExecutionError::other)?;
-
-            self.block_start_applied = true;
+        if !is_etna_active {
+            return self.initialize_anchor_context();
         }
 
+        // Never in the genesis, whose empty extraData carries no arguments.
+        if block_number != 0 {
+            self.apply_etna_block_start_call()?;
+        }
+        self.block_start = BlockStart::Applied;
         Ok(())
     }
 
@@ -614,6 +635,9 @@ impl<'a, Spec: TaikoExecutorSpec + EthChainSpec> BlockExecutor for TaikoBlockExe
     ) -> Result<Self::TransactionResultWithState, BlockExecutionError> {
         if self.zk_gas_exhausted {
             return Err(BlockExecutionError::other(ZkGasLimitExceeded));
+        }
+        if self.block_start == BlockStart::LazyAnchor {
+            self.initialize_anchor_context()?;
         }
 
         let (tx_env, tx) = tx.into_parts();
@@ -752,23 +776,32 @@ impl<'a, Spec: TaikoExecutorSpec + EthChainSpec> BlockExecutor for TaikoBlockExe
     }
 }
 
-#[cfg(feature = "prover")]
+#[cfg(any(feature = "prover", not(feature = "std")))]
 impl<Spec: TaikoExecutorSpec + EthChainSpec> TaikoBlockExecutor<'_, Spec> {
     /// Executes a committed Etna block in full or filters invalid legacy non-anchor transactions.
+    #[cfg(feature = "prover")]
     pub fn execute_block(
         mut self,
         transactions: impl IntoIterator<Item = impl ExecutorTx<Self>>,
-    ) -> Result<BlockExecutionResult<Receipt>, BlockExecutionError>
-    where
-        Self: Sized,
-    {
+    ) -> Result<BlockExecutionResult<Receipt>, BlockExecutionError> {
+        self.execute_block_transactions(transactions, true)?;
+        self.finish().map(|output| output.result)
+    }
+
+    /// Runs pre-execution and the transaction list, leaving state and access-list finalization
+    /// to the caller. Only legacy prover lists can skip invalid transactions or truncate.
+    pub(crate) fn execute_block_transactions(
+        &mut self,
+        transactions: impl IntoIterator<Item = impl ExecutorTx<Self>>,
+        filter_legacy: bool,
+    ) -> Result<(), BlockExecutionError> {
         self.apply_pre_execution_changes()?;
 
-        if self.spec.is_etna_active(self.evm.block().timestamp.to()) {
+        if !filter_legacy || self.spec.is_etna_active(self.evm.block().timestamp.to()) {
             for tx in transactions {
                 self.execute_transaction(tx)?;
             }
-            return self.finish().map(|output| output.result);
+            return Ok(());
         }
 
         for (idx, tx) in transactions.into_iter().enumerate() {
@@ -784,7 +817,7 @@ impl<Spec: TaikoExecutorSpec + EthChainSpec> TaikoBlockExecutor<'_, Spec> {
             }
         }
 
-        self.finish().map(|output| output.result)
+        Ok(())
     }
 }
 

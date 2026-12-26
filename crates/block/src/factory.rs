@@ -144,6 +144,7 @@ where
         Self: 'a,
     {
         TaikoBlockExecutor::new(evm, ctx, self.spec.clone(), self.receipt_builder)
+            .with_anchor_replay()
     }
 }
 

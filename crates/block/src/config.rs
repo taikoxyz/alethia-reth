@@ -14,7 +14,7 @@ use reth_ethereum_forks::Hardforks;
 use reth_ethereum_primitives::EthPrimitives;
 #[cfg(feature = "net")]
 use reth_evm::ConfigureEngineEvm;
-#[cfg(not(feature = "std"))]
+#[cfg(any(feature = "prover", not(feature = "std")))]
 use reth_evm::{BlockExecutionError, Database, Executor};
 use reth_evm::{ConfigureEvm, EvmEnvFor};
 #[cfg(feature = "net")]
@@ -159,8 +159,8 @@ impl ConfigureEvm for TaikoEvmConfig {
         &self.block_assembler
     }
 
-    /// Executes committed blocks in prover builds, where reth's default executor is unavailable.
-    #[cfg(not(feature = "std"))]
+    /// Prover hooks need Taiko filtering even when reth's standard executor is available.
+    #[cfg(any(feature = "prover", not(feature = "std")))]
     fn executor<DB: Database>(
         &self,
         db: DB,
@@ -169,7 +169,7 @@ impl ConfigureEvm for TaikoEvmConfig {
     }
 
     /// Shares the guest's accepted state across successive blocks.
-    #[cfg(not(feature = "std"))]
+    #[cfg(any(feature = "prover", not(feature = "std")))]
     fn batch_executor<DB: Database>(
         &self,
         db: DB,

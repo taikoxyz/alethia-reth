@@ -9,7 +9,7 @@ use alethia_reth_block::{
     config::TaikoEvmConfig,
     executor::{is_recoverable_non_anchor_tx_error, is_zk_gas_limit_exceeded},
 };
-use alethia_reth_chainspec::hardfork::TaikoHardfork;
+use alethia_reth_chainspec::hardfork::TaikoHardforks;
 use alethia_reth_primitives::{
     payload::builder::decode_recovered_transactions, transaction::is_allowed_tx_type,
 };
@@ -17,19 +17,19 @@ use alloy_consensus::{BlockHeader, transaction::Recovered};
 use alloy_eips::{BlockId, BlockNumberOrTag};
 use alloy_primitives::{Address, B256, Bytes};
 use alloy_rpc_types_debug::ExecutionWitness;
-use evm2::evm::{CacheDB, Db, DynDatabase};
+use evm2::evm::{Cache, CacheDB, Db, DynDatabase};
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
-use reth_ethereum::{EthPrimitives, TransactionSigned, chainspec::Hardforks};
+use reth_ethereum::{EthPrimitives, TransactionSigned};
 use reth_ethereum_primitives::Block;
 use reth_evm::{
-    BlockExecutorFactory, ConfigureEvm,
+    BlockExecutorFactory, CommitChanges, ConfigureEvm,
     database::StateProviderDatabase,
-    execute::{BlockExecutionError, BlockExecutor, Executor},
+    execute::{BlockExecutionError, BlockExecutor},
     witness::ExecutionWitnessRecord,
 };
 use reth_optimism_trie::{OpProofsStorage, OpProofsStore};
 use reth_primitives_traits::RecoveredBlock;
-use reth_provider::{ChainSpecProvider, HeaderProvider, StateProvider};
+use reth_provider::{HeaderProvider, StateProvider};
 use reth_rpc_eth_api::helpers::FullEthApi;
 use reth_rpc_eth_types::EthApiError;
 use reth_trie_common::{ExecutionWitnessMode, bundle_state::BundleState};
@@ -150,6 +150,7 @@ where
         &self,
         block_id: BlockId,
         mode: ExecutionWitnessMode,
+        tx_list: Option<(Bytes, TxListWitnessOptions)>,
         format: impl FnOnce(B256, B256, ExecutionWitness) -> Result<T, EthApiError> + Send + 'static,
     ) -> Result<T, Eth::Error> {
         let block = self
@@ -162,11 +163,28 @@ where
         self.with_block_state(block.parent_hash(), move |state_provider| {
             let db = StateProviderDatabase::new(state_provider.into_evm_state_provider());
             let mut state = CacheDB::new(Db::new(db));
-            let output =
-                evm_config.executor(&mut state).execute(&*block).map_err(EthApiError::from)?;
+            let output = if let Some((list, options)) = tx_list {
+                // Keep signature recovery on the same permit-guarded worker as replay.
+                let txs = decode_recovered_tx_list(list)?;
+                replay_for_witness(
+                    &evm_config,
+                    &mut state,
+                    &block,
+                    txs.iter().map(Recovered::as_recovered_ref),
+                    Some(options),
+                )
+            } else {
+                replay_for_witness(
+                    &evm_config,
+                    &mut state,
+                    &block,
+                    block.transactions_recovered(),
+                    None,
+                )
+            }?;
             let witness = execution_witness(
                 &mut state,
-                &output.state,
+                output,
                 state_provider,
                 &header_provider,
                 block.header().number(),
@@ -175,22 +193,6 @@ where
             format(block.hash(), block.parent_hash(), witness)
         })
         .await
-    }
-
-    /// Replays the explicit transaction list on top of the requested block's parent state.
-    async fn execution_witness_for_tx_list_for_id(
-        &self,
-        block_id: BlockId,
-        tx_list: Bytes,
-        mode: ExecutionWitnessMode,
-        options: TxListWitnessOptions,
-    ) -> Result<ExecutionWitness, Eth::Error> {
-        let block = self
-            .eth_api
-            .recovered_block(block_id)
-            .await?
-            .ok_or(EthApiError::HeaderNotFound(block_id))?;
-        self.execution_witness_for_tx_list_block(block, tx_list, mode, options).await
     }
 
     /// Runs proof-history lookups and response assembly under the witness concurrency limit.
@@ -220,66 +222,6 @@ where
         .await;
         Ok(flatten_blocking_task(witness_task)?)
     }
-
-    /// Replays the explicit transaction list on the canonical block's parent state with
-    /// prover-style filtering, without enabling the block crate's global `prover` feature for
-    /// normal node execution.
-    ///
-    /// The raw transaction list is validated and decoded inside the permit-guarded blocking
-    /// closure: decoding recovers every transaction signer, which is far too much CPU for the
-    /// async RPC workers and must stay under the witness concurrency cap.
-    async fn execution_witness_for_tx_list_block(
-        &self,
-        canonical_block: Arc<RecoveredBlock<Block>>,
-        tx_list: Bytes,
-        mode: ExecutionWitnessMode,
-        options: TxListWitnessOptions,
-    ) -> Result<ExecutionWitness, Eth::Error> {
-        let block_number = canonical_block.header().number();
-        let parent_block = BlockId::Hash(canonical_block.parent_hash().into());
-        let (parent_number, canonical_state) = self
-            .state_provider_factory
-            .resolve_block_state(parent_block)
-            .await
-            .map_err(EthApiError::from)?;
-        let factory = self.state_provider_factory.clone();
-        let evm_config = self.eth_api.evm_config().clone();
-        let chain_spec = self.eth_api.provider().chain_spec();
-        let header_provider = self.provider.clone();
-        // Owned permit moved into the closure; see `with_block_state`.
-        let permit = self
-            .semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("witness request semaphore is never closed");
-
-        // Tx-list validation/decode, transaction replay, and witness assembly are CPU/I/O
-        // heavy; keep them off the async RPC workers and under the concurrency cap.
-        let witness_task = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let txs = decode_recovered_tx_list(tx_list)?;
-            let block = block_with_tx_list(canonical_block.as_ref().clone(), txs);
-            let state_provider = factory
-                .state_provider_at(canonical_state, parent_number)
-                .map_err(EthApiError::from)?;
-            let db = StateProviderDatabase::new((&*state_provider).into_evm_state_provider());
-            let mut state = CacheDB::new(Db::new(db));
-            let output =
-                replay_tx_list(&evm_config, &mut state, &block, chain_spec.as_ref(), options)?;
-            execution_witness(
-                &mut state,
-                &output,
-                &*state_provider,
-                &header_provider,
-                block_number,
-                mode,
-            )
-        })
-        .await;
-
-        Ok(flatten_blocking_task(witness_task)?)
-    }
 }
 
 impl<Eth, Storage, Provider> TaikoDebugWitnessApiServer
@@ -296,9 +238,12 @@ where
         block: BlockNumberOrTag,
         mode: Option<ExecutionWitnessMode>,
     ) -> RpcResult<ExecutionWitness> {
-        self.execution_witness_for_id(block.into(), mode.unwrap_or_default(), |_, _, witness| {
-            Ok(witness)
-        })
+        self.execution_witness_for_id(
+            block.into(),
+            mode.unwrap_or_default(),
+            None,
+            |_, _, witness| Ok(witness),
+        )
         .await
         .map_err(Into::into)
     }
@@ -309,9 +254,12 @@ where
         hash: B256,
         mode: Option<ExecutionWitnessMode>,
     ) -> RpcResult<ExecutionWitness> {
-        self.execution_witness_for_id(hash.into(), mode.unwrap_or_default(), |_, _, witness| {
-            Ok(witness)
-        })
+        self.execution_witness_for_id(
+            hash.into(),
+            mode.unwrap_or_default(),
+            None,
+            |_, _, witness| Ok(witness),
+        )
         .await
         .map_err(Into::into)
     }
@@ -321,6 +269,7 @@ where
         self.execution_witness_for_id(
             block_hash.into(),
             ExecutionWitnessMode::Canonical,
+            None,
             |block, parent, witness| Ok(pages::manifest(block, parent, witness)),
         )
         .await
@@ -355,11 +304,11 @@ where
         mode: Option<ExecutionWitnessMode>,
         options: Option<TxListWitnessOptions>,
     ) -> RpcResult<ExecutionWitness> {
-        self.execution_witness_for_tx_list_for_id(
+        self.execution_witness_for_id(
             block,
-            tx_list,
             mode.unwrap_or_default(),
-            options.unwrap_or_default(),
+            Some((tx_list, options.unwrap_or_default())),
+            |_, _, witness| Ok(witness),
         )
         .await
         .map_err(Into::into)
@@ -370,7 +319,7 @@ where
 /// Both the canonical block and candidate list RPCs expose the same post-execution keys.
 fn execution_witness<DB, H: HeaderProvider>(
     state: &mut CacheDB<DB>,
-    output: &BundleState,
+    mut output: BundleState,
     provider: &dyn StateProvider,
     headers: &H,
     number: u64,
@@ -379,13 +328,14 @@ fn execution_witness<DB, H: HeaderProvider>(
 where
     H::Header: alloy_rlp::Encodable,
 {
-    // The previous canonical witness included deployed code in its sorted cache.
-    // Legacy mode additionally emitted the bundle's new code, including the empty
-    // program for a freshly funded account. CacheDB always starts with that program.
-    state.commit_source(&evm2::block::BundleSource(output));
+    // The cache contains parent reads and CREATE deployments. Only legacy witnesses
+    // also include the bundle's code, including newly assigned EIP-7702 delegations.
+    let contracts = std::mem::take(&mut output.contracts);
+    state.commit_source(&evm2::block::BundleSource(&output));
     let mut witness = ExecutionWitnessRecord::new(state)
         .into_execution_witness(provider, headers, number, mode)?;
     if !mode.is_canonical() {
+        // CacheDB starts with the empty program, even if no account received it.
         let has_new_empty_code = output.state.values().any(|account| {
             account.original_info.is_none() &&
                 account.info.as_ref().is_some_and(|info| info.is_empty_code_hash())
@@ -393,7 +343,7 @@ where
         if !has_new_empty_code {
             witness.codes.retain(|code| !code.is_empty());
         }
-        witness.codes.extend(output.contracts.values().map(|code| code.original_bytes()));
+        witness.codes.extend(contracts.values().map(|code| code.original_bytes()));
     }
     // Nonexistent accounts are proof targets but have no post-state key in the
     // Taiko RPC. Filter addresses after proof construction, leaving slot keys intact.
@@ -404,56 +354,69 @@ where
     Ok(witness)
 }
 
-/// Replay the candidate list through the first zk gas overflow and return committed changes.
-fn replay_tx_list<DB: DynDatabase>(
+/// Replays a committed block strictly. Only explicit candidate lists use prover filtering.
+fn replay_for_witness<'tx, DB: DynDatabase>(
     evm_config: &TaikoEvmConfig,
     state: &mut CacheDB<DB>,
     block: &RecoveredBlock<Block>,
-    chain_spec: &impl Hardforks,
-    options: TxListWitnessOptions,
+    transactions: impl Iterator<Item = Recovered<&'tx TransactionSigned>>,
+    tx_list: Option<TxListWitnessOptions>,
 ) -> Result<BundleState, EthApiError> {
-    let requires_legacy_anchor =
-        !chain_spec.fork(TaikoHardfork::Etna).active_at_timestamp(block.timestamp());
+    let requires_legacy_anchor = !evm_config.chain_spec().is_etna_active(block.timestamp());
+    let mut created = Cache::default();
+    let evm = evm_config
+        .evm_for_block(&mut *state, block.header())
+        .map_err(|err| EthApiError::EvmCustom(err.to_string()))?;
+    let mut ctx = evm_config
+        .context_for_block(block.sealed_block())
+        .map_err(|err| EthApiError::EvmCustom(err.to_string()))?;
+    if tx_list.is_some_and(|options| options.skip_zk_gas_difficulty_check) {
+        ctx.expected_difficulty = None;
+    }
+    let mut executor = evm_config.block_executor_factory().create_executor(evm, ctx);
+    executor.apply_pre_execution_changes()?;
 
-    let output = {
-        let evm = evm_config
-            .evm_for_block(&mut *state, block.header())
-            .map_err(|err| EthApiError::EvmCustom(err.to_string()))?;
-        let mut ctx = evm_config
-            .context_for_block(block.sealed_block())
-            .map_err(|err| EthApiError::EvmCustom(err.to_string()))?;
-        if options.skip_zk_gas_difficulty_check {
-            ctx.expected_difficulty = None;
-        }
-        let mut block_executor = evm_config.block_executor_factory().create_executor(evm, ctx);
-
-        block_executor.apply_pre_execution_changes().map_err(EthApiError::from)?;
-
-        for (idx, tx) in block.transactions_recovered().enumerate() {
-            let is_anchor_transaction = requires_legacy_anchor && idx == 0;
-
-            // Taiko blocks never contain blob transactions: the build paths skip
-            // non-anchor ones (crates/payload/src/builder/execution.rs) and consensus
-            // validation rejects any block that includes one. Keep the same filtering,
-            // but never silently discard the mandatory anchor transaction.
-            if should_skip_disallowed_tx_type(tx.inner(), is_anchor_transaction)? {
-                continue;
-            }
-
-            match block_executor.execute_transaction(tx) {
-                Ok(_) => {}
-                Err(err) if is_recoverable_tx_list_error(&err, is_anchor_transaction) => {
-                    if is_zk_gas_limit_exceeded(&err) {
-                        break;
-                    }
-                }
-                Err(err) => return Err(EthApiError::from(err)),
-            }
+    for (idx, tx) in transactions.enumerate() {
+        let is_anchor = requires_legacy_anchor && idx == 0;
+        if tx_list.is_some() && should_skip_disallowed_tx_type(tx.inner(), is_anchor)? {
+            continue;
         }
 
-        block_executor.finish().map_err(EthApiError::from)?
-    };
+        let result = executor.execute_transaction_with_commit_condition(tx, |_, changes| {
+            record_created_contracts(&mut created, changes);
+            CommitChanges::Yes
+        });
+        if let Err(err) = result {
+            if tx_list.is_none() || !is_recoverable_tx_list_error(&err, is_anchor) {
+                return Err(err.into());
+            }
+            if is_zk_gas_limit_exceeded(&err) {
+                break;
+            }
+        }
+    }
+
+    let output = executor.finish()?;
+    state.cache.merge(created);
     Ok(output.state)
+}
+
+/// Mirrors revm's cache for contracts created in this block. Later transactions read
+/// their slots from the EVM overlay, so those reads never reach the parent database.
+/// The final bundle supplies constructor writes and takes precedence over cached reads.
+fn record_created_contracts(created: &mut Cache, changes: evm2::TxStateChanges<'_>) {
+    for account in changes.account_changes() {
+        if account.created {
+            created.storage.entry(account.address).or_default();
+            if let Some((hash, code)) = account.code {
+                created.contracts.insert(hash, code.clone());
+            }
+        } else if let Some(storage) = created.storage.get_mut(&account.address) {
+            for (&key, slot) in &account.storage.slots {
+                storage.slots.insert(key, slot.value.current);
+            }
+        }
+    }
 }
 
 /// Decode an RLP transaction list and recover each transaction signer for EVM execution.
@@ -485,26 +448,6 @@ fn check_tx_list_size(raw: &[u8], max_raw: usize) -> Result<(), EthApiError> {
     }
 
     Ok(())
-}
-
-/// Replace a canonical block's transactions with the explicit replay transaction list.
-fn block_with_tx_list(
-    block: RecoveredBlock<Block>,
-    txs: Vec<Recovered<TransactionSigned>>,
-) -> RecoveredBlock<Block> {
-    let block_hash = block.hash();
-    let mut block = block.into_block();
-    let mut senders = Vec::with_capacity(txs.len());
-    let mut transactions = Vec::with_capacity(txs.len());
-
-    for tx in txs {
-        let (tx, sender) = tx.into_parts();
-        transactions.push(tx);
-        senders.push(sender);
-    }
-
-    block.body.transactions = transactions;
-    RecoveredBlock::new(block, senders, block_hash)
 }
 
 /// Return whether a transaction-list replay error should be tolerated for prover witness parity.
@@ -550,7 +493,7 @@ mod tests {
     #[test]
     fn etna_witness_replay_filters_an_invalid_first_transaction() {
         use alethia_reth_block::config::TaikoEvmConfig;
-        use alethia_reth_chainspec::TAIKO_DEVNET;
+        use alethia_reth_chainspec::{TAIKO_DEVNET, hardfork::TaikoHardfork};
         use alloy_consensus::Header;
         use alloy_hardforks::ForkCondition;
         use evm2::evm::{AccountInfo, InMemoryDB};
@@ -598,12 +541,9 @@ mod tests {
                     parent_beacon_block_root: Some(B256::with_last_byte(7)),
                     ..Default::default()
                 },
-                body: reth_ethereum_primitives::BlockBody {
-                    transactions: txs.iter().map(|tx| tx.clone_inner()).collect(),
-                    ..Default::default()
-                },
+                body: Default::default(),
             },
-            txs.iter().map(|tx| tx.signer()).collect(),
+            Vec::new(),
         );
         let mut state = InMemoryDB::default();
         for tx in &txs {
@@ -613,14 +553,18 @@ mod tests {
             );
         }
 
-        let output = replay_tx_list(
-            &config,
-            &mut state,
-            &block,
-            config.chain_spec().as_ref(),
-            TxListWitnessOptions { skip_zk_gas_difficulty_check: true },
-        )
-        .expect("an Etna first transaction is not an anchor");
+        let mut replay = |options| {
+            replay_for_witness(
+                &config,
+                &mut state,
+                &block,
+                txs.iter().map(Recovered::as_recovered_ref),
+                options,
+            )
+        };
+        assert!(matches!(replay(None), Err(EthApiError::InvalidTransaction(_))));
+        let output = replay(Some(TxListWitnessOptions::default()))
+            .expect("an Etna first transaction is not an anchor");
         let sender_nonce = output
             .account(&sender)
             .and_then(|account| account.info.as_ref())

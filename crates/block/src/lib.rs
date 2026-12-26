@@ -12,6 +12,9 @@ pub mod derived_block;
 pub mod executor;
 /// Executor factory wiring for Taiko block execution.
 pub mod factory;
+/// Reth executor adapter for builds without its standard-library executor.
+#[cfg(not(feature = "std"))]
+mod guest_executor;
 /// Shared test utilities for zk gas integration tests.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testutil;

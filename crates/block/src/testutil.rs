@@ -4,28 +4,31 @@
 //! `alethia_reth_payload::builder::execution` tests to avoid duplicating EVM
 //! setup, chain spec creation, and bytecode generation.
 
-use core::{convert::Infallible, fmt};
+use core::fmt;
 
+use alethia_reth_evm::evm::{TaikoEvm, TaikoEvmTypes};
 use alloy_consensus::{Signed, TxLegacy, transaction::Recovered};
 use alloy_eips::{
     eip2935::{HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE},
     eip4788::{BEACON_ROOTS_ADDRESS, BEACON_ROOTS_CODE},
 };
-use alloy_evm::EvmEnv;
 use alloy_hardforks::ForkCondition;
 use alloy_primitives::{Address, B256, Bytes, ChainId, Signature, TxKind, U256, address};
+use evm2::{
+    AccountInfo, DatabaseError,
+    bytecode::Bytecode,
+    evm::{Database, InMemoryDB},
+    interpreter::op as opcode,
+};
 use reth_ethereum_primitives::{EthPrimitives, Receipt, TransactionSigned};
 use reth_evm::{
-    block::{BlockExecutionError, BlockExecutor},
+    BlockExecutionError, BlockExecutionOutput, BlockExecutor, CommitChanges, Evm,
+    FromTxWithEncoded, GasOutput,
     execute::{BlockBuilder, BlockBuilderOutcome, ExecutorTx},
 };
-use reth_revm::{
-    db::InMemoryDB,
-    state::{AccountInfo, Bytecode, bytecode::opcode},
-};
+use reth_evm_ethereum::EthEvmEnv;
 use reth_storage_api::StateProvider;
 use reth_trie_common::updates::TrieUpdates;
-use revm_database_interface::{DBErrorMarker, Database};
 
 use crate::factory::TaikoBlockExecutionCtx;
 use alethia_reth_chainspec::{
@@ -33,7 +36,7 @@ use alethia_reth_chainspec::{
     hardfork::TaikoHardfork,
     spec::{TaikoChainSpec, TaikoDevnetConfigExt},
 };
-use alethia_reth_evm::spec::TaikoSpecId;
+use alethia_reth_evm::{factory::TaikoEvmFactory, spec::TaikoSpecId};
 
 /// Target address for contracts whose execution succeeds within the zk gas budget.
 pub const BENCH_SUCCESS_TARGET: Address = Address::with_last_byte(0x21);
@@ -60,14 +63,13 @@ pub fn unzen_chain_spec() -> TaikoChainSpec {
     chain_spec
 }
 
-/// Returns an [`EvmEnv`] configured for Unzen execution.
-pub fn unzen_evm_env() -> EvmEnv<TaikoSpecId> {
-    let mut env: EvmEnv<TaikoSpecId> = EvmEnv::default();
-    env.cfg_env.spec = TaikoSpecId::UNZEN;
-    env.cfg_env.chain_id = 167;
-    env.block_env.number = U256::from(1_u64);
-    env.block_env.timestamp = U256::from(1_u64);
-    env.block_env.gas_limit = 30_000_000;
+/// Returns an [`EthEvmEnv`] configured for Unzen execution.
+pub fn unzen_evm_env() -> EthEvmEnv<TaikoEvmTypes> {
+    let mut env = TaikoEvmFactory.evm_env(TaikoSpecId::UNZEN, Default::default(), 167);
+    env.block.number = U256::from(1_u64);
+    env.block.timestamp = U256::from(1_u64);
+    env.block.gas_limit = U256::from(30_000_000);
+    env.block.blob_basefee = U256::ONE;
     env
 }
 
@@ -91,11 +93,10 @@ pub fn etna_chain_spec() -> TaikoChainSpec {
     TAIKO_DEVNET.clone_with_devnet_etna_timestamp(0).unwrap()
 }
 
-/// Returns an [`EvmEnv`] configured for Etna execution.
-pub fn etna_evm_env() -> EvmEnv<TaikoSpecId> {
-    let mut env = unzen_evm_env();
-    env.cfg_env = env.cfg_env.with_spec_and_mainnet_gas_params(TaikoSpecId::ETNA);
-    env.block_env.slot_num = 1;
+/// Returns an [`EthEvmEnv`] configured for Etna execution.
+pub fn etna_evm_env() -> EthEvmEnv<TaikoEvmTypes> {
+    let mut env = TaikoEvmFactory.evm_env(TaikoSpecId::ETNA, unzen_evm_env().block, 167);
+    env.block.slot_num = U256::ONE;
     env
 }
 
@@ -199,7 +200,7 @@ pub fn db_with_contracts(accounts: &[(Address, u64)]) -> InMemoryDB {
     insert_contract(&mut db, BENCH_SMALL_LIMIT_TARGET, failed_point_evaluation_bytecode());
     for &(address, nonce) in accounts {
         db.insert_account_info(
-            address,
+            &address,
             AccountInfo { nonce, balance: U256::from(10_000_000_000_u64), ..Default::default() },
         );
     }
@@ -210,7 +211,7 @@ pub fn db_with_contracts(accounts: &[(Address, u64)]) -> InMemoryDB {
 pub fn insert_contract(db: &mut InMemoryDB, address: Address, bytecode: Bytecode) {
     let code_hash = bytecode.hash_slow();
     db.insert_account_info(
-        address,
+        &address,
         AccountInfo {
             nonce: 1,
             balance: U256::ZERO,
@@ -253,8 +254,6 @@ impl fmt::Display for InjectedDbError {
 
 impl core::error::Error for InjectedDbError {}
 
-impl DBErrorMarker for InjectedDbError {}
-
 /// In-memory database whose read of one storage slot fails with [`InjectedDbError`], so tests can
 /// check how a fault of the node's own database surfaces. Every other read is served by `inner`.
 #[derive(Debug)]
@@ -265,31 +264,31 @@ pub struct FailingStorageDb {
     pub failing: (Address, U256),
 }
 
-/// Turns the in-memory database's infallible result into this database's result type.
-fn infallible<T>(result: Result<T, Infallible>) -> Result<T, InjectedDbError> {
-    result.map_err(|never| match never {})
-}
-
 impl Database for FailingStorageDb {
-    type Error = InjectedDbError;
+    /// Forwards native errors, including the injected fatal storage error.
+    type Error = DatabaseError;
 
-    fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-        infallible(self.inner.basic(address))
+    /// Loads the fixture's account data without injecting a failure.
+    fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Self::Error> {
+        self.inner.get_account(address)
     }
 
-    fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
-        infallible(self.inner.code_by_hash(code_hash))
+    /// Loads bytecode for the requested fixture contract.
+    fn get_code_by_hash(&mut self, code_hash: &B256) -> Result<Bytecode, Self::Error> {
+        self.inner.get_code_by_hash(code_hash)
     }
 
-    fn storage(&mut self, address: Address, index: U256) -> Result<U256, Self::Error> {
-        if (address, index) == self.failing {
-            return Err(InjectedDbError);
+    /// Fails on exactly the selected slot, preserving other reads.
+    fn get_storage(&mut self, address: &Address, index: &U256) -> Result<U256, Self::Error> {
+        if (*address, *index) == self.failing {
+            return Err(DatabaseError::new(InjectedDbError, true));
         }
-        infallible(self.inner.storage(address, index))
+        self.inner.get_storage(address, index)
     }
 
-    fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
-        infallible(self.inner.block_hash(number))
+    /// Delegates historical block hashes to the fixture.
+    fn get_block_hash(&mut self, number: &U256) -> Result<B256, Self::Error> {
+        self.inner.get_block_hash(number)
     }
 }
 
@@ -411,44 +410,89 @@ pub fn switch_keccak_bytecode() -> Bytecode {
 pub struct ExecutorBackedBuilder<E> {
     /// The underlying executor.
     pub executor: E,
+    /// Environment snapshot used to check gas and fee limits during selection.
+    env: EthEvmEnv<TaikoEvmTypes>,
+}
+
+impl<'a, E: BlockExecutor<Evm = TaikoEvm<'a>>> ExecutorBackedBuilder<E> {
+    /// Captures the same execution parameters the supplied executor uses.
+    pub fn new(executor: E) -> Self {
+        let evm = executor.evm();
+        let env = EthEvmEnv::new_with_version(evm.config_spec_id(), *evm.block(), *evm.version());
+        Self { executor, env }
+    }
 }
 
 impl<E> BlockBuilder for ExecutorBackedBuilder<E>
 where
-    E: BlockExecutor<Transaction = TransactionSigned, Receipt = Receipt>,
+    E: BlockExecutor<
+            Transaction = TransactionSigned,
+            Receipt = Receipt,
+            Evm: Evm<Transaction: FromTxWithEncoded<TransactionSigned>>,
+        >,
 {
+    /// Ethereum primitives used by the test transactions.
     type Primitives = EthPrimitives;
+    /// Underlying executor driven by the tests.
     type Executor = E;
+    /// Snapshot of the supplied EVM configuration.
+    type EvmEnv = EthEvmEnv<TaikoEvmTypes>;
 
+    /// Returns the execution parameters used for selection.
+    fn evm_env(&self) -> &Self::EvmEnv {
+        &self.env
+    }
+
+    /// Runs the real system changes before selecting any transactions.
     fn apply_pre_execution_changes(&mut self) -> Result<(), BlockExecutionError> {
         self.executor.apply_pre_execution_changes()
     }
 
+    /// Applies the caller's decision to the real executor's detached changes.
     fn execute_transaction_with_commit_condition(
         &mut self,
         tx: impl ExecutorTx<Self::Executor>,
-        f: impl FnOnce(&<Self::Executor as BlockExecutor>::Result) -> reth_evm::block::CommitChanges,
-    ) -> Result<Option<reth_evm::block::GasOutput>, BlockExecutionError> {
-        let tx = tx.into_parts();
+        f: impl FnOnce(
+            &evm2::TxResult<<E::Evm as Evm>::EvmTypes>,
+            evm2::TxStateChanges<'_>,
+        ) -> CommitChanges,
+    ) -> Result<Option<GasOutput>, BlockExecutionError> {
         self.executor.execute_transaction_with_commit_condition(tx, f)
     }
 
-    fn finish(
+    /// Exposes the detached output before committing the test transaction.
+    fn execute_transaction_with_result_closure(
+        &mut self,
+        tx: impl ExecutorTx<Self::Executor>,
+        f: impl FnOnce(&E::TransactionResultWithState),
+    ) -> Result<GasOutput, BlockExecutionError> {
+        let output = self.executor.execute_transaction_without_commit(tx)?;
+        f(&output);
+        self.executor.commit_transaction(output)
+    }
+
+    /// This selection-only adapter has no parent header or assembler.
+    fn finish_with_state_root(
         self,
         _state_provider: impl StateProvider,
-        _state_root_precomputed: Option<(B256, TrieUpdates)>,
+        _state_root: impl FnOnce(
+            &BlockExecutionOutput<Receipt>,
+        ) -> Result<Option<(B256, TrieUpdates)>, BlockExecutionError>,
     ) -> Result<BlockBuilderOutcome<Self::Primitives>, BlockExecutionError> {
         unreachable!("finish is not used in these unit tests")
     }
 
+    /// Returns the executor to mutate its selection state.
     fn executor_mut(&mut self) -> &mut Self::Executor {
         &mut self.executor
     }
 
+    /// Exposes gas already committed by the executor.
     fn executor(&self) -> &Self::Executor {
         &self.executor
     }
 
+    /// Returns the executor after selection.
     fn into_executor(self) -> Self::Executor {
         self.executor
     }

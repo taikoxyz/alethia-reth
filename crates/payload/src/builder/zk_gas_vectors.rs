@@ -36,31 +36,27 @@ use alloy_primitives::{
 };
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
+use evm2::{
+    AccountInfo, bytecode::Bytecode as EvmBytecode, evm::InMemoryDB, interpreter::op as opcode,
+};
 use reth::consensus::{Consensus, ConsensusError, FullConsensus, HeaderValidator};
 use reth_ethereum::{Block, EthPrimitives, TransactionSigned as EthTransactionSigned};
 use reth_evm::{
-    ConfigureEvm, EvmFactory,
-    block::{BlockExecutionError, BlockExecutor, BlockExecutorFactory, CommitChanges, GasOutput},
-    eth::receipt_builder::ReceiptBuilder,
+    BlockExecutionError, BlockExecutionOutput, BlockExecutor, BlockExecutorFactory, BundleState,
+    CommitChanges, ConfigureEvm, Evm, EvmEnv, GasOutput,
     execute::{BlockBuilder, BlockBuilderOutcome, ExecutorTx},
 };
 use reth_primitives_traits::{
     Account, Bytecode, Recovered, RecoveredBlock, SealedBlock, SealedHeader,
 };
 use reth_provider::ProviderResult;
-use reth_revm::{
-    State,
-    db::{BundleState, InMemoryDB, states::bundle_state::BundleRetention},
-    state::{AccountInfo, Bytecode as RevmBytecode, bytecode::opcode},
-};
 use reth_storage_api::{
     AccountReader, BlockHashReader, BytecodeReader, HashedPostStateProvider, StateProofProvider,
     StateProvider, StateRootProvider, StorageRootProvider,
 };
 use reth_trie_common::{
     AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState, HashedStorage,
-    KeccakKeyHasher, MultiProof, MultiProofTargets, MultiProofTargetsV2, StorageMultiProof,
-    StorageProof, TrieInput,
+    KeccakKeyHasher, MultiProofTargetsV2, StorageMultiProof, StorageProof,
     root::{state_root_unsorted, storage_root_unsorted},
     updates::TrieUpdates,
 };
@@ -507,10 +503,9 @@ fn build(input: &BlockInput, txs: &[Recovered<EthTransactionSigned>]) -> BuildOu
     let evm_config = vector_evm_config();
     let parent = parent_header(input);
     let provider = VectorStateProvider::new(&input.alloc);
-    let mut db =
-        State::builder().with_database(vector_db(input, &parent)).with_bundle_update().build();
+    let db = vector_db(input, &parent);
     let builder = evm_config
-        .builder_for_next_block(&mut db, &parent, next_block_attributes(&input.env))
+        .builder_for_next_block(db, &parent, next_block_attributes(&input.env))
         .unwrap_or_else(|err| panic!("next block builder: {err}"));
     let log = TraceLog::default();
     let mut builder = RecordingBuilder::new(builder, log.clone());
@@ -523,7 +518,7 @@ fn build(input: &BlockInput, txs: &[Recovered<EthTransactionSigned>]) -> BuildOu
     builder
         .apply_pre_execution_changes()
         .unwrap_or_else(|err| panic!("build: pre-execution changes failed: {err}"));
-    let base_fee = builder.evm_mut().block.basefee;
+    let base_fee = builder.evm_env().block_base_fee();
     match execute_provided_transactions(&mut builder, txs, base_fee, None, &Default::default()) {
         Ok(ExecutionOutcome::Completed(_)) => {}
         Ok(ExecutionOutcome::Cancelled) => panic!("build: cancelled"),
@@ -590,8 +585,7 @@ fn replay(
     let evm_config = vector_evm_config();
     let parent = parent_header(input);
     let attributes = next_block_attributes(&input.env);
-    let mut db =
-        State::builder().with_database(vector_db(input, &parent)).with_bundle_update().build();
+    let db = vector_db(input, &parent);
     let env = evm_config
         .next_evm_env(parent.header(), &attributes)
         .unwrap_or_else(|err| panic!("replay: next block env: {err}"));
@@ -600,7 +594,7 @@ fn replay(
         .unwrap_or_else(|err| panic!("replay: next block context: {err}"));
     let log = TraceLog::default();
     let mut evm = evm_config.evm_factory().create_evm_with_inspector(
-        &mut db,
+        db,
         env,
         TraceFactsInspector::new(log.clone()),
     );
@@ -608,12 +602,12 @@ fn replay(
         .expect("Unzen installs a zk gas meter")
         .set_trace_sink(Some(Box::new(log.clone())));
     let executor = evm_config.block_executor_factory().create_executor(evm, ctx);
-    let mut builder = RecordingBuilder::new(ExecutorBackedBuilder { executor }, log);
+    let mut builder = RecordingBuilder::new(ExecutorBackedBuilder::new(executor), log);
 
     builder
         .apply_pre_execution_changes()
         .unwrap_or_else(|err| panic!("replay: pre-execution changes failed: {err}"));
-    let base_fee = builder.evm_mut().block.basefee;
+    let base_fee = builder.evm_env().block_base_fee();
     match execute_provided_transactions(&mut builder, txs, base_fee, None, &Default::default()) {
         Ok(ExecutionOutcome::Completed(_)) => {}
         Ok(ExecutionOutcome::Cancelled) => panic!("replay: cancelled"),
@@ -647,11 +641,10 @@ fn import(input: &BlockInput, block: &SealedBlock<Block>) -> Result<(), String> 
     consensus.validate_block_pre_execution(block).map_err(stage("pre-execution checks"))?;
     let recovered = block.clone().try_recover().map_err(|err| format!("sender recovery: {err}"))?;
 
-    let mut db =
-        State::builder().with_database(vector_db(input, &parent)).with_bundle_update().build();
+    let db = vector_db(input, &parent);
     let result = {
         let mut executor = evm_config
-            .executor_for_block(&mut db, block)
+            .executor_for_block(db, block)
             .map_err(|err| format!("block executor: {err}"))?;
         executor
             .apply_pre_execution_changes()
@@ -661,15 +654,12 @@ fn import(input: &BlockInput, block: &SealedBlock<Block>) -> Result<(), String> 
                 .execute_transaction(tx)
                 .map_err(|err| execution_rejection(&format!("tx {index}"), &err))?;
         }
-        executor
-            .apply_post_execution_changes()
-            .map_err(|err| execution_rejection("post-execution changes", &err))?
+        executor.finish().map_err(|err| execution_rejection("post-execution changes", &err))?
     };
 
-    db.merge_transitions(BundleRetention::Reverts);
     let provider = VectorStateProvider::new(&input.alloc);
     let hashed_state = provider
-        .hashed_post_state(&db.bundle_state)
+        .hashed_post_state(&result.state)
         .map_err(|err| format!("hashed post-state: {err}"))?;
     let state_root =
         provider.state_root(hashed_state).map_err(|err| format!("state root: {err}"))?;
@@ -804,19 +794,18 @@ fn vector_db(input: &BlockInput, parent: &SealedHeader) -> InMemoryDB {
             ..Default::default()
         };
         if !account.code.is_empty() {
-            let bytecode = RevmBytecode::new_raw_checked(account.code.clone())
+            let bytecode = EvmBytecode::new_raw_checked(account.code.clone())
                 .unwrap_or_else(|err| panic!("invalid code at {address}: {err:?}"));
             info.code_hash = bytecode.hash_slow();
             info.code = Some(bytecode);
         }
-        db.insert_account_info(*address, info);
+        db.insert_account_info(address, info);
         for (slot, value) in &account.storage {
-            db.insert_account_storage(*address, *slot, *value)
-                .expect("in-memory storage insert is infallible");
+            db.insert_account_storage(address, slot, value);
         }
     }
     // Without this entry the empty backing database would return a placeholder hash.
-    db.cache.block_hashes.insert(U256::ZERO, parent.hash());
+    db.insert_block_hash(&U256::ZERO, &parent.hash());
     db
 }
 
@@ -855,7 +844,7 @@ trait FinalizedZkGas {
     fn finalized_block_zk_gas(&self) -> u64;
 }
 
-impl<E, Spec, R: ReceiptBuilder> FinalizedZkGas for TaikoBlockExecutor<'_, E, Spec, R> {
+impl<Spec> FinalizedZkGas for TaikoBlockExecutor<'_, Spec> {
     fn finalized_block_zk_gas(&self) -> u64 {
         self.ctx.finalized_block_zk_gas()
     }
@@ -881,6 +870,20 @@ impl<B> RecordingBuilder<B> {
     }
 }
 
+impl<B: BlockBuilder<Executor: FinalizedZkGas>> RecordingBuilder<B> {
+    fn record(&mut self, result: Result<Option<&GasOutput>, &BlockExecutionError>) {
+        self.outcomes.push(match result {
+            Ok(Some(_)) => TxOutcome::Committed {
+                block_zk_gas: self.inner.executor().finalized_block_zk_gas(),
+            },
+            Ok(None) => TxOutcome::Skipped("not committed".to_owned()),
+            Err(err) if is_zk_gas_limit_exceeded(err) => TxOutcome::ZkGasLimit,
+            Err(err) => TxOutcome::Skipped(err.to_string()),
+        });
+        self.tx_records.push(self.log.take());
+    }
+}
+
 impl<B> BlockBuilder for RecordingBuilder<B>
 where
     B: BlockBuilder,
@@ -888,6 +891,10 @@ where
 {
     type Primitives = B::Primitives;
     type Executor = B::Executor;
+    type EvmEnv = B::EvmEnv;
+    fn evm_env(&self) -> &Self::EvmEnv {
+        self.inner.evm_env()
+    }
 
     fn apply_pre_execution_changes(&mut self) -> Result<(), BlockExecutionError> {
         let result = self.inner.apply_pre_execution_changes();
@@ -899,27 +906,36 @@ where
     fn execute_transaction_with_commit_condition(
         &mut self,
         tx: impl ExecutorTx<Self::Executor>,
-        f: impl FnOnce(&<Self::Executor as BlockExecutor>::Result) -> CommitChanges,
+        f: impl FnOnce(
+            &evm2::TxResult<<<B::Executor as BlockExecutor>::Evm as Evm>::EvmTypes>,
+            evm2::TxStateChanges<'_>,
+        ) -> CommitChanges,
     ) -> Result<Option<GasOutput>, BlockExecutionError> {
         let result = self.inner.execute_transaction_with_commit_condition(tx, f);
-        self.outcomes.push(match &result {
-            Ok(Some(_)) => TxOutcome::Committed {
-                block_zk_gas: self.inner.executor().finalized_block_zk_gas(),
-            },
-            Ok(None) => TxOutcome::Skipped("not committed".to_owned()),
-            Err(err) if is_zk_gas_limit_exceeded(err) => TxOutcome::ZkGasLimit,
-            Err(err) => TxOutcome::Skipped(err.to_string()),
-        });
-        self.tx_records.push(self.log.take());
+        self.record(result.as_ref().map(Option::as_ref));
         result
     }
 
-    fn finish(
+    fn execute_transaction_with_result_closure(
+        &mut self,
+        tx: impl ExecutorTx<Self::Executor>,
+        f: impl FnOnce(&<Self::Executor as BlockExecutor>::TransactionResultWithState),
+    ) -> Result<GasOutput, BlockExecutionError> {
+        let result = self.inner.execute_transaction_with_result_closure(tx, f);
+        self.record(result.as_ref().map(Some));
+        result
+    }
+
+    fn finish_with_state_root(
         self,
         state_provider: impl StateProvider,
-        state_root_precomputed: Option<(B256, TrieUpdates)>,
+        state_root: impl FnOnce(
+            &BlockExecutionOutput<
+                <B::Primitives as reth_primitives_traits::NodePrimitives>::Receipt,
+            >,
+        ) -> Result<Option<(B256, TrieUpdates)>, BlockExecutionError>,
     ) -> Result<BlockBuilderOutcome<Self::Primitives>, BlockExecutionError> {
-        self.inner.finish(state_provider, state_root_precomputed)
+        self.inner.finish_with_state_root(state_provider, state_root)
     }
 
     fn executor_mut(&mut self) -> &mut Self::Executor {
@@ -1031,22 +1047,11 @@ impl StateRootProvider for VectorStateProvider {
         Ok(self.root(&hashed_state))
     }
 
-    fn state_root_from_nodes(&self, _input: TrieInput) -> ProviderResult<B256> {
-        unreachable!("the block vector runner only computes plain state roots")
-    }
-
     fn state_root_with_updates(
         &self,
         hashed_state: HashedPostState,
     ) -> ProviderResult<(B256, TrieUpdates)> {
         Ok((self.root(&hashed_state), TrieUpdates::default()))
-    }
-
-    fn state_root_from_nodes_with_updates(
-        &self,
-        _input: TrieInput,
-    ) -> ProviderResult<(B256, TrieUpdates)> {
-        unreachable!("the block vector runner only computes plain state roots")
     }
 }
 
@@ -1079,20 +1084,7 @@ impl StorageRootProvider for VectorStateProvider {
 }
 
 impl StateProofProvider for VectorStateProvider {
-    fn proof(
-        &self,
-        _input: TrieInput,
-        _address: Address,
-        _slots: &[B256],
-    ) -> ProviderResult<AccountProof> {
-        unreachable!("the block vector runner reads no proofs")
-    }
-
-    fn multiproof(
-        &self,
-        _input: TrieInput,
-        _targets: MultiProofTargets,
-    ) -> ProviderResult<MultiProof> {
+    fn proof(&self, _address: Address, _slots: &[B256]) -> ProviderResult<AccountProof> {
         unreachable!("the block vector runner reads no proofs")
     }
 
@@ -1106,7 +1098,6 @@ impl StateProofProvider for VectorStateProvider {
 
     fn witness(
         &self,
-        _input: TrieInput,
         _target: HashedPostState,
         _mode: ExecutionWitnessMode,
     ) -> ProviderResult<Vec<Bytes>> {

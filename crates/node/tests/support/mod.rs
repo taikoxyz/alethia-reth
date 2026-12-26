@@ -13,11 +13,11 @@ use alloy_eips::{eip2935, eip4788};
 use alloy_genesis::{Genesis, GenesisAccount};
 use alloy_hardforks::{EthereumHardfork, ForkCondition};
 use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_rpc_client::RpcClient;
 use alloy_rpc_types_engine::{
     ExecutionPayloadEnvelopeV2, ExecutionPayloadEnvelopeV6, ForkchoiceState, ForkchoiceUpdated,
     PayloadAttributes,
 };
-use jsonrpsee::{core::client::ClientT, rpc_params};
 use reth::{args::RpcServerArgs, rpc::server_types::RpcModuleSelection, tasks::Runtime};
 use reth_chainspec::ChainSpec;
 use reth_db::{
@@ -58,7 +58,7 @@ fn fixture_staking_address() -> Address {
 /// one log, then reverts when the generation is `0xdead`. The sink stores the block number in its
 /// slot 0.
 pub fn fixture_staking_alloc() -> Vec<(Address, GenesisAccount)> {
-    use reth_revm::state::bytecode::opcode;
+    use evm2::interpreter::op as opcode;
     // Jump destinations: offsets of the two `JUMPDEST`s below.
     const AUTHORIZED: u8 = 0x1f;
     const REVERTS: u8 = 0x64;
@@ -331,7 +331,7 @@ pub async fn launch_test_node_with(
 }
 
 pub async fn fcu(
-    client: &impl ClientT,
+    client: &RpcClient,
     genesis: B256,
     head: B256,
     attrs: Option<TaikoPayloadAttributes>,
@@ -340,8 +340,8 @@ pub async fn fcu(
 }
 
 async fn forkchoice_updated(
-    client: &impl ClientT,
-    method: &str,
+    client: &RpcClient,
+    method: &'static str,
     genesis: B256,
     head: B256,
     attrs: Option<TaikoPayloadAttributes>,
@@ -350,14 +350,14 @@ async fn forkchoice_updated(
         Duration::from_secs(30),
         client.request(
             method,
-            rpc_params![
+            serde_json::json!([
                 ForkchoiceState {
                     head_block_hash: head,
                     safe_block_hash: genesis,
                     finalized_block_hash: genesis
                 },
                 attrs
-            ],
+            ]),
         ),
     )
     .await??)
@@ -420,11 +420,13 @@ pub fn signed_tx_with_key(
 
 /// Submits `tx` to the node's pool through `eth_sendRawTransaction`.
 pub async fn send_raw(
-    http: &impl ClientT,
+    http: &RpcClient,
     tx: &reth_ethereum_primitives::TransactionSigned,
 ) -> eyre::Result<B256> {
     use alloy_eips::eip2718::Encodable2718;
-    Ok(http.request("eth_sendRawTransaction", rpc_params![Bytes::from(tx.encoded_2718())]).await?)
+    Ok(http
+        .request("eth_sendRawTransaction", serde_json::json!([Bytes::from(tx.encoded_2718())]))
+        .await?)
 }
 
 /// Returns `attrs` without a transaction list, so the build selects from the pool.
@@ -454,7 +456,7 @@ pub struct Built {
 }
 
 pub async fn build(
-    client: &impl ClientT,
+    client: &RpcClient,
     spec: Arc<TaikoChainSpec>,
     parent: &alloy_consensus::Header,
     attrs: TaikoPayloadAttributes,
@@ -465,7 +467,7 @@ pub async fn build(
 
 /// Builds on `parent`, whose own parent has `grandparent_timestamp`.
 pub async fn build_on(
-    client: &impl ClientT,
+    client: &RpcClient,
     spec: Arc<TaikoChainSpec>,
     parent: &alloy_consensus::Header,
     grandparent_timestamp: u64,
@@ -505,9 +507,11 @@ pub async fn build_on(
     let root = attrs.payload_attributes.parent_beacon_block_root.unwrap();
     let timeout = Duration::from_secs(30);
     let (block_value, payload, data) = if etna {
-        let envelope: ExecutionPayloadEnvelopeV6 =
-            tokio::time::timeout(timeout, client.request("engine_getPayloadV6", rpc_params![id]))
-                .await??;
+        let envelope: ExecutionPayloadEnvelopeV6 = tokio::time::timeout(
+            timeout,
+            client.request("engine_getPayloadV6", serde_json::json!([id])),
+        )
+        .await??;
         let payload = serde_json::to_value(&envelope.execution_payload)?;
         (
             envelope.block_value,
@@ -521,9 +525,11 @@ pub async fn build_on(
         )
     } else {
         // V2 carries the Unzen difficulty in `blockValue`; zero root overrides keep the body's.
-        let envelope: ExecutionPayloadEnvelopeV2 =
-            tokio::time::timeout(timeout, client.request("engine_getPayloadV2", rpc_params![id]))
-                .await??;
+        let envelope: ExecutionPayloadEnvelopeV2 = tokio::time::timeout(
+            timeout,
+            client.request("engine_getPayloadV2", serde_json::json!([id])),
+        )
+        .await??;
         let mut payload = serde_json::to_value(&envelope.execution_payload)?;
         payload["headerDifficulty"] = serde_json::to_value(envelope.block_value)?;
         payload["txHash"] = serde_json::to_value(B256::ZERO)?;
@@ -533,11 +539,11 @@ pub async fn build_on(
     let validator = alethia_reth_rpc::engine::validator::TaikoEngineValidator::new(spec);
     let block =
         <_ as PayloadValidator<TaikoEngineTypes>>::convert_payload_to_block(&validator, data)?;
-    Ok(Built { id, etna, block_value, payload, root, block, attrs })
+    Ok(Built { id, etna, block_value, payload, root, block: Arc::unwrap_or_clone(block), attrs })
 }
 
 pub async fn import(
-    client: &impl ClientT,
+    client: &RpcClient,
     built: &Built,
 ) -> eyre::Result<alloy_rpc_types_engine::PayloadStatus> {
     new_payload(client, built, &built.payload).await
@@ -545,22 +551,22 @@ pub async fn import(
 
 /// Submits `payload` over the `newPayload` version that serves `built`'s fork.
 pub async fn new_payload(
-    client: &impl ClientT,
+    client: &RpcClient,
     built: &Built,
     payload: &Value,
 ) -> eyre::Result<alloy_rpc_types_engine::PayloadStatus> {
     let (method, params) = if built.etna {
         (
             "engine_newPayloadV5",
-            rpc_params![payload, Vec::<B256>::new(), built.root, Vec::<Bytes>::new()],
+            serde_json::json!([payload, Vec::<B256>::new(), built.root, Vec::<Bytes>::new()]),
         )
     } else {
-        ("engine_newPayloadV2", rpc_params![payload])
+        ("engine_newPayloadV2", serde_json::json!([payload]))
     };
     Ok(tokio::time::timeout(Duration::from_secs(30), client.request(method, params)).await??)
 }
 
-pub async fn canonicalize(client: &impl ClientT, genesis: B256, built: &Built) -> eyre::Result<()> {
+pub async fn canonicalize(client: &RpcClient, genesis: B256, built: &Built) -> eyre::Result<()> {
     let status = import(client, built).await?;
     assert!(status.status.is_valid(), "{status:?}");
     let status = fcu(client, genesis, built.block.hash(), None).await?;
@@ -577,7 +583,8 @@ pub async fn execution_witness(
     let http = node.rpc_server_handle().http_client().unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            match http.request("debug_executionWitnessByBlockHash", rpc_params![hash]).await {
+            match http.request("debug_executionWitnessByBlockHash", serde_json::json!([hash])).await
+            {
                 Ok(witness) => break Ok(witness),
                 Err(error) if error.to_string().contains("not ready") => {
                     tokio::time::sleep(Duration::from_millis(20)).await
@@ -596,7 +603,7 @@ pub async fn assert_execution_parity(node: &TestNode, built: &Built) -> eyre::Re
     use alethia_reth_block::derived_block::{assemble_filtered_block, execute_derived_block};
     use alethia_reth_chainspec::hardfork::TaikoHardforks;
     use reth_chainspec::EthChainSpec;
-    use reth_revm::database::StateProviderDatabase;
+    use reth_evm::database::StateProviderDatabase;
     use reth_storage_api::{
         HeaderProvider, StateProvider, StateProviderFactory, StateRootProvider,
     };
@@ -621,10 +628,10 @@ pub async fn assert_execution_parity(node: &TestNode, built: &Built) -> eyre::Re
         Duration::from_secs(30),
         http.request(
             "debug_executionWitnessForTxList",
-            rpc_params![
+            serde_json::json!([
                 alloy_eips::BlockId::hash(built.block.hash()),
                 built.attrs.block_metadata.tx_list.clone().unwrap()
-            ],
+            ]),
         ),
     )
     .await??;

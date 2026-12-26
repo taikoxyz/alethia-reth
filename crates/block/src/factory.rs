@@ -1,3 +1,4 @@
+//! Creates Taiko executors that share the block context with the assembler.
 use std::{
     borrow::Cow,
     sync::{
@@ -6,17 +7,14 @@ use std::{
     },
 };
 
-use alloy_consensus::{Header, TransactionEnvelope};
-use alloy_evm::{
-    EvmFactory,
-    block::{BlockExecutorFactory, StateDB},
-    eth::{EthTxResult, receipt_builder::ReceiptBuilder},
-};
+use alethia_reth_evm::evm::{TaikoEvm, TaikoEvmTypes};
+use alloy_consensus::Header;
 use alloy_primitives::{B256, Bytes, U256};
 use alloy_rpc_types_eth::Withdrawals;
 use reth_chainspec::EthChainSpec;
-use reth_evm_ethereum::RethReceiptBuilder;
-use reth_revm::Inspector;
+use reth_ethereum_primitives::{Receipt, TransactionSigned};
+use reth_evm::{BlockExecutorFactory, DynDatabase};
+use reth_evm_ethereum::{EthEvmEnv, RethReceiptBuilder};
 
 use crate::executor::TaikoBlockExecutor;
 use alethia_reth_chainspec::spec::{TaikoChainSpec, TaikoExecutorSpec};
@@ -79,8 +77,7 @@ pub struct TaikoBlockExecutorFactory<
 }
 
 impl<R, Spec, EvmFactory> TaikoBlockExecutorFactory<R, Spec, EvmFactory> {
-    /// Creates a new [`EthBlockExecutorFactory`] with the given spec, [`EvmFactory`], and
-    /// [`ReceiptBuilder`].
+    /// Binds the chain rules and receipt builder to the EVM factory.
     pub const fn new(receipt_builder: R, spec: Spec, evm_factory: EvmFactory) -> Self {
         Self { receipt_builder, spec, evm_factory }
     }
@@ -109,45 +106,44 @@ where
 {
     /// The EVM factory used by the executor.
     type EvmFactory = TaikoEvmFactory;
-    /// Context required for block execution.
-    ///
-    /// This is similar to [`crate::EvmEnv`], but only contains context unrelated to EVM and
-    /// required for execution of an entire block.
+    /// Execution rules and transaction format used by the Taiko EVM.
+    type EvmTypes = TaikoEvmTypes;
+    /// Header-dependent runtime configuration.
+    type EvmEnv = EthEvmEnv<TaikoEvmTypes>;
+    /// The EVM may borrow its database for the lifetime of the block.
+    type Evm<'a> = TaikoEvm<'a>;
+    /// Context shared between execution and header assembly.
     type ExecutionCtx<'a> = TaikoBlockExecutionCtx<'a>;
-    /// Transaction type used by the executor.
-    type Transaction = <RethReceiptBuilder as ReceiptBuilder>::Transaction;
-    /// Receipt type produced by the executor.
-    type Receipt = <RethReceiptBuilder as ReceiptBuilder>::Receipt;
-    /// Result produced by executors for each transaction.
-    type TxExecutionResult = EthTxResult<
-        <TaikoEvmFactory as EvmFactory>::HaltReason,
-        <<RethReceiptBuilder as ReceiptBuilder>::Transaction as TransactionEnvelope>::TxType,
-    >;
-    /// Executor type created by this factory.
-    type Executor<'a, DB: StateDB, I: Inspector<<TaikoEvmFactory as EvmFactory>::Context<DB>>> =
-        TaikoBlockExecutor<
-            'a,
-            <TaikoEvmFactory as EvmFactory>::Evm<DB, I>,
-            Spec,
-            &'a RethReceiptBuilder,
-        >;
+    /// Signed Ethereum transaction accepted by Taiko.
+    type Transaction = TransactionSigned;
+    /// Canonical typed receipt for a committed transaction.
+    type Receipt = Receipt;
+    /// Executor tracking this block's gas and state.
+    type Executor<'a> = TaikoBlockExecutor<'a, Spec>;
 
-    /// Reference to EVM factory used by the executor.
+    /// Reference to the EVM factory used by the executor.
     fn evm_factory(&self) -> &Self::EvmFactory {
         &self.evm_factory
     }
 
-    /// Creates an Taiko block executor with given EVM and execution context.
-    fn create_executor<'a, DB, I>(
-        &'a self,
-        evm: <TaikoEvmFactory as EvmFactory>::Evm<DB, I>,
-        ctx: Self::ExecutionCtx<'a>,
-    ) -> Self::Executor<'a, DB, I>
+    /// Builds an EVM over the caller's database with Taiko execution rules.
+    fn evm_with_env<'a, DB>(&self, db: DB, env: Self::EvmEnv) -> Self::Evm<'a>
     where
-        DB: StateDB,
-        I: Inspector<<TaikoEvmFactory as EvmFactory>::Context<DB>>,
+        DB: DynDatabase + 'a,
     {
-        TaikoBlockExecutor::new(evm, ctx, self.spec.clone(), &self.receipt_builder)
+        self.evm_factory.create_evm(db, env)
+    }
+
+    /// Starts a new block on the supplied EVM and execution context.
+    fn create_executor<'a>(
+        &'a self,
+        evm: Self::Evm<'a>,
+        ctx: Self::ExecutionCtx<'a>,
+    ) -> Self::Executor<'a>
+    where
+        Self: 'a,
+    {
+        TaikoBlockExecutor::new(evm, ctx, self.spec.clone(), self.receipt_builder)
     }
 }
 

@@ -1,4 +1,4 @@
-toolchain := "1.99.0"
+toolchain := "1.100.0"
 fmt_toolchain := "nightly"
 
 fmt:

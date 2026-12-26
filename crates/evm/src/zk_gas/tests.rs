@@ -1,29 +1,22 @@
 //! Tests for fork-scoped zk gas schedule selection.
 
-use alloy_evm::{Evm as AlloyEvm, EvmEnv, EvmFactory};
-use alloy_primitives::{Address, address};
-use reth_revm::{
-    Inspector,
-    context::{
-        TxEnv,
-        result::{ExecutionResult, HaltReason, OutOfGasError},
-    },
-    db::InMemoryDB,
-    inspector::NoOpInspector,
-    interpreter::{
-        CallInputs, CallOutcome, CreateInputs, CreateOutcome, Interpreter, InterpreterAction,
-        interpreter::EthInterpreter,
-        interpreter_types::{Jumps, LoopControl},
-    },
-    primitives::{Bytes, TxKind},
-    state::{AccountInfo, Bytecode, bytecode::opcode},
+use alloy_consensus::{TxLegacy, transaction::Recovered};
+use alloy_primitives::{Address, Bytes, TxKind, U256, address};
+use evm2::{
+    AccountInfo, ExecutedTx, Inspector, NoopInspector, Version,
+    bytecode::Bytecode,
+    env::BlockEnvExt,
+    ethereum::{RecoveredTxEnvelope, TxEnvelope},
+    evm::InMemoryDB,
+    interpreter::{InstrStop, Interpreter, Message, MessageResult, op as opcode},
+    registry::HandlerError,
 };
-use revm_database_interface::{
-    BENCH_CALLER, BENCH_CALLER_BALANCE, BENCH_TARGET, BENCH_TARGET_BALANCE,
-};
+use reth_evm_ethereum::EthEvmEnv;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use crate::{alloy::TaikoZkGasEvm, factory::TaikoEvmFactory, spec::TaikoSpecId};
+use crate::{
+    alloy::TaikoZkGasEvm, evm::TaikoEvmTypes, factory::TaikoEvmFactory, spec::TaikoSpecId,
+};
 
 use super::{
     adapter::ZK_GAS_LIMIT_ERR,
@@ -31,6 +24,10 @@ use super::{
     schedule::{FAILSAFE_MULTIPLIER, ZkGasSchedule, schedule_for},
     unzen::{TX_INTRINSIC_ZK_GAS, UNZEN_ZK_GAS_SCHEDULE},
 };
+
+const BENCH_CALLER: Address = Address::repeat_byte(0xee);
+const BENCH_TARGET: Address = Address::repeat_byte(0xff);
+const BENCH_BALANCE: U256 = U256::from_limbs([10_000_000_000_000_000, 0, 0, 0]);
 
 const EXPECTED_SPAWN_OPCODES: [u8; 6] = [0xf0, 0xf1, 0xf2, 0xf4, 0xf5, 0xfa];
 
@@ -261,51 +258,69 @@ struct StepProbe {
 
 #[derive(Default, Debug)]
 struct StepGasProbeInspector {
-    gas_remaining: u64,
+    pending: Vec<(usize, u64)>,
     steps: Vec<StepProbe>,
     call_targets: Vec<Address>,
     create_count: usize,
     precompile_gas_used: Option<u64>,
 }
 
-impl<CTX> Inspector<CTX, EthInterpreter> for StepGasProbeInspector {
-    fn initialize_interp(&mut self, interp: &mut Interpreter<EthInterpreter>, _context: &mut CTX) {
-        self.gas_remaining = interp.gas.limit();
-    }
-
-    fn step(&mut self, interp: &mut Interpreter<EthInterpreter>, _context: &mut CTX) {
-        self.gas_remaining = interp.gas.remaining();
+impl Inspector<TaikoEvmTypes> for StepGasProbeInspector {
+    fn step(&mut self, interp: &mut Interpreter<'_, '_, TaikoEvmTypes>) {
+        self.pending.push((self.steps.len(), interp.gas().remaining()));
         self.steps.push(StepProbe {
-            opcode: interp.bytecode.opcode(),
+            opcode: interp.opcode(),
             raw_gas: 0,
             selected_new_frame: false,
         });
     }
 
-    fn step_end(&mut self, interp: &mut Interpreter<EthInterpreter>, _context: &mut CTX) {
-        let remaining = interp.gas.remaining();
-        let last = self.steps.last_mut().expect("step recorded");
-        last.raw_gas = self.gas_remaining.saturating_sub(remaining);
-        last.selected_new_frame =
-            matches!(interp.bytecode.action(), Some(InterpreterAction::NewFrame(_)));
-        self.gas_remaining = remaining;
-    }
-
-    fn call(&mut self, _context: &mut CTX, inputs: &mut CallInputs) -> Option<CallOutcome> {
-        self.call_targets.push(inputs.bytecode_address);
-        None
-    }
-
-    fn call_end(&mut self, _context: &mut CTX, inputs: &CallInputs, outcome: &mut CallOutcome) {
-        if outcome.was_precompile_called {
-            self.precompile_gas_used =
-                Some(inputs.gas_limit.saturating_sub(outcome.result.gas.remaining()));
+    fn step_end(&mut self, interp: &mut Interpreter<'_, '_, TaikoEvmTypes>) {
+        let (index, before) = self.pending.pop().expect("step recorded");
+        if !self.steps[index].selected_new_frame {
+            self.steps[index].raw_gas = before.saturating_sub(interp.gas().remaining());
         }
     }
 
-    fn create(&mut self, _context: &mut CTX, _inputs: &mut CreateInputs) -> Option<CreateOutcome> {
+    fn call(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, TaikoEvmTypes>,
+        inputs: &mut Message<TaikoEvmTypes>,
+    ) -> Option<MessageResult<TaikoEvmTypes>> {
+        self.record_dispatch(interp);
+        self.call_targets.push(inputs.call_target);
+        None
+    }
+
+    fn call_end(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, TaikoEvmTypes>,
+        inputs: &Message<TaikoEvmTypes>,
+        outcome: &mut MessageResult<TaikoEvmTypes>,
+    ) {
+        if interp.host().precompiles().contains(&inputs.call_target) {
+            self.precompile_gas_used =
+                Some(inputs.gas_limit.saturating_sub(outcome.gas.remaining()));
+        }
+    }
+
+    fn create(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, TaikoEvmTypes>,
+        _inputs: &mut Message<TaikoEvmTypes>,
+    ) -> Option<MessageResult<TaikoEvmTypes>> {
+        self.record_dispatch(interp);
         self.create_count += 1;
         None
+    }
+}
+
+impl StepGasProbeInspector {
+    fn record_dispatch(&mut self, interp: &Interpreter<'_, '_, TaikoEvmTypes>) {
+        if let Some(&(index, before)) = self.pending.last() {
+            self.steps[index].selected_new_frame = true;
+            self.steps[index].raw_gas = before.saturating_sub(interp.gas().remaining());
+        }
     }
 }
 
@@ -314,11 +329,16 @@ struct PrecompileGasMutatingInspector {
     observed_precompile: bool,
 }
 
-impl<CTX> Inspector<CTX, EthInterpreter> for PrecompileGasMutatingInspector {
-    fn call_end(&mut self, _context: &mut CTX, _inputs: &CallInputs, outcome: &mut CallOutcome) {
-        if outcome.was_precompile_called {
+impl Inspector<TaikoEvmTypes> for PrecompileGasMutatingInspector {
+    fn call_end(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, TaikoEvmTypes>,
+        inputs: &Message<TaikoEvmTypes>,
+        outcome: &mut MessageResult<TaikoEvmTypes>,
+    ) {
+        if interp.host().precompiles().contains(&inputs.call_target) {
             self.observed_precompile = true;
-            outcome.result.gas.set_remaining(0);
+            outcome.gas.set_remaining(0);
         }
     }
 }
@@ -332,10 +352,10 @@ fn unzen_adapter_uses_spawn_estimate_for_precompile_dispatch() {
         StepGasProbeInspector::default(),
     );
 
-    evm.transact(tx_env(100_000)).expect("Unzen tx should execute");
+    let _ = evm.call_tx(&tx_env(100_000)).expect("Unzen tx should execute");
 
-    let meter = evm.meter().expect("Unzen should install a meter");
-    let probe = evm.inspector();
+    let zk_gas_used = evm.meter().expect("Unzen should install a meter").tx_zk_gas_used();
+    let probe = evm.inspector_mut::<StepGasProbeInspector>().unwrap();
     let precompile_gas_used = probe.precompile_gas_used.expect("precompile gas recorded");
 
     let expected = probe.steps.iter().fold(
@@ -365,24 +385,24 @@ fn unzen_adapter_uses_spawn_estimate_for_precompile_dispatch() {
             .any(|step| { step.opcode == opcode::STATICCALL && step.selected_new_frame })
     );
     assert!(probe.call_targets.contains(&Address::with_last_byte(0x04)));
-    assert_eq!(meter.tx_zk_gas_used(), expected);
-    assert_ne!(meter.tx_zk_gas_used(), naive_expected);
+    assert_eq!(zk_gas_used, expected);
+    assert_ne!(zk_gas_used, naive_expected);
 }
 
 #[test]
 fn production_metered_path_matches_inspector_path_for_precompile_dispatch() {
     let mut production_evm = TaikoEvmFactory
         .create_evm(db_with_contract(staticcall_identity_bytecode()), evm_env(TaikoSpecId::UNZEN));
-    production_evm.transact(tx_env(100_000)).expect("production path should execute");
+    let _ = production_evm.call_tx(&tx_env(100_000)).expect("production path should execute");
     let production_zk_gas =
         production_evm.meter().expect("production path should install a meter").tx_zk_gas_used();
 
     let mut inspector_evm = TaikoEvmFactory.create_evm_with_inspector(
         db_with_contract(staticcall_identity_bytecode()),
         evm_env(TaikoSpecId::UNZEN),
-        NoOpInspector {},
+        NoopInspector::default(),
     );
-    inspector_evm.transact(tx_env(100_000)).expect("inspector path should execute");
+    let _ = inspector_evm.call_tx(&tx_env(100_000)).expect("inspector path should execute");
     let inspector_zk_gas =
         inspector_evm.meter().expect("inspector path should install a meter").tx_zk_gas_used();
 
@@ -394,9 +414,10 @@ fn precompile_metering_snapshots_gas_before_inner_call_end_mutation() {
     let mut baseline_evm = TaikoEvmFactory.create_evm_with_inspector(
         db_with_contract(staticcall_identity_bytecode()),
         evm_env(TaikoSpecId::UNZEN),
-        NoOpInspector {},
+        NoopInspector::default(),
     );
-    baseline_evm.transact(tx_env(100_000)).expect("baseline precompile call should execute");
+    let _ =
+        baseline_evm.call_tx(&tx_env(100_000)).expect("baseline precompile call should execute");
     let baseline_zk_gas =
         baseline_evm.meter().expect("baseline path should install a meter").tx_zk_gas_used();
 
@@ -405,11 +426,14 @@ fn precompile_metering_snapshots_gas_before_inner_call_end_mutation() {
         evm_env(TaikoSpecId::UNZEN),
         PrecompileGasMutatingInspector::default(),
     );
-    mutating_evm.transact(tx_env(100_000)).expect("mutating inspector path should execute");
+    let _ = mutating_evm.call_tx(&tx_env(100_000)).expect("mutating inspector path should execute");
     let mutated_zk_gas =
         mutating_evm.meter().expect("mutating path should install a meter").tx_zk_gas_used();
 
-    assert!(mutating_evm.inspector().observed_precompile, "test must mutate a precompile result");
+    assert!(
+        mutating_evm.inspector_mut::<PrecompileGasMutatingInspector>().unwrap().observed_precompile,
+        "test must mutate a precompile result"
+    );
     assert_eq!(
         mutated_zk_gas, baseline_zk_gas,
         "inner inspector output mutation must not rewrite completed precompile work"
@@ -417,19 +441,48 @@ fn precompile_metering_snapshots_gas_before_inner_call_end_mutation() {
 }
 
 #[test]
+fn overridden_precompile_pays_the_wrapper_only() {
+    struct OverrideIdentity;
+
+    impl Inspector<TaikoEvmTypes> for OverrideIdentity {
+        fn call(
+            &mut self,
+            _interp: &mut Interpreter<'_, '_, TaikoEvmTypes>,
+            inputs: &mut Message<TaikoEvmTypes>,
+        ) -> Option<MessageResult<TaikoEvmTypes>> {
+            (inputs.call_target == Address::with_last_byte(4)).then(|| {
+                evm2::interpreter::MessageResultExt {
+                    stop: InstrStop::Return,
+                    ..Default::default()
+                }
+            })
+        }
+    }
+
+    let mut evm = TaikoEvmFactory.create_evm_with_inspector(
+        db_with_contract(staticcall_identity_bytecode()),
+        evm_env(TaikoSpecId::UNZEN),
+        OverrideIdentity,
+    );
+    assert!(evm.call_tx(&tx_env(100_000)).unwrap().is_success());
+    // Five PUSH1s, one PUSH2 and one STATICCALL. The override spent no native gas.
+    assert_eq!(evm.meter().unwrap().tx_zk_gas_used(), 5 * 27 + 24 + 3_500 * 23);
+}
+
+#[test]
 fn production_metered_path_matches_inspector_path_for_ordinary_opcodes() {
     let mut production_evm = TaikoEvmFactory
         .create_evm(db_with_contract(simple_arithmetic_bytecode()), evm_env(TaikoSpecId::UNZEN));
-    production_evm.transact(tx_env(100_000)).expect("production path should execute");
+    let _ = production_evm.call_tx(&tx_env(100_000)).expect("production path should execute");
     let production_zk_gas =
         production_evm.meter().expect("production path should install a meter").tx_zk_gas_used();
 
     let mut inspector_evm = TaikoEvmFactory.create_evm_with_inspector(
         db_with_contract(simple_arithmetic_bytecode()),
         evm_env(TaikoSpecId::UNZEN),
-        NoOpInspector {},
+        NoopInspector::default(),
     );
-    inspector_evm.transact(tx_env(100_000)).expect("inspector path should execute");
+    let _ = inspector_evm.call_tx(&tx_env(100_000)).expect("inspector path should execute");
     let inspector_zk_gas =
         inspector_evm.meter().expect("inspector path should install a meter").tx_zk_gas_used();
 
@@ -478,27 +531,23 @@ fn metered_paths_handle_length_operands_consistently() {
                 let db = db_with_contract(bytecode.clone());
                 let env = evm_env(TaikoSpecId::UNZEN);
                 let mut evm = if inspected {
-                    TaikoEvmFactory.create_evm_with_inspector(db, env, NoOpInspector {})
+                    TaikoEvmFactory.create_evm_with_inspector(db, env, NoopInspector::default())
                 } else {
                     TaikoEvmFactory.create_evm(db, env)
                 };
-                let result = evm.transact(tx_env(100_000)).expect("length operand tx executes");
+                let result = evm.call_tx(&tx_env(100_000)).expect("length operand tx executes");
                 let expected_halt = if length >= 1 << 64 {
-                    Some(HaltReason::OutOfGas(OutOfGasError::InvalidOperand))
+                    Some(InstrStop::InvalidOperandOOG)
                 } else if length >= (1 << 32) - 1 {
-                    Some(HaltReason::OutOfGas(OutOfGasError::Basic))
+                    Some(InstrStop::OutOfGas)
                 } else {
                     None
                 };
                 let label = format!("opcode {op:#x}, length {length}, inspected {inspected}");
                 if let Some(expected) = expected_halt {
-                    assert!(
-                        matches!(&result.result, ExecutionResult::Halt { reason, .. } if *reason == expected),
-                        "{label}: {:?}",
-                        result.result,
-                    );
+                    assert!(result.is_halt() && result.stop == expected, "{label}: {:?}", result,);
                 } else {
-                    assert!(result.result.is_success(), "{label}: {:?}", result.result);
+                    assert!(result.is_success(), "{label}: {:?}", result);
                 }
                 assert_eq!(
                     evm.meter().expect("Unzen meter").tx_zk_gas_used(),
@@ -526,7 +575,7 @@ fn length_operand_failures_preserve_validation_order() {
         let expected = 27 + static_zk_gas;
         assert_eq!(
             metered_paths_zk_gas_for_halting_tx(code, 100_000, |reason| {
-                matches!(reason, HaltReason::StackUnderflow)
+                matches!(reason, InstrStop::StackUnderflow)
             }),
             (expected, expected),
             "opcode {op:#x}",
@@ -546,7 +595,7 @@ fn length_operand_failures_preserve_validation_order() {
     ]));
     assert_eq!(
         metered_paths_zk_gas_for_halting_tx(log.clone(), 100_000, |reason| {
-            matches!(reason, HaltReason::OutOfGas(OutOfGasError::Basic))
+            matches!(reason, InstrStop::OutOfGas)
         }),
         (158_043, 158_043), // 27 + 26 + (79_000 - 5) * 2
     );
@@ -571,11 +620,11 @@ fn length_operand_failures_preserve_validation_order() {
         insert_contract(&mut db, child, log.clone());
         let env = evm_env(TaikoSpecId::UNZEN);
         let mut evm = if inspected {
-            TaikoEvmFactory.create_evm_with_inspector(db, env, NoOpInspector {})
+            TaikoEvmFactory.create_evm_with_inspector(db, env, NoopInspector::default())
         } else {
             TaikoEvmFactory.create_evm(db, env)
         };
-        assert!(evm.transact(tx_env(100_000)).expect("static call executes").result.is_success());
+        assert!(evm.call_tx(&tx_env(100_000)).expect("static call executes").is_success());
         // Parent pushes: 155; STATICCALL: 3_500 * 23; child pushes: 53; static LOG4: 375 * 2.
         assert_eq!(evm.meter().unwrap().tx_zk_gas_used(), 81_458);
     }
@@ -761,7 +810,7 @@ fn metered_paths_select_identical_raw_gas_for_all_spawn_and_nonspawn_actions() {
         let mut plain =
             TaikoEvmFactory.create_evm(spawn_case_db(family, child), evm_env(TaikoSpecId::UNZEN));
         let plain_result = plain
-            .transact(tx_env(500_000))
+            .call_tx(&tx_env(500_000))
             .unwrap_or_else(|err| panic!("{} plain spawn failed: {err}", family.name()));
         let plain_zk_gas = plain.meter().expect("plain meter").tx_zk_gas_used();
 
@@ -771,19 +820,19 @@ fn metered_paths_select_identical_raw_gas_for_all_spawn_and_nonspawn_actions() {
             StepGasProbeInspector::default(),
         );
         let inspected_result = inspected
-            .transact(tx_env(500_000))
+            .call_tx(&tx_env(500_000))
             .unwrap_or_else(|err| panic!("{} inspected spawn failed: {err}", family.name()));
         let inspected_zk_gas = inspected.meter().expect("inspected meter").tx_zk_gas_used();
-        let probe = inspected.inspector();
+        let probe = inspected.inspector_mut::<StepGasProbeInspector>().unwrap();
         let spawn_step = probe
             .steps
             .iter()
             .find(|step| step.opcode == family.opcode())
             .unwrap_or_else(|| panic!("{} step was not observed", family.name()));
 
-        assert!(plain_result.result.is_success(), "{} plain result", family.name());
-        assert!(inspected_result.result.is_success(), "{} inspected result", family.name());
-        assert!(spawn_step.selected_new_frame, "{} must select NewFrame", family.name());
+        assert!(plain_result.is_success(), "{} plain result", family.name());
+        assert!(inspected_result.is_success(), "{} inspected result", family.name());
+        assert!(spawn_step.selected_new_frame, "{} must dispatch a child", family.name());
         assert_ne!(
             spawn_step.raw_gas,
             family.spawn_raw_gas(schedule),
@@ -798,7 +847,7 @@ fn metered_paths_select_identical_raw_gas_for_all_spawn_and_nonspawn_actions() {
         let mut plain = TaikoEvmFactory
             .create_evm(db_with_contract(failing.clone()), evm_env(TaikoSpecId::UNZEN));
         let plain_result = plain
-            .transact(tx_env(100_000))
+            .call_tx(&tx_env(100_000))
             .unwrap_or_else(|err| panic!("{} plain nonspawn errored: {err}", family.name()));
         let plain_zk_gas = plain.meter().expect("plain meter").tx_zk_gas_used();
 
@@ -808,14 +857,14 @@ fn metered_paths_select_identical_raw_gas_for_all_spawn_and_nonspawn_actions() {
             StepGasProbeInspector::default(),
         );
         let inspected_result = inspected
-            .transact(tx_env(100_000))
+            .call_tx(&tx_env(100_000))
             .unwrap_or_else(|err| panic!("{} inspected nonspawn errored: {err}", family.name()));
         let inspected_zk_gas = inspected.meter().expect("inspected meter").tx_zk_gas_used();
-        let probe = inspected.inspector();
+        let probe = inspected.inspector_mut::<StepGasProbeInspector>().unwrap();
         let failed_step = probe.steps.first().expect("failing opcode step");
 
-        assert!(matches!(plain_result.result, ExecutionResult::Halt { .. }));
-        assert!(matches!(inspected_result.result, ExecutionResult::Halt { .. }));
+        assert!(plain_result.is_halt());
+        assert!(inspected_result.is_halt());
         assert!(!failed_step.selected_new_frame, "{} must not spawn", family.name());
         assert_ne!(
             failed_step.raw_gas,
@@ -842,7 +891,7 @@ fn metered_paths_match_for_dynamic_opcode_and_custom_inspector_composition() {
     ]));
     let mut plain =
         TaikoEvmFactory.create_evm(db_with_contract(dynamic.clone()), evm_env(TaikoSpecId::UNZEN));
-    plain.transact(tx_env(100_000)).expect("plain dynamic opcode execution");
+    let _ = plain.call_tx(&tx_env(100_000)).expect("plain dynamic opcode execution");
     let plain_zk_gas = plain.meter().expect("plain meter").tx_zk_gas_used();
 
     let mut inspected = TaikoEvmFactory.create_evm_with_inspector(
@@ -850,9 +899,9 @@ fn metered_paths_match_for_dynamic_opcode_and_custom_inspector_composition() {
         evm_env(TaikoSpecId::UNZEN),
         StepGasProbeInspector::default(),
     );
-    inspected.transact(tx_env(100_000)).expect("inspected dynamic opcode execution");
+    let _ = inspected.call_tx(&tx_env(100_000)).expect("inspected dynamic opcode execution");
     let inspected_zk_gas = inspected.meter().expect("inspected meter").tx_zk_gas_used();
-    let probe = inspected.inspector();
+    let probe = inspected.inspector_mut::<StepGasProbeInspector>().unwrap();
     let keccak = probe
         .steps
         .iter()
@@ -879,17 +928,18 @@ fn assert_spawn_limit_rejected_before_dispatch(family: SpawnFamily) {
         StepGasProbeInspector::default(),
     );
     inspected.reserve_block_zk_gas(reserved).expect("inspected reserve fits");
-    let inspected_result = inspected.transact(tx_env(500_000));
+    let inspected_result = inspected.call_tx(&tx_env(500_000));
     let inspected_zk_gas = inspected.meter().expect("inspected meter").tx_zk_gas_used();
-    let dispatched = family.was_dispatched(inspected.inspector(), child);
+    let dispatched =
+        family.was_dispatched(inspected.inspector_mut::<StepGasProbeInspector>().unwrap(), child);
 
     let mut plain =
         TaikoEvmFactory.create_evm(spawn_case_db(family, child), evm_env(TaikoSpecId::UNZEN));
     plain.reserve_block_zk_gas(reserved).expect("plain reserve fits");
-    let plain_run = catch_unwind(AssertUnwindSafe(|| plain.transact(tx_env(500_000))));
+    let plain_run = catch_unwind(AssertUnwindSafe(|| plain.call_tx(&tx_env(500_000))));
     assert!(
         plain_run.is_ok(),
-        "{} plain path must replace its pending NewFrame without a debug assertion",
+        "{} plain path must refuse dispatch without a debug assertion",
         family.name()
     );
     let plain_result = plain_run.expect("panic checked above");
@@ -897,8 +947,13 @@ fn assert_spawn_limit_rejected_before_dispatch(family: SpawnFamily) {
 
     let inspected_error = inspected_result.expect_err("inspected wrapper charge must be fatal");
     let plain_error = plain_result.expect_err("plain wrapper charge must be fatal");
-    assert_eq!(inspected_error.to_string(), ZK_GAS_LIMIT_ERR, "{}", family.name());
-    assert_eq!(plain_error.to_string(), ZK_GAS_LIMIT_ERR, "{}", family.name());
+    for err in [inspected_error, plain_error] {
+        assert!(
+            matches!(err, HandlerError::Fatal(ref message) if message.to_string() == ZK_GAS_LIMIT_ERR),
+            "{}: {err}",
+            family.name()
+        );
+    }
     assert!(!dispatched, "{} must not dispatch child work", family.name());
     assert_eq!(inspected_zk_gas, family.prefix_zk_gas(schedule), "{}", family.name());
     assert_eq!(plain_zk_gas, inspected_zk_gas, "{} fatal parity", family.name());
@@ -928,11 +983,11 @@ fn transact_meters_each_run_from_zero_on_a_reused_evm() {
     let mut evm = TaikoEvmFactory
         .create_evm(db_with_contract(simple_arithmetic_bytecode()), evm_env(TaikoSpecId::UNZEN));
 
-    evm.transact(tx_env(100_000)).expect("first run should execute");
+    let _ = evm.call_tx(&tx_env(100_000)).expect("first run should execute");
     let first_run = evm.meter().expect("Unzen should install a meter").tx_zk_gas_used();
     assert!(first_run > 0, "the metered run must charge zk gas");
 
-    evm.transact(tx_env(100_000)).expect("second run should execute");
+    let _ = evm.call_tx(&tx_env(100_000)).expect("second run should execute");
     let second_run = evm.meter().expect("Unzen should install a meter").tx_zk_gas_used();
 
     assert_eq!(
@@ -947,14 +1002,14 @@ fn inspected_transact_meters_each_run_from_zero_on_a_reused_evm() {
     let mut evm = TaikoEvmFactory.create_evm_with_inspector(
         db_with_contract(simple_arithmetic_bytecode()),
         evm_env(TaikoSpecId::UNZEN),
-        NoOpInspector {},
+        NoopInspector::default(),
     );
 
-    evm.transact(tx_env(100_000)).expect("first run should execute");
+    let _ = evm.call_tx(&tx_env(100_000)).expect("first run should execute");
     let first_run = evm.meter().expect("Unzen should install a meter").tx_zk_gas_used();
     assert!(first_run > 0, "the metered run must charge zk gas");
 
-    evm.transact(tx_env(100_000)).expect("second run should execute");
+    let _ = evm.call_tx(&tx_env(100_000)).expect("second run should execute");
     let second_run = evm.meter().expect("Unzen should install a meter").tx_zk_gas_used();
 
     assert_eq!(
@@ -972,11 +1027,11 @@ fn disabled_per_transact_reset_preserves_executor_accumulation_semantics() {
         .create_evm(db_with_contract(simple_arithmetic_bytecode()), evm_env(TaikoSpecId::UNZEN));
     evm.set_per_transact_zk_gas_reset_enabled(false);
 
-    evm.transact(tx_env(100_000)).expect("first run should execute");
+    let _ = evm.call_tx(&tx_env(100_000)).expect("first run should execute");
     let first_run = evm.meter().expect("Unzen should install a meter").tx_zk_gas_used();
     assert!(first_run > 0, "the metered run must charge zk gas");
 
-    evm.transact(tx_env(100_000)).expect("second run should execute");
+    let _ = evm.call_tx(&tx_env(100_000)).expect("second run should execute");
     let second_run = evm.meter().expect("Unzen should install a meter").tx_zk_gas_used();
 
     assert_eq!(
@@ -988,9 +1043,7 @@ fn disabled_per_transact_reset_preserves_executor_accumulation_semantics() {
 
 #[test]
 fn reset_clears_step_bookkeeping_after_a_limit_exceeded_nested_call() {
-    // A zk gas limit hit inside a nested call aborts execution with per-frame step snapshots still
-    // populated. The per-transact reset must drop that bookkeeping so the next transaction starts
-    // from a clean metering state.
+    // A nested abort must leave no pending step that could charge into the next transaction.
     let cheap_target = Address::with_last_byte(0xEE);
 
     assert_no_step_bookkeeping_leak_across_transacts(
@@ -1019,20 +1072,22 @@ fn assert_no_step_bookkeeping_leak_across_transacts(
     let mut evm = TaikoEvmFactory.create_evm_with_inspector(
         nested_limit_db(cheap_target, buster_bytecode.clone()),
         evm_env(TaikoSpecId::UNZEN),
-        NoOpInspector {},
+        NoopInspector::default(),
     );
-    let err = evm.transact(tx_env(16_000_000)).expect_err("nested call must bust the limit");
+    let err = evm.call_tx(&tx_env(16_000_000)).expect_err("nested call must bust the limit");
     assert!(err.to_string().contains(ZK_GAS_LIMIT_ERR), "unexpected error: {err}");
 
-    evm.transact(cheap_tx_env(cheap_target)).expect("cheap tx should execute after the failure");
+    let _ = evm
+        .call_tx(&cheap_tx_env(cheap_target))
+        .expect("cheap tx should execute after the failure");
     let reused = evm.meter().expect("Unzen should install a meter").tx_zk_gas_used();
 
     let mut fresh_evm = TaikoEvmFactory.create_evm_with_inspector(
         nested_limit_db(cheap_target, buster_bytecode),
         evm_env(TaikoSpecId::UNZEN),
-        NoOpInspector {},
+        NoopInspector::default(),
     );
-    fresh_evm.transact(cheap_tx_env(cheap_target)).expect("cheap tx should execute");
+    let _ = fresh_evm.call_tx(&cheap_tx_env(cheap_target)).expect("cheap tx should execute");
     let fresh = fresh_evm.meter().expect("Unzen should install a meter").tx_zk_gas_used();
 
     assert_eq!(
@@ -1051,27 +1106,27 @@ fn reused_evm_replays_a_heavy_tx_without_tripping_the_block_limit() {
 
     for run in 0..4u32 {
         let result = evm
-            .transact(tx_env(5_000_000))
+            .call_tx(&tx_env(5_000_000))
             .unwrap_or_else(|err| panic!("run {run} must not hit the zk gas limit: {err}"));
-        assert!(result.result.is_success(), "run {run} must succeed: {:?}", result.result);
+        assert!(result.is_success(), "run {run} must succeed: {:?}", result);
     }
 }
 
-/// Executes `bytecode` on Unzen through the production (no-inspector) and the inspected
+/// Executes `bytecode` on Unzen through the production (no user inspector) and the inspected
 /// metered path, asserting both halt with `expected_halt` and returning the per-tx zk gas
 /// charged by each.
 fn metered_paths_zk_gas_for_halting_tx(
     bytecode: Bytecode,
     gas_limit: u64,
-    expected_halt: fn(&HaltReason) -> bool,
+    expected_halt: fn(&InstrStop) -> bool,
 ) -> (u64, u64) {
     let mut production_evm =
         TaikoEvmFactory.create_evm(db_with_contract(bytecode.clone()), evm_env(TaikoSpecId::UNZEN));
-    let result = production_evm.transact(tx_env(gas_limit)).expect("production path executes");
+    let result = production_evm.call_tx(&tx_env(gas_limit)).expect("production path executes");
     assert!(
-        matches!(&result.result, ExecutionResult::Halt { reason, .. } if expected_halt(reason)),
+        result.is_halt() && expected_halt(&result.stop),
         "production path halted unexpectedly: {:?}",
-        result.result,
+        result,
     );
     let production_zk_gas =
         production_evm.meter().expect("production path installs a meter").tx_zk_gas_used();
@@ -1079,13 +1134,13 @@ fn metered_paths_zk_gas_for_halting_tx(
     let mut inspector_evm = TaikoEvmFactory.create_evm_with_inspector(
         db_with_contract(bytecode),
         evm_env(TaikoSpecId::UNZEN),
-        NoOpInspector {},
+        NoopInspector::default(),
     );
-    let result = inspector_evm.transact(tx_env(gas_limit)).expect("inspector path executes");
+    let result = inspector_evm.call_tx(&tx_env(gas_limit)).expect("inspector path executes");
     assert!(
-        matches!(&result.result, ExecutionResult::Halt { reason, .. } if expected_halt(reason)),
+        result.is_halt() && expected_halt(&result.stop),
         "inspector path halted unexpectedly: {:?}",
-        result.result,
+        result,
     );
     let inspector_zk_gas =
         inspector_evm.meter().expect("inspector path installs a meter").tx_zk_gas_used();
@@ -1097,10 +1152,7 @@ fn metered_paths_zk_gas_for_halting_tx(
 fn metered_paths_charge_forfeited_gas_for_an_oog_halting_step() {
     // The gas limit admits both `PUSH1` steps (3 gas each) but dies on `ADD`'s table-driven
     // static charge with 1 gas left. An `OutOfGas` halt forfeits all remaining gas
-    // (`Interpreter::halt` spends it), and that forfeiture is part of the step's zk gas
-    // charge: pre-2.4.0 revm ran `halt_oog()` (spend-all) inside `step` itself, and
-    // taiko-geth's zk mirror follows that reference behavior. These committed values feed
-    // `header.difficulty` on Unzen, so any drift here is a consensus change.
+    // and that forfeiture is part of the step's zk gas charge committed in `header.difficulty`.
     let schedule = schedule_for(TaikoSpecId::UNZEN).expect("Unzen schedule");
     let push_multiplier = u64::from(schedule.opcode_multipliers[usize::from(opcode::PUSH1)]);
     let add_multiplier = u64::from(schedule.opcode_multipliers[usize::from(opcode::ADD)]);
@@ -1109,7 +1161,7 @@ fn metered_paths_charge_forfeited_gas_for_an_oog_halting_step() {
 
     let (production_zk_gas, inspector_zk_gas) =
         metered_paths_zk_gas_for_halting_tx(simple_arithmetic_bytecode(), 21_000 + 7, |reason| {
-            matches!(reason, HaltReason::OutOfGas(_))
+            reason.is_out_of_gas()
         });
 
     assert_eq!(
@@ -1124,7 +1176,7 @@ fn metered_paths_charge_forfeited_gas_for_an_oog_halting_step() {
 
 #[test]
 fn metered_paths_charge_static_gas_zk_gas_for_a_stack_underflow_step() {
-    // `ADD` on an empty stack: the GasTable static charge (3 gas) lands before revm validates
+    // `ADD` on an empty stack: the static charge (3 gas) lands before the interpreter validates
     // the stack, so the halting step contributes `3 x multiplier`. Known cross-client
     // divergence: taiko-geth validates the stack before charging gas and meters 0 for this
     // step; the fix is tracked on the geth side, so this pins reth's committed value.
@@ -1134,7 +1186,7 @@ fn metered_paths_charge_static_gas_zk_gas_for_a_stack_underflow_step() {
 
     let (production_zk_gas, inspector_zk_gas) =
         metered_paths_zk_gas_for_halting_tx(stack_underflow_bytecode(), 100_000, |reason| {
-            matches!(reason, HaltReason::StackUnderflow)
+            matches!(reason, InstrStop::StackUnderflow)
         });
 
     assert_eq!(production_zk_gas, expected, "stack-underflow step must charge its static gas cost");
@@ -1151,12 +1203,11 @@ fn unzen_adapter_raises_dedicated_error_when_limit_is_exceeded() {
         evm_env(TaikoSpecId::UNZEN),
     );
 
-    let err = evm.transact(tx_env(16_000_000)).expect_err("Unzen tx should abort");
+    let err = evm.call_tx(&tx_env(16_000_000)).expect_err("Unzen tx should abort");
 
     assert!(matches!(
         err,
-        reth_revm::context::result::EVMError::Custom(message)
-            if message == ZK_GAS_LIMIT_ERR
+        HandlerError::Fatal(message) if message.to_string() == ZK_GAS_LIMIT_ERR
     ));
     assert!(evm.meter().is_some());
 }
@@ -1169,7 +1220,7 @@ fn unzen_default_create_evm_path_is_metered() {
     );
 
     assert!(evm.meter().is_some());
-    assert!(evm.transact(tx_env(16_000_000)).is_err());
+    assert!(evm.call_tx(&tx_env(16_000_000)).is_err());
 }
 
 #[test]
@@ -1179,13 +1230,12 @@ fn production_metered_path_stays_metered_when_noop_inspector_is_enabled() {
         evm_env(TaikoSpecId::UNZEN),
     );
 
-    evm.enable_inspector();
-    let err = evm.transact(tx_env(16_000_000)).expect_err("Unzen tx should stay metered");
+    evm.set_inspector(NoopInspector::default());
+    let err = evm.call_tx(&tx_env(16_000_000)).expect_err("Unzen tx should stay metered");
 
     assert!(matches!(
         err,
-        reth_revm::context::result::EVMError::Custom(message)
-            if message == ZK_GAS_LIMIT_ERR
+        HandlerError::Fatal(message) if message.to_string() == ZK_GAS_LIMIT_ERR
     ));
 }
 
@@ -1228,44 +1278,42 @@ fn non_unzen_default_create_evm_path_keeps_metering_disabled() {
         .create_evm(db_with_contract(simple_arithmetic_bytecode()), evm_env(TaikoSpecId::SHASTA));
 
     assert!(evm.meter().is_none());
-    evm.transact(tx_env(5_000_000)).expect("non-Unzen tx should stay on the legacy path");
+    let _ = evm.call_tx(&tx_env(5_000_000)).expect("non-Unzen tx should stay on the legacy path");
 }
 
-fn evm_env(spec: TaikoSpecId) -> EvmEnv<TaikoSpecId> {
-    let mut env: EvmEnv<TaikoSpecId> = EvmEnv::default();
-    env.cfg_env.spec = spec;
-    env.cfg_env.chain_id = 167;
-    env.block_env.gas_limit = 30_000_000;
-    env
+fn evm_env(spec: TaikoSpecId) -> EthEvmEnv<TaikoEvmTypes> {
+    let mut version = Version::new(spec.into());
+    version.chain_id = 167;
+    EthEvmEnv {
+        spec,
+        version,
+        block: BlockEnvExt { gas_limit: U256::from(30_000_000), ..Default::default() },
+    }
 }
 
-fn tx_env(gas_limit: u64) -> TxEnv {
-    TxEnv::builder()
-        .caller(BENCH_CALLER)
-        .kind(TxKind::Call(BENCH_TARGET))
-        .chain_id(Some(167))
-        .gas_limit(gas_limit)
-        .build()
-        .unwrap()
+fn tx_env(gas_limit: u64) -> RecoveredTxEnvelope {
+    call_tx(BENCH_TARGET, gas_limit)
+}
+
+fn call_tx(target: Address, gas_limit: u64) -> RecoveredTxEnvelope {
+    Recovered::new_unchecked(
+        TxEnvelope::Legacy(TxLegacy {
+            chain_id: Some(167),
+            to: TxKind::Call(target),
+            gas_limit,
+            ..Default::default()
+        }),
+        BENCH_CALLER,
+    )
 }
 
 fn db_with_contract(bytecode: Bytecode) -> InMemoryDB {
     let mut db = InMemoryDB::default();
-    let code_hash = bytecode.hash_slow();
     db.insert_account_info(
-        BENCH_TARGET,
-        AccountInfo {
-            nonce: 1,
-            balance: BENCH_TARGET_BALANCE,
-            code_hash,
-            code: Some(bytecode),
-            ..Default::default()
-        },
+        &BENCH_TARGET,
+        AccountInfo::default().with_nonce(1).with_balance(BENCH_BALANCE).with_code(bytecode),
     );
-    db.insert_account_info(
-        BENCH_CALLER,
-        AccountInfo { nonce: 0, balance: BENCH_CALLER_BALANCE, ..Default::default() },
-    );
+    db.insert_account_info(&BENCH_CALLER, AccountInfo::default().with_balance(BENCH_BALANCE));
     db
 }
 
@@ -1364,22 +1412,12 @@ fn quarter_million_keccak_loop_bytecode() -> Bytecode {
 }
 
 fn insert_contract(db: &mut InMemoryDB, address: Address, bytecode: Bytecode) {
-    let code_hash = bytecode.hash_slow();
-    db.insert_account_info(
-        address,
-        AccountInfo { nonce: 1, code_hash, code: Some(bytecode), ..Default::default() },
-    );
+    db.insert_account_info(&address, AccountInfo::default().with_nonce(1).with_code(bytecode));
 }
 
 /// A 100k-gas call from `BENCH_CALLER` to `target`.
-fn cheap_tx_env(target: Address) -> TxEnv {
-    TxEnv::builder()
-        .caller(BENCH_CALLER)
-        .kind(TxKind::Call(target))
-        .chain_id(Some(167))
-        .gas_limit(100_000)
-        .build()
-        .unwrap()
+fn cheap_tx_env(target: Address) -> RecoveredTxEnvelope {
+    call_tx(target, 100_000)
 }
 
 fn half_limit_keccak_bytecode() -> Bytecode {
@@ -1499,7 +1537,7 @@ fn precompile_tables_have_no_duplicate_addresses() {
 #[test]
 fn unzen_schedule_meters_p256verify() {
     // p256verify (RIP-7212) lives at 0x0000…0100 — outside the canonical 0x..XX
-    // precompile range. revm's Osaka set (which Unzen maps to) makes it active, so
+    // precompile range. Osaka's precompile set (which Unzen maps to) makes it active, so
     // it must carry a real multiplier on the default schedule instead of the
     // fail-safe that would truncate any calling transaction.
     let p256verify = address!("0x0000000000000000000000000000000000000100");
@@ -1556,10 +1594,12 @@ fn metered_paths_agree_on_wide_memory_length_charges() {
                 evm_env(TaikoSpecId::UNZEN),
                 StepGasProbeInspector::default(),
             );
-            let plain_result = plain.transact(tx_env(100_000)).unwrap();
-            let inspected_result = inspected.transact(tx_env(100_000)).unwrap();
+            let plain_result = plain.transact(&tx_env(100_000)).map(ExecutedTx::detach).unwrap();
+            let inspected_result =
+                inspected.transact(&tx_env(100_000)).map(ExecutedTx::detach).unwrap();
             assert_eq!(plain_result, inspected_result, "opcode {op:#x}, length {length:?}");
-            let step = inspected.inspector().steps.last().unwrap();
+            let step =
+                inspected.inspector_mut::<StepGasProbeInspector>().unwrap().steps.last().unwrap();
             assert_eq!(step.opcode, op);
             // The tx starts with 79,000 execution gas; PUSHn costs 3 and each PUSH0 costs 2.
             let expected_raw =

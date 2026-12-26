@@ -5,8 +5,9 @@ mod pages;
 use crate::proof_state::{
     ProofHistoryReadiness, ProofHistoryStateProviderFactory, flatten_blocking_task,
 };
-use alethia_reth_block::executor::{
-    is_recoverable_non_anchor_tx_error, is_zk_gas_difficulty_mismatch, is_zk_gas_limit_exceeded,
+use alethia_reth_block::{
+    config::TaikoEvmConfig,
+    executor::{is_recoverable_non_anchor_tx_error, is_zk_gas_limit_exceeded},
 };
 use alethia_reth_chainspec::hardfork::TaikoHardfork;
 use alethia_reth_primitives::{
@@ -14,26 +15,24 @@ use alethia_reth_primitives::{
 };
 use alloy_consensus::{BlockHeader, transaction::Recovered};
 use alloy_eips::{BlockId, BlockNumberOrTag};
-use alloy_primitives::{B256, Bytes};
+use alloy_primitives::{Address, B256, Bytes};
 use alloy_rpc_types_debug::ExecutionWitness;
-use async_trait::async_trait;
+use evm2::evm::{CacheDB, Db, DynDatabase};
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 use reth_ethereum::{EthPrimitives, TransactionSigned, chainspec::Hardforks};
 use reth_ethereum_primitives::Block;
 use reth_evm::{
-    ConfigureEvm,
+    BlockExecutorFactory, ConfigureEvm,
+    database::StateProviderDatabase,
     execute::{BlockExecutionError, BlockExecutor, Executor},
+    witness::ExecutionWitnessRecord,
 };
 use reth_optimism_trie::{OpProofsStorage, OpProofsStore};
 use reth_primitives_traits::RecoveredBlock;
 use reth_provider::{ChainSpecProvider, HeaderProvider, StateProvider};
-use reth_revm::{
-    State, database::StateProviderDatabase, db::states::bundle_state::BundleRetention,
-    witness::ExecutionWitnessRecord,
-};
 use reth_rpc_eth_api::helpers::FullEthApi;
 use reth_rpc_eth_types::EthApiError;
-use reth_trie_common::ExecutionWitnessMode;
+use reth_trie_common::{ExecutionWitnessMode, bundle_state::BundleState};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -52,8 +51,7 @@ const MAX_CONCURRENT_WITNESS_REQUESTS: usize = 3;
 const MAX_TX_LIST_RAW_BYTES: usize = 64 * 1024 * 1024;
 
 /// RPC server trait for Taiko proof-history backed `debug_` witness methods.
-#[cfg_attr(not(test), rpc(server, namespace = "debug"))]
-#[cfg_attr(test, rpc(server, client, namespace = "debug"))]
+#[rpc(server, namespace = "debug")]
 pub trait TaikoDebugWitnessApi {
     /// Returns an execution witness for a canonical block number or tag.
     #[method(name = "executionWitness")]
@@ -123,7 +121,7 @@ pub struct TaikoDebugWitnessExt<Eth, Storage, Provider> {
 
 impl<Eth, Storage, Provider> TaikoDebugWitnessExt<Eth, Storage, Provider>
 where
-    Eth: FullEthApi<Primitives = EthPrimitives> + Send + Sync + 'static,
+    Eth: FullEthApi<Primitives = EthPrimitives, Evm = TaikoEvmConfig> + Send + Sync + 'static,
     Storage: OpProofsStore + Clone + 'static,
     Provider: HeaderProvider + Clone + Send + Sync + 'static,
     Provider::Header: BlockHeader + alloy_rlp::Encodable,
@@ -163,20 +161,17 @@ where
         let header_provider = self.provider.clone();
         self.with_block_state(block.parent_hash(), move |state_provider| {
             let db = StateProviderDatabase::new(state_provider.into_evm_state_provider());
-            let block_executor = evm_config.executor(db);
-            // The record borrows the post-execution state, so assemble it inside the closure.
-            let mut witness = None;
-            block_executor
-                .execute_with_state_closure(&*block, |statedb: &State<_>| {
-                    witness = Some(ExecutionWitnessRecord::new(statedb).into_execution_witness(
-                        state_provider,
-                        &header_provider,
-                        block.header().number(),
-                        mode,
-                    ));
-                })
-                .map_err(EthApiError::from)?;
-            let witness = witness.ok_or(EthApiError::InternalEthError)??;
+            let mut state = CacheDB::new(Db::new(db));
+            let output =
+                evm_config.executor(&mut state).execute(&*block).map_err(EthApiError::from)?;
+            let witness = execution_witness(
+                &mut state,
+                &output.state,
+                state_provider,
+                &header_provider,
+                block.header().number(),
+                mode,
+            )?;
             format(block.hash(), block.parent_hash(), witness)
         })
         .await
@@ -269,14 +264,17 @@ where
                 .state_provider_at(canonical_state, parent_number)
                 .map_err(EthApiError::from)?;
             let db = StateProviderDatabase::new((&*state_provider).into_evm_state_provider());
-            let mut state = State::builder().with_database(db).with_bundle_update().build();
-            record_tx_list_witness(&evm_config, &mut state, &block, chain_spec.as_ref(), options)?;
-
-            // The record borrows this state, and reads its merged bundle to expand destroyed
-            // accounts' slots, so the replay above has to merge its transitions first.
-            ExecutionWitnessRecord::new(&state)
-                .into_execution_witness(&*state_provider, &header_provider, block_number, mode)
-                .map_err(EthApiError::from)
+            let mut state = CacheDB::new(Db::new(db));
+            let output =
+                replay_tx_list(&evm_config, &mut state, &block, chain_spec.as_ref(), options)?;
+            execution_witness(
+                &mut state,
+                &output,
+                &*state_provider,
+                &header_provider,
+                block_number,
+                mode,
+            )
         })
         .await;
 
@@ -284,11 +282,10 @@ where
     }
 }
 
-#[async_trait]
 impl<Eth, Storage, Provider> TaikoDebugWitnessApiServer
     for TaikoDebugWitnessExt<Eth, Storage, Provider>
 where
-    Eth: FullEthApi<Primitives = EthPrimitives> + Send + Sync + 'static,
+    Eth: FullEthApi<Primitives = EthPrimitives, Evm = TaikoEvmConfig> + Send + Sync + 'static,
     Storage: OpProofsStore + Clone + 'static,
     Provider: HeaderProvider + Clone + Send + Sync + 'static,
     Provider::Header: BlockHeader + alloy_rlp::Encodable,
@@ -369,26 +366,66 @@ where
     }
 }
 
-/// Replays a candidate tx list into `state` and merges its transitions for the witness record. The
-/// replay stops at the first zk gas overflow.
-fn record_tx_list_witness<E, DB>(
-    evm_config: &E,
-    state: &mut State<DB>,
+/// Preserve Alethia's witness format across the switch from revm state to evm2's cache.
+/// Both the canonical block and candidate list RPCs expose the same post-execution keys.
+fn execution_witness<DB, H: HeaderProvider>(
+    state: &mut CacheDB<DB>,
+    output: &BundleState,
+    provider: &dyn StateProvider,
+    headers: &H,
+    number: u64,
+    mode: ExecutionWitnessMode,
+) -> Result<ExecutionWitness, EthApiError>
+where
+    H::Header: alloy_rlp::Encodable,
+{
+    // The previous canonical witness included deployed code in its sorted cache.
+    // Legacy mode additionally emitted the bundle's new code, including the empty
+    // program for a freshly funded account. CacheDB always starts with that program.
+    state.commit_source(&evm2::block::BundleSource(output));
+    let mut witness = ExecutionWitnessRecord::new(state)
+        .into_execution_witness(provider, headers, number, mode)?;
+    if !mode.is_canonical() {
+        let has_new_empty_code = output.state.values().any(|account| {
+            account.original_info.is_none() &&
+                account.info.as_ref().is_some_and(|info| info.is_empty_code_hash())
+        });
+        if !has_new_empty_code {
+            witness.codes.retain(|code| !code.is_empty());
+        }
+        witness.codes.extend(output.contracts.values().map(|code| code.original_bytes()));
+    }
+    // Nonexistent accounts are proof targets but have no post-state key in the
+    // Taiko RPC. Filter addresses after proof construction, leaving slot keys intact.
+    witness.keys.retain(|key| {
+        key.len() != Address::len_bytes() ||
+            state.cache.accounts.get(&Address::from_slice(key)).is_some_and(Option::is_some)
+    });
+    Ok(witness)
+}
+
+/// Replay the candidate list through the first zk gas overflow and return committed changes.
+fn replay_tx_list<DB: DynDatabase>(
+    evm_config: &TaikoEvmConfig,
+    state: &mut CacheDB<DB>,
     block: &RecoveredBlock<Block>,
     chain_spec: &impl Hardforks,
     options: TxListWitnessOptions,
-) -> Result<(), EthApiError>
-where
-    E: ConfigureEvm<Primitives = EthPrimitives>,
-    DB: reth_revm::Database + std::fmt::Debug,
-{
+) -> Result<BundleState, EthApiError> {
     let requires_legacy_anchor =
         !chain_spec.fork(TaikoHardfork::Etna).active_at_timestamp(block.timestamp());
 
-    {
-        let mut block_executor = evm_config
-            .executor_for_block(state, block.sealed_block())
+    let output = {
+        let evm = evm_config
+            .evm_for_block(&mut *state, block.header())
             .map_err(|err| EthApiError::EvmCustom(err.to_string()))?;
+        let mut ctx = evm_config
+            .context_for_block(block.sealed_block())
+            .map_err(|err| EthApiError::EvmCustom(err.to_string()))?;
+        if options.skip_zk_gas_difficulty_check {
+            ctx.expected_difficulty = None;
+        }
+        let mut block_executor = evm_config.block_executor_factory().create_executor(evm, ctx);
 
         block_executor.apply_pre_execution_changes().map_err(EthApiError::from)?;
 
@@ -414,16 +451,9 @@ where
             }
         }
 
-        match block_executor.apply_post_execution_changes() {
-            Ok(_) => {}
-            Err(err)
-                if options.skip_zk_gas_difficulty_check && is_zk_gas_difficulty_mismatch(&err) => {}
-            Err(err) => return Err(EthApiError::from(err)),
-        }
-    }
-
-    state.merge_transitions(BundleRetention::Reverts);
-    Ok(())
+        block_executor.finish().map_err(EthApiError::from)?
+    };
+    Ok(output.state)
 }
 
 /// Decode an RLP transaction list and recover each transaction signer for EVM execution.
@@ -523,8 +553,8 @@ mod tests {
         use alethia_reth_chainspec::TAIKO_DEVNET;
         use alloy_consensus::Header;
         use alloy_hardforks::ForkCondition;
+        use evm2::evm::{AccountInfo, InMemoryDB};
         use reth_primitives_traits::SignedTransaction;
-        use reth_revm::{db::InMemoryDB, state::AccountInfo};
 
         let mut spec = (*TAIKO_DEVNET).as_ref().clone();
         spec.inner.hardforks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(0));
@@ -575,16 +605,15 @@ mod tests {
             },
             txs.iter().map(|tx| tx.signer()).collect(),
         );
-        let mut db = InMemoryDB::default();
+        let mut state = InMemoryDB::default();
         for tx in &txs {
-            db.insert_account_info(
-                tx.signer(),
+            state.insert_account_info(
+                &tx.signer(),
                 AccountInfo { balance: U256::from(100_000_000), ..Default::default() },
             );
         }
-        let mut state = State::builder().with_database(db).with_bundle_update().build();
 
-        record_tx_list_witness(
+        let output = replay_tx_list(
             &config,
             &mut state,
             &block,
@@ -592,8 +621,7 @@ mod tests {
             TxListWitnessOptions { skip_zk_gas_difficulty_check: true },
         )
         .expect("an Etna first transaction is not an anchor");
-        let sender_nonce = state
-            .bundle_state
+        let sender_nonce = output
             .account(&sender)
             .and_then(|account| account.info.as_ref())
             .map(|info| info.nonce);

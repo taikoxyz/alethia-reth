@@ -9,10 +9,7 @@ use alloy_eips::Encodable2718;
 use alloy_primitives::{Address, B256};
 use op_alloy_flz::tx_estimated_size_fjord_bytes;
 use reth_ethereum_primitives::{EthPrimitives, TransactionSigned};
-use reth_evm::{
-    block::{BlockExecutionError, BlockValidationError},
-    execute::BlockBuilder,
-};
+use reth_evm::{BlockExecutionError, BlockValidationError, execute::BlockBuilder};
 use reth_primitives_traits::transaction::error::InvalidTransactionError;
 use reth_transaction_pool::{
     BestTransactionsAttributes, PoolTransaction, TransactionPool,
@@ -415,12 +412,10 @@ mod tests {
     use std::sync::Arc;
 
     use alloy_consensus::transaction::Recovered;
-    use alloy_evm::EvmFactory;
     use alloy_primitives::{Address, B256, Bytes, TxHash};
     use reth_ethereum_primitives::TransactionSigned;
-    use reth_evm::block::BlockExecutor;
+    use reth_evm::BlockExecutor;
     use reth_evm_ethereum::RethReceiptBuilder;
-    use reth_revm::State;
     use reth_transaction_pool::{
         TransactionOrigin, TransactionPool,
         test_utils::{TestPool, testing_pool},
@@ -517,10 +512,7 @@ mod tests {
         overflows: &ZkOverflowMemory,
     ) -> (Vec<ExecutedTxList>, usize) {
         let chain_spec = Arc::new(unzen_chain_spec());
-        let mut state = State::builder()
-            .with_database(db_with_contracts(accounts))
-            .with_bundle_update()
-            .build();
+        let mut state = db_with_contracts(accounts);
         let evm = TaikoEvmFactory.create_evm(&mut state, unzen_evm_env());
         let executor = TaikoBlockExecutor::new(
             evm,
@@ -528,7 +520,7 @@ mod tests {
             chain_spec,
             RethReceiptBuilder::default(),
         );
-        let mut builder = ExecutorBackedBuilder { executor };
+        let mut builder = ExecutorBackedBuilder::new(executor);
         builder.executor.reserve_block_zk_gas(reserved_zk_gas).expect("test reserve should fit");
 
         let outcome =
@@ -557,15 +549,12 @@ mod tests {
 
     fn select_near_limit_transaction(reserved_zk_gas: u64) -> (SelectionOutcome, u64) {
         let chain_spec = Arc::new(unzen_chain_spec());
-        let mut state = State::builder()
-            .with_database(db_with_contracts(&[(BENCH_INCLUDED_CALLER, 0)]))
-            .with_bundle_update()
-            .build();
+        let mut state = db_with_contracts(&[(BENCH_INCLUDED_CALLER, 0)]);
         let evm = TaikoEvmFactory.create_evm(&mut state, unzen_evm_env());
         let ctx = unzen_execution_ctx();
         let executor =
             TaikoBlockExecutor::new(evm, ctx.clone(), chain_spec, RethReceiptBuilder::default());
-        let mut builder = ExecutorBackedBuilder { executor };
+        let mut builder = ExecutorBackedBuilder::new(executor);
         builder.executor.reserve_block_zk_gas(reserved_zk_gas).expect("test reserve should fit");
         let pool = testing_pool();
         let rt = tokio::runtime::Builder::new_current_thread().build().expect("test runtime");
@@ -600,8 +589,7 @@ mod tests {
     #[test]
     fn tx_selection_does_not_preallocate_the_caller_supplied_list_limit() {
         let chain_spec = Arc::new(unzen_chain_spec());
-        let mut state =
-            State::builder().with_database(db_with_contracts(&[])).with_bundle_update().build();
+        let mut state = db_with_contracts(&[]);
         let evm = TaikoEvmFactory.create_evm(&mut state, unzen_evm_env());
         let executor = TaikoBlockExecutor::new(
             evm,
@@ -609,7 +597,7 @@ mod tests {
             chain_spec,
             RethReceiptBuilder::default(),
         );
-        let mut builder = ExecutorBackedBuilder { executor };
+        let mut builder = ExecutorBackedBuilder::new(executor);
         let pool = testing_pool();
 
         let outcome = select_and_execute_pool_transactions(
@@ -666,7 +654,7 @@ mod tests {
         let next = recovered_tx_with_gas_limit(caller, BENCH_SUCCESS_TARGET, 2, 10, 5_000_001);
         add_to_pool(&pool, [write, fits, next]);
 
-        let mut state = State::builder().with_database(db_with_contracts(&[(caller, 0)])).build();
+        let mut state = db_with_contracts(&[(caller, 0)]);
         let evm = TaikoEvmFactory.create_evm(&mut state, etna_evm_env());
         let executor = TaikoBlockExecutor::new(
             evm,
@@ -674,7 +662,7 @@ mod tests {
             Arc::new(etna_chain_spec()),
             RethReceiptBuilder::default(),
         );
-        let mut builder = ExecutorBackedBuilder { executor };
+        let mut builder = ExecutorBackedBuilder::new(executor);
         let config = TxSelectionConfig {
             gas_limit_per_list: 5_000_000 + 97_920,
             ..overflow_test_config(2, B256::ZERO)

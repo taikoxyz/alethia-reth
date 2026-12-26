@@ -17,14 +17,12 @@ mod tests {
     use alloy_primitives::Address;
     use alloy_rpc_types_eth::EIP1186AccountProofResponse;
     use alloy_serde::JsonStorageKey;
-    use async_trait::async_trait;
     use jsonrpsee::core::RpcResult;
 
     use super::proofs::TaikoEthProofApiServer;
 
     struct EmptyProofApi;
 
-    #[async_trait]
     impl TaikoEthProofApiServer for EmptyProofApi {
         async fn get_proof(
             &self,

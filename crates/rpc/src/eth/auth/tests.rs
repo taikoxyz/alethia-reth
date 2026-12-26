@@ -14,6 +14,7 @@ use alethia_reth_db::model::{
 use alethia_reth_primitives::decode_shasta_proposal_id;
 use alloy_consensus::{BlockBody, Header, TxLegacy};
 use alloy_primitives::{Address, Bytes, Signature, TxKind, U256, address};
+use evm2::evm::InMemoryDB;
 use reth_db::{
     ClientVersion, TableSet, Tables,
     mdbx::{DatabaseArguments, init_db_for},
@@ -24,15 +25,13 @@ use reth_db::{
 };
 use reth_db_api::transaction::{DbTx, DbTxMut};
 use reth_ethereum::{TransactionSigned, chainspec::MAINNET};
-use reth_evm::{EvmEnv, EvmFactory};
-use reth_evm_ethereum::RethReceiptBuilder;
+use reth_evm_ethereum::{EthEvmEnv, RethReceiptBuilder};
 use reth_primitives_traits::{RecoveredBlock, SealedHeader};
 use reth_provider::{
     BlockWriter, ProviderFactory,
     providers::{BlockchainProvider, RocksDBBuilder, StaticFileProvider},
     test_utils::MockNodeTypesWithDB,
 };
-use reth_revm::{State, db::InMemoryDB};
 use std::{path::PathBuf, sync::Arc};
 
 use alethia_reth_evm::{factory::TaikoEvmFactory, spec::TaikoSpecId};
@@ -104,6 +103,7 @@ fn create_taiko_test_provider_factory_with_chain_spec(
             .with_default_tables()
             .build()
             .expect("failed to create test RocksDB provider"),
+        Default::default(),
         reth::tasks::Runtime::test(),
     )
     .expect("failed to create test provider factory")
@@ -137,6 +137,23 @@ fn create_taiko_test_provider_factory_with_genesis_and_chain_spec(
     (factory, provider_rw)
 }
 
+/// Set the canonical head without persisting a block in the initially empty test database.
+pub(crate) fn blockchain_with_latest(
+    factory: ProviderFactory<MockNodeTypesWithDB>,
+    latest: Header,
+) -> BlockchainProvider<MockNodeTypesWithDB> {
+    let headers = reth_chain_state::ChainInfoHeaders {
+        canonical_head: SealedHeader::seal_slow(latest),
+        safe: None,
+        finalized: None,
+    };
+    let state = reth_chain_state::CanonicalInMemoryState::without_writer(
+        headers,
+        factory.in_memory_state().clone(),
+    );
+    BlockchainProvider::with_canonical_in_memory_state(factory, state)
+}
+
 /// Creates a `TaikoAuthExt` API backed by the given factory with the provided latest header.
 fn create_test_api(
     factory: ProviderFactory<MockNodeTypesWithDB>,
@@ -151,8 +168,7 @@ fn create_test_api_with_evm_config<Evm>(
     latest: Header,
     evm_config: Evm,
 ) -> TaikoAuthExt<(), (), Evm, BlockchainProvider<MockNodeTypesWithDB>> {
-    let sealed = SealedHeader::seal_slow(latest);
-    let provider = BlockchainProvider::with_latest(factory, sealed).expect("provider");
+    let provider = blockchain_with_latest(factory, latest);
     TaikoAuthExt::new(provider, (), (), evm_config)
 }
 
@@ -236,10 +252,12 @@ fn combined_tx_lists_gas_limit_rejects_u64_overflow() {
 
 #[test]
 fn reserves_anchor_zk_gas_for_tx_pool_selection() {
-    let mut state =
-        State::builder().with_database(InMemoryDB::default()).with_bundle_update().build();
-    let mut env: EvmEnv<TaikoSpecId> = EvmEnv::default();
-    env.cfg_env.spec = TaikoSpecId::UNZEN;
+    let mut state = InMemoryDB::default();
+    let env = EthEvmEnv::<alethia_reth_evm::evm::TaikoEvmTypes>::new(
+        TaikoSpecId::UNZEN,
+        Default::default(),
+        TAIKO_DEVNET.inner.chain().id(),
+    );
     let evm = TaikoEvmFactory.create_evm(&mut state, env);
     let ctx = TaikoBlockExecutionCtx {
         parent_hash: Default::default(),

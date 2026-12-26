@@ -1,33 +1,30 @@
 //! Taiko block and EVM configuration used by node and payload services.
 use std::{borrow::Cow, sync::Arc};
 
+use alethia_reth_evm::evm::TaikoEvmTypes;
 use alloy_consensus::{BlockHeader, Header};
 #[cfg(feature = "net")]
 use alloy_eips::Decodable2718;
 use alloy_hardforks::EthereumHardforks;
-use alloy_primitives::Bytes;
+use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_rpc_types_eth::Withdrawals;
+use evm2::env::BlockEnv;
 use reth_chainspec::EthChainSpec;
 use reth_ethereum_forks::Hardforks;
 use reth_ethereum_primitives::EthPrimitives;
 #[cfg(feature = "net")]
 use reth_evm::ConfigureEngineEvm;
-use reth_evm::{ConfigureEvm, EvmEnv, EvmEnvFor};
+#[cfg(not(feature = "std"))]
+use reth_evm::{BlockExecutionError, Database, Executor};
+use reth_evm::{ConfigureEvm, EvmEnvFor};
 #[cfg(feature = "net")]
 use reth_evm::{ExecutableTxIterator, ExecutionCtxFor};
 use reth_evm_ethereum::RethReceiptBuilder;
 #[cfg(feature = "net")]
 use reth_payload_primitives::ExecutionPayload;
-use reth_primitives_traits::{
-    BlockTy, SealedBlock, SealedHeader, constants::MAX_TX_GAS_LIMIT_OSAKA,
-};
+use reth_primitives_traits::{BlockTy, SealedBlock, SealedHeader};
 #[cfg(feature = "net")]
 use reth_primitives_traits::{SignedTransaction, TxTy};
-use reth_revm::{
-    context::{BlockEnv, CfgEnv},
-    context_interface::block::BlobExcessGasAndPrice,
-    primitives::{Address, B256, U256, hardfork::SpecId},
-};
 #[cfg(feature = "net")]
 use reth_rpc_eth_api::helpers::pending_block::BuildPendingEnv;
 use reth_storage_errors::any::AnyError;
@@ -117,11 +114,9 @@ impl TaikoEvmConfig {
     }
 }
 
-/// Returns the zero blob-gas environment used for Cancun-or-later RPC execution.
-fn taiko_blob_excess_gas_and_price(spec: TaikoSpecId) -> Option<BlobExcessGasAndPrice> {
-    spec.into_eth_spec()
-        .is_enabled_in(SpecId::CANCUN)
-        .then_some(BlobExcessGasAndPrice { excess_blob_gas: 0, blob_gasprice: 1 })
+/// Taiko always has zero excess blob gas, so Cancun's minimum blob fee applies from Unzen.
+fn blob_basefee(spec: TaikoSpecId) -> U256 {
+    U256::from(spec >= TaikoSpecId::UNZEN)
 }
 
 /// Normalizes the parent beacon block root for Unzen/Cancun execution contexts.
@@ -145,37 +140,50 @@ impl ConfigureEvm for TaikoEvmConfig {
     ///
     /// Contains values that can't be derived from the parent block.
     type NextBlockEnvCtx = TaikoNextBlockEnvAttributes;
-    /// Configured [`BlockExecutorFactory`], contains [`EvmFactory`] internally.
+    /// Configured [`reth_evm::BlockExecutorFactory`], contains [`TaikoEvmFactory`] internally.
     type BlockExecutorFactory =
         TaikoBlockExecutorFactory<RethReceiptBuilder, Arc<TaikoChainSpec>, TaikoEvmFactory>;
     /// The assembler to build a Taiko block.
+    #[cfg(feature = "reth-std")]
     type BlockAssembler = TaikoBlockAssembler;
 
-    /// Returns reference to the configured [`BlockExecutorFactory`].
+    /// Returns reference to the configured [`reth_evm::BlockExecutorFactory`].
+    #[cfg(feature = "reth-std")]
     fn block_executor_factory(&self) -> &Self::BlockExecutorFactory {
         &self.executor_factory
     }
 
-    /// Returns reference to the configured [`BlockAssembler`].
+    /// Returns reference to the configured [`TaikoBlockAssembler`].
+    #[cfg(feature = "reth-std")]
     fn block_assembler(&self) -> &Self::BlockAssembler {
         &self.block_assembler
     }
 
-    /// Creates a new [`EvmEnv`] for the given header.
+    /// Executes committed blocks in prover builds, where reth's default executor is unavailable.
+    #[cfg(not(feature = "std"))]
+    fn executor<DB: Database>(
+        &self,
+        db: DB,
+    ) -> impl Executor<DB, Primitives = EthPrimitives, Error = BlockExecutionError> {
+        crate::guest_executor::GuestExecutor::new(self, db)
+    }
+
+    /// Shares the guest's accepted state across successive blocks.
+    #[cfg(not(feature = "std"))]
+    fn batch_executor<DB: Database>(
+        &self,
+        db: DB,
+    ) -> impl Executor<DB, Primitives = EthPrimitives, Error = BlockExecutionError> {
+        self.executor(db)
+    }
+
+    /// Creates a new [`reth_evm_ethereum::EthEvmEnv`] for the given header.
     fn evm_env(&self, header: &Header) -> Result<EvmEnvFor<Self>, Self::Error> {
-        let spec = taiko_revm_spec(&self.chain_spec().inner, header);
-        let mut cfg_env = CfgEnv::new()
-            .with_chain_id(self.chain_spec().inner.chain().id())
-            .with_spec_and_mainnet_gas_params(spec);
-
-        if self.chain_spec().inner.is_osaka_active_at_timestamp(header.timestamp()) {
-            cfg_env.tx_gas_limit_cap = Some(MAX_TX_GAS_LIMIT_OSAKA);
-        }
-
+        let spec = taiko_evm_spec(&self.chain_spec().inner, header);
         let basefee: u64 = header
             .base_fee_per_gas()
             .ok_or_else(|| AnyError::new(MissingBaseFee { block_number: header.number() }))?;
-        let block_env = BlockEnv {
+        let block_env = BlockEnv::<TaikoEvmTypes> {
             number: U256::from(header.number()),
             beneficiary: header.beneficiary(),
             timestamp: U256::from(header.timestamp()),
@@ -184,17 +192,18 @@ impl ConfigureEvm for TaikoEvmConfig {
             } else {
                 U256::ZERO
             },
-            prevrandao: header.mix_hash(),
-            gas_limit: header.gas_limit(),
-            basefee,
-            blob_excess_gas_and_price: taiko_blob_excess_gas_and_price(spec),
-            slot_num: header.slot_number.unwrap_or_default(),
+            prevrandao: header.mix_hash.into(),
+            gas_limit: U256::from(header.gas_limit()),
+            basefee: U256::from(basefee),
+            blob_basefee: blob_basefee(spec),
+            slot_num: U256::from(header.slot_number.unwrap_or_default()),
+            ..Default::default()
         };
 
-        Ok(EvmEnv { cfg_env, block_env })
+        Ok(self.evm_factory().evm_env(spec, block_env, self.chain_spec().chain().id()))
     }
 
-    /// Returns the configured [`EvmEnv`] for `parent + 1` block.
+    /// Returns the configured [`reth_evm_ethereum::EthEvmEnv`] for `parent + 1` block.
     ///
     /// This is intended for usage in block building after the merge and requires additional
     /// attributes that can't be derived from the parent block: attributes that are determined by
@@ -209,34 +218,30 @@ impl ConfigureEvm for TaikoEvmConfig {
             attributes.timestamp,
             parent.number + 1,
         );
-        let mut cfg = CfgEnv::new()
-            .with_chain_id(self.chain_spec().inner.chain().id())
-            .with_spec_and_mainnet_gas_params(spec);
-
-        if self.chain_spec().inner.is_osaka_active_at_timestamp(attributes.timestamp) {
-            cfg.tx_gas_limit_cap = Some(MAX_TX_GAS_LIMIT_OSAKA);
-        }
-
-        let block_env: BlockEnv = BlockEnv {
+        let block_env = BlockEnv::<TaikoEvmTypes> {
             number: U256::from(parent.number + 1),
             beneficiary: attributes.suggested_fee_recipient,
             timestamp: U256::from(attributes.timestamp),
             difficulty: U256::ZERO,
-            prevrandao: Some(attributes.prev_randao),
-            gas_limit: attributes.gas_limit,
-            basefee: attributes.base_fee_per_gas,
-            blob_excess_gas_and_price: taiko_blob_excess_gas_and_price(spec),
-            slot_num: if spec == TaikoSpecId::ETNA { parent.number + 1 } else { 0 },
+            prevrandao: attributes.prev_randao.into(),
+            gas_limit: U256::from(attributes.gas_limit),
+            basefee: U256::from(attributes.base_fee_per_gas),
+            blob_basefee: blob_basefee(spec),
+            slot_num: U256::from(if spec == TaikoSpecId::ETNA { parent.number + 1 } else { 0 }),
+            ..Default::default()
         };
 
-        Ok((cfg, block_env).into())
+        Ok(self.evm_factory().evm_env(spec, block_env, self.chain_spec().chain().id()))
     }
 
-    /// Returns the configured [`BlockExecutorFactory::ExecutionCtx`] for a given block.
+    /// Returns the configured [`reth_evm::BlockExecutorFactory::ExecutionCtx`] for a given block.
     fn context_for_block<'a>(
         &self,
         block: &'a SealedBlock<BlockTy<Self::Primitives>>,
-    ) -> Result<reth_evm::ExecutionCtxFor<'a, Self>, Self::Error> {
+    ) -> Result<reth_evm::ExecutionCtxFor<'a, Self>, Self::Error>
+    where
+        Self: 'a,
+    {
         let is_unzen_active = self.chain_spec().is_unzen_active(block.header().timestamp);
         let basefee_per_gas = block
             .header()
@@ -255,7 +260,7 @@ impl ConfigureEvm for TaikoEvmConfig {
         })
     }
 
-    /// Returns the configured [`BlockExecutorFactory::ExecutionCtx`] for `parent + 1`
+    /// Returns the configured [`reth_evm::BlockExecutorFactory::ExecutionCtx`] for `parent + 1`
     /// block.
     fn context_for_next_block(
         &self,
@@ -294,32 +299,24 @@ impl ConfigureEngineEvm<TaikoExecutionData> for TaikoEvmConfig {
         let spec =
             taiko_spec_by_timestamp_and_block_number(self.chain_spec(), timestamp, block_number);
 
-        // configure evm env based on parent block
-        let mut cfg_env = CfgEnv::new()
-            .with_chain_id(self.chain_spec().chain().id())
-            .with_spec_and_mainnet_gas_params(spec);
-
-        if let Some(blob_params) = &blob_params {
-            cfg_env.set_max_blobs_per_tx(blob_params.max_blobs_per_tx);
-        }
-
-        if self.chain_spec().is_osaka_active_at_timestamp(timestamp) {
-            cfg_env.tx_gas_limit_cap = Some(MAX_TX_GAS_LIMIT_OSAKA);
-        }
-
-        let block_env = BlockEnv {
+        let block_env = BlockEnv::<TaikoEvmTypes> {
             number: U256::from(block_number),
             beneficiary: payload.execution_payload.fee_recipient,
             timestamp: U256::from(timestamp),
             difficulty: U256::ZERO,
-            prevrandao: Some(payload.execution_payload.prev_randao),
-            gas_limit: payload.execution_payload.gas_limit,
-            basefee: payload.execution_payload.base_fee_per_gas.saturating_to(),
-            blob_excess_gas_and_price: taiko_blob_excess_gas_and_price(spec),
-            slot_num: payload.slot_number().unwrap_or_default(),
+            prevrandao: payload.execution_payload.prev_randao.into(),
+            gas_limit: U256::from(payload.execution_payload.gas_limit),
+            basefee: U256::from(payload.execution_payload.base_fee_per_gas.saturating_to::<u64>()),
+            blob_basefee: blob_basefee(spec),
+            slot_num: U256::from(payload.slot_number().unwrap_or_default()),
+            ..Default::default()
         };
 
-        Ok((cfg_env, block_env).into())
+        let mut env = self.evm_factory().evm_env(spec, block_env, self.chain_spec().chain().id());
+        if let Some(params) = blob_params {
+            env.version.max_blobs_per_tx = params.max_blobs_per_tx as usize;
+        }
+        Ok(env)
     }
 
     /// Returns an [`ExecutionCtxFor`] for the given payload.
@@ -371,7 +368,7 @@ impl ConfigureEngineEvm<TaikoExecutionData> for TaikoEvmConfig {
             let tx =
                 TxTy::<Self::Primitives>::decode_2718_exact(tx.as_ref()).map_err(AnyError::new)?;
             let signer = tx.try_recover().map_err(AnyError::new)?;
-            Ok::<_, AnyError>(tx.with_signer(signer))
+            Ok::<_, AnyError>(reth_evm_ethereum::ExecutableRecoveredTx::new(tx.with_signer(signer)))
         };
 
         Ok((txs, convert))
@@ -398,7 +395,7 @@ pub struct TaikoNextBlockEnvAttributes {
 }
 
 /// Map the latest active hardfork at the given header to a [`TaikoSpecId`].
-pub fn taiko_revm_spec<C>(chain_spec: &C, header: &Header) -> TaikoSpecId
+pub fn taiko_evm_spec<C>(chain_spec: &C, header: &Header) -> TaikoSpecId
 where
     C: EthereumHardforks + EthChainSpec + Hardforks,
 {
@@ -469,6 +466,7 @@ mod tests {
     use alloy_hardforks::ForkCondition;
     use std::sync::Arc;
 
+    #[cfg(feature = "net")]
     fn config_with_unzen_at(timestamp: u64) -> TaikoEvmConfig {
         let mut chain_spec = (*TAIKO_DEVNET).as_ref().clone();
         chain_spec
@@ -519,13 +517,8 @@ mod tests {
             Header { number: 1, timestamp: 0, base_fee_per_gas: Some(1), ..Header::default() };
 
         let env = config.evm_env(&header).expect("unzen env should build");
-        let blob_env = env
-            .block_env
-            .blob_excess_gas_and_price
-            .expect("unzen historical env should define blob gas pricing");
-
-        assert_eq!(blob_env.excess_blob_gas, 0);
-        assert_eq!(blob_env.blob_gasprice, 1);
+        assert_eq!(env.block.blob_basefee, U256::from(1));
+        assert_eq!(env.version.tx_gas_limit_cap, alloy_eips::eip7825::MAX_TX_GAS_LIMIT_OSAKA);
     }
 
     #[test]

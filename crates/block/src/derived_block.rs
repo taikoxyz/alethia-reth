@@ -6,16 +6,11 @@ use alloy_eips::eip7928::bal::Bal;
 use alloy_primitives::B256;
 use reth_ethereum_primitives::{Block, EthPrimitives, Receipt, TransactionSigned};
 use reth_evm::{
-    ConfigureEvm,
-    block::BlockExecutionError,
+    BlockExecutionError, BlockExecutor, BundleState, ConfigureEvm, Database,
     execute::{BlockAssembler, BlockAssemblerInput},
 };
 use reth_execution_types::BlockExecutionResult;
 use reth_primitives_traits::{RecoveredBlock, SealedHeader};
-use reth_revm::{
-    Database, State,
-    db::states::{BundleState, bundle_state::BundleRetention},
-};
 use reth_storage_api::noop::NoopProvider;
 use reth_trie_common::{HashedPostState, KeccakKeyHasher};
 
@@ -83,31 +78,28 @@ where
     let attributes = attributes_from_derived_block(derived_block)?;
     let evm_env =
         evm_config.next_evm_env(parent_header, &attributes).map_err(BlockExecutionError::other)?;
-    let mut state = State::builder()
-        .with_database(db)
-        .with_bundle_update()
-        .with_bal_builder_if(evm_env.cfg_env.spec == alethia_reth_evm::spec::TaikoSpecId::ETNA)
-        .build();
-    let evm = evm_config.evm_with_env(&mut state, evm_env);
+    let is_etna = evm_env.spec == alethia_reth_evm::spec::TaikoSpecId::ETNA;
+    let evm = evm_config.evm_factory().create_evm(evm2::evm::Db::new(db), evm_env);
     let execution_ctx = evm_config
         .context_for_next_block(parent_header, attributes)
         .map_err(BlockExecutionError::other)?;
     let finalized_zk_gas = execution_ctx.finalized_block_zk_gas.clone();
-    let executor = TaikoBlockExecutor::new(
+    let mut executor = TaikoBlockExecutor::new(
         evm,
         execution_ctx,
         evm_config.executor_factory.spec().clone(),
-        evm_config.executor_factory.receipt_builder(),
+        *evm_config.executor_factory.receipt_builder(),
     );
 
+    if is_etna {
+        executor.enable_block_access_list_builder();
+    }
     let execution_outcome = executor
         .execute_block_with_committed_transactions(derived_block.transactions_recovered())?;
-    state.merge_transitions(BundleRetention::Reverts);
-
-    let bundle_state = state.take_bundle();
+    let bundle_state = execution_outcome.state;
     let hashed_state = HashedPostState::from_bundle_state::<KeccakKeyHasher>(bundle_state.state());
 
-    let block_access_list_hash = if let Some(bal) = state.take_built_alloy_bal() {
+    let block_access_list_hash = if let Some(bal) = execution_outcome.block_access_list {
         let bal = Bal::from(bal);
         bal.validate_gas_limit(derived_block.header().gas_limit)
             .map_err(BlockExecutionError::other)?;
@@ -263,7 +255,7 @@ mod tests {
     fn etna_candidate_lists_filter_but_committed_blocks_fail_closed() {
         use crate::testutil::etna_chain_spec;
         use alloy_consensus::TxEip4844;
-        use reth_evm::{block::BlockExecutor, execute::Executor};
+        use reth_evm::Executor;
         let config = TaikoEvmConfig::new(Arc::new(etna_chain_spec()));
         let parent = SealedHeader::seal_slow(Header::default());
         let chain_id = config.chain_spec().inner.chain().id();
@@ -315,14 +307,14 @@ mod tests {
         // address is funded so only the signer check rejects that case.
         let accounts = [(TEST_CALLER, 0), (Address::ZERO, 0)];
         let execute_committed = |block: &RecoveredBlock<Block>| {
-            let mut state = State::builder().with_database(db_with_contracts(&accounts)).build();
+            let state = db_with_contracts(&accounts);
             let ctx = config.context_for_block(block.sealed_block()).unwrap();
-            let evm = config.evm_with_env(&mut state, config.evm_env(block.header()).unwrap());
+            let evm = config.evm_with_env(state, config.evm_env(block.header()).unwrap());
             TaikoBlockExecutor::new(
                 evm,
                 ctx,
                 config.chain_spec().clone(),
-                config.executor_factory.receipt_builder(),
+                *config.executor_factory.receipt_builder(),
             )
             .execute_block(block.transactions_recovered())
         };
@@ -376,7 +368,7 @@ mod tests {
         assert_fails(&etna_block(&[blob]), "lone blob", "blob transaction");
         // The prover helper writes a zero Etna difficulty whatever zk gas it is handed, and
         // direct execution rejects any other.
-        let block = etna_block(&[valid.clone()]);
+        let block = etna_block(std::slice::from_ref(&valid));
         let outcome =
             execute_derived_block(&config, &parent, &block, db_with_contracts(&accounts)).unwrap();
         let filtered = assemble_filtered_block(
@@ -388,6 +380,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(filtered.header().difficulty, U256::ZERO);
+        let mut executor = config.batch_executor(db_with_contracts(&accounts));
+        let committed = executor.execute_one(&filtered).expect("committed Etna block");
+        assert_eq!(committed.receipts.len(), 1);
+        assert_eq!(
+            Bal::from(executor.take_bal().unwrap()).compute_hash(),
+            filtered.header().block_access_list_hash.unwrap()
+        );
+        let (mut next, senders) = etna_block(&[test_transaction(chain_id, 1)]).split();
+        next.header.number = 2;
+        next.header.timestamp = 2;
+        next.header.slot_number = Some(2);
+        next.header.parent_hash = filtered.hash();
+        let next = RecoveredBlock::new_unhashed(next, senders);
+        let (sender, updates) = std::sync::mpsc::channel();
+        let output = executor
+            .execute_with_state_hook(&next, move |update| sender.send(update).unwrap())
+            .unwrap();
+        assert_eq!(output.state.account(&TEST_CALLER).unwrap().info.as_ref().unwrap().nonce, 2);
+        assert!(updates.into_iter().any(|update| update.account(&TEST_CALLER).is_some()));
         let (mut nonzero, senders) = block.split();
         nonzero.header.difficulty = U256::from(1);
         assert_fails(&RecoveredBlock::new_unhashed(nonzero, senders), "difficulty", "difficulty");

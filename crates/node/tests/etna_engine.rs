@@ -1,6 +1,6 @@
 mod support;
 use alethia_reth_primitives::payload::attributes::TaikoPayloadAttributes;
-use alloy_primitives::B256;
+use alloy_primitives::{B256, b256};
 use reth_chainspec::EthChainSpec;
 use support::*;
 
@@ -32,7 +32,6 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         use alethia_reth_primitives::engine::TaikoEngineTypes;
         use alloy_primitives::{Address, Bytes, U256};
         use alloy_rpc_types_engine::PayloadStatus;
-        use jsonrpsee::{core::client::ClientT, rpc_params};
         use reth_node_api::PayloadTypes;
         use reth_storage_api::{ReceiptProvider, StateProvider, StateProviderFactory};
         let spec = fixture_chain_spec();
@@ -57,6 +56,13 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
             with_txs(fixture_attributes(99), &[anchor]),
         )
         .await?;
+        // The pre-migration node at 284fcd72 produced these hashes for this signed fixture.
+        // Pin both sides of the fork independently of the local builder and validator.
+        assert_eq!(legacy.block.difficulty, U256::from(243_111));
+        assert_eq!(
+            legacy.block.hash(),
+            b256!("ab953cb6078c5727246f5ce74d60f6db3a203d09ddee9720551ab32860454e98")
+        );
         canonicalize(&ca, genesis, &legacy).await?;
         // B first sees `legacy` on the direct route: a rejected legacy Osaka sidecar must not
         // poison the honest hash while reth converts and executes concurrently.
@@ -65,10 +71,10 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         tampered.taiko_sidecar.osaka.as_mut().unwrap().parent_beacon_block_root =
             B256::with_last_byte(7);
         let rejected: PayloadStatus =
-            cb.request("reth_newPayload", rpc_params![tampered, false, false]).await?;
+            cb.request("reth_newPayload", serde_json::json!([tampered, false, false])).await?;
         assert!(rejected.status.is_invalid(), "{rejected:?}");
         let recovered: PayloadStatus =
-            cb.request("reth_newPayload", rpc_params![&data, false, false]).await?;
+            cb.request("reth_newPayload", serde_json::json!([&data, false, false])).await?;
         assert!(recovered.status.is_valid(), "honest hash was poisoned: {recovered:?}");
         canonicalize(&cb, genesis, &legacy).await?;
         let http = a.rpc_server_handle().http_client().unwrap();
@@ -85,9 +91,9 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         assert!(err.to_string().contains("intrinsic gas too low"), "{err}");
         // A pending Etna child of the seven-byte legacy parent has no L1 root: null, not an error.
         assert_eq!(
-            http.request::<serde_json::Value, _>(
+            http.request::<_, serde_json::Value>(
                 "eth_getBlockByNumber",
-                rpc_params!["pending", true]
+                serde_json::json!(["pending", true])
             )
             .await?,
             serde_json::Value::Null
@@ -115,9 +121,14 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         assert_eq!(activation.block.gas_used, 183_600);
         // Submit forged payloads to A before it sees the valid activation block.
         let v5 = |payload: serde_json::Value| {
-            ca.request::<PayloadStatus, _>(
+            ca.request::<_, PayloadStatus>(
                 "engine_newPayloadV5",
-                rpc_params![payload, Vec::<B256>::new(), activation.root, Vec::<Bytes>::new()],
+                serde_json::json!([
+                    payload,
+                    Vec::<B256>::new(),
+                    activation.root,
+                    Vec::<Bytes>::new()
+                ]),
             )
         };
         assert!(
@@ -180,15 +191,19 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         for client in [&ca, &cb] {
             canonicalize(client, genesis, &activation).await?;
         }
+        assert_eq!(
+            activation.block.hash(),
+            b256!("1dc8f99c67559aef916c937360646135d2570c4e12880117faaa04bc39db6afe")
+        );
         assert_execution_parity(&b, &activation).await?;
         // Replay tracing charges the index-0 golden-touch transaction ordinary fees.
         let traces: serde_json::Value = http
             .request(
                 "debug_traceBlockByHash",
-                rpc_params![
+                serde_json::json!([
                     activation.block.hash(),
                     serde_json::json!({"tracer":"prestateTracer", "tracerConfig":{"diffMode":true}})
-                ],
+                ]),
             )
             .await?;
         let receipts = a.provider.receipts_by_block(activation.block.hash().into())?.unwrap();
@@ -249,6 +264,18 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
             state
                 .storage(alloy_eips::eip4788::BEACON_ROOTS_ADDRESS, B256::from(U256::from(8292)))?,
             Some(U256::from(1))
+        );
+        assert_eq!(
+            forward.block.hash(),
+            b256!("83b8bad776e309247da145da4da4907facc389ea143ac9e6fce88ea85a0c5188")
+        );
+        let empty_witness = execution_witness(&b, forward.block.hash()).await?;
+        assert!(empty_witness.codes.iter().all(|code| !code.is_empty()));
+        assert!(
+            !empty_witness
+                .keys
+                .iter()
+                .any(|key| key.as_ref() == forward.block.beneficiary.as_slice())
         );
         assert_execution_parity(&b, &forward).await?;
         wait_for_pool_fork(&b, true).await?;
@@ -340,9 +367,9 @@ fn etna_access_list_item_bound_fails_pool_builds_and_given_list_imports() -> eyr
             .await
             .err()
             .expect("a pool build past the bound fails");
-        let error = error.downcast_ref::<jsonrpsee::core::ClientError>();
+        let error = error.downcast_ref::<alloy_transport::TransportError>();
         assert!(
-            matches!(error, Some(jsonrpsee::core::ClientError::Call(call)) if call.code() == -32603),
+            matches!(error, Some(alloy_transport::TransportError::ErrorResp(call)) if call.code == -32603),
             "{error:?}"
         );
         Ok(())
@@ -353,7 +380,6 @@ fn etna_access_list_item_bound_fails_pool_builds_and_given_list_imports() -> eyr
 fn devnet_etna_genesis_serves_preselection_and_pending_simulation() -> eyre::Result<()> {
     run_live_test(async {
         use alethia_reth_chainspec::{TAIKO_DEVNET, spec::TaikoDevnetConfigExt};
-        use jsonrpsee::{core::client::ClientT, rpc_params};
         use serde_json::{Value, json};
         let spec = std::sync::Arc::new(TAIKO_DEVNET.clone_with_devnet_etna_timestamp(0).unwrap());
         let node = launch_test_node(spec.clone()).await?;
@@ -364,30 +390,32 @@ fn devnet_etna_genesis_serves_preselection_and_pending_simulation() -> eyre::Res
         let lists: Value = client
             .request(
                 "taikoAuth_txPoolContent",
-                rpc_params![
+                serde_json::json!([
                     alloy_primitives::Address::with_last_byte(0x42),
                     1u64,
                     30_000_000u64,
                     120_000u64,
                     Option::<Vec<alloy_primitives::Address>>::None,
                     1u64
-                ],
+                ]),
             )
             .await?;
         assert!(lists.is_array(), "{lists}");
         let http = node.rpc_server_handle().http_client().unwrap();
         let tx = json!({"to": "0x0000000000000000000000000000000000000021"});
         assert_eq!(
-            http.request::<Value, _>("eth_call", rpc_params![&tx, "pending"]).await?,
+            http.request::<_, Value>("eth_call", serde_json::json!([&tx, "pending"])).await?,
             json!("0x")
         );
         assert_eq!(
-            http.request::<Value, _>("eth_estimateGas", rpc_params![&tx, "pending"]).await?,
+            http.request::<_, Value>("eth_estimateGas", serde_json::json!([&tx, "pending"]))
+                .await?,
             json!("0x3a98")
         );
         // No authoritative L1 root exists for a local pending block, so it stays null.
         assert_eq!(
-            http.request::<Value, _>("eth_getBlockByNumber", rpc_params!["pending", true]).await?,
+            http.request::<_, Value>("eth_getBlockByNumber", serde_json::json!(["pending", true]))
+                .await?,
             Value::Null
         );
         Ok(())
@@ -399,7 +427,6 @@ fn devnet_etna_genesis_serves_preselection_and_pending_simulation() -> eyre::Res
 #[test]
 fn simulated_blocks_inherit_the_beacon_root_from_etna_on() -> eyre::Result<()> {
     run_live_test(async {
-        use jsonrpsee::{core::client::ClientT, rpc_params};
         use serde_json::{Value, json};
         let spec = fixture_chain_spec();
         let node = launch_test_node(spec.clone()).await?;
@@ -410,7 +437,7 @@ fn simulated_blocks_inherit_the_beacon_root_from_etna_on() -> eyre::Result<()> {
         let root = B256::with_last_byte(0x2a);
         let calls = json!({"blockStateCalls": [{"blockOverrides": {"beaconRoot": root}}, {}]});
         let blocks: Vec<Value> =
-            http.request("eth_simulateV1", rpc_params![calls, "latest"]).await?;
+            http.request("eth_simulateV1", serde_json::json!([calls, "latest"])).await?;
         assert_eq!(blocks[0]["parentBeaconBlockRoot"], json!(root));
         assert_eq!(blocks[1]["parentBeaconBlockRoot"], json!(B256::ZERO));
 
@@ -420,7 +447,7 @@ fn simulated_blocks_inherit_the_beacon_root_from_etna_on() -> eyre::Result<()> {
         // The gap between the head and block 4 makes reth fill in blocks 2 and 3.
         let calls = json!({"blockStateCalls": [{"blockOverrides": {"number": "0x4"}}]});
         let blocks: Vec<Value> =
-            http.request("eth_simulateV1", rpc_params![calls, "latest"]).await?;
+            http.request("eth_simulateV1", serde_json::json!([calls, "latest"])).await?;
         assert_eq!(blocks.len(), 3);
         for block in blocks {
             assert_eq!(block["parentBeaconBlockRoot"], json!(head.root));
@@ -543,7 +570,6 @@ fn witness_pages_reconstruct_the_canonical_debug_witness() -> eyre::Result<()> {
     use alloy_primitives::{Bytes, keccak256};
     use alloy_rpc_types_debug::ExecutionWitness;
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use jsonrpsee::{core::client::ClientT, rpc_params};
 
     // Decode the public wire format independently of the server's encoder.
     #[derive(alloy_rlp::RlpDecodable)]
@@ -581,11 +607,14 @@ fn witness_pages_reconstruct_the_canonical_debug_witness() -> eyre::Result<()> {
         assert!(legacy.codes.contains(&runtime));
         let http = node.rpc_server_handle().http_client().unwrap();
         let mut expected: ExecutionWitness = http
-            .request("debug_executionWitnessByBlockHash", rpc_params![hash, "canonical"])
+            .request("debug_executionWitnessByBlockHash", serde_json::json!([hash, "canonical"]))
             .await?;
+        // Legacy exposes both the cached deployment and the bundle entry.
+        assert_eq!(legacy.codes.iter().filter(|code| **code == runtime).count(), 2);
+        assert!(expected.codes.contains(&runtime));
         assert_eq!(legacy.headers, expected.headers);
         let raw: String =
-            http.request("debug_executionWitnessManifestV1", rpc_params![hash]).await?;
+            http.request("debug_executionWitnessManifestV1", serde_json::json!([hash])).await?;
         let mut manifest: Manifest = alloy_rlp::decode_exact(STANDARD.decode(raw)?)?;
         assert_eq!((manifest.block, manifest.parent), (hash, genesis));
         assert_eq!(manifest.headers, expected.headers);
@@ -602,7 +631,10 @@ fn witness_pages_reconstruct_the_canonical_debug_witness() -> eyre::Result<()> {
         let mut codes = Vec::new();
         for hashes in manifest.hashes.chunks(2) {
             let page: String = http
-                .request("debug_executionWitnessCodesV1", rpc_params![manifest.block, hashes])
+                .request(
+                    "debug_executionWitnessCodesV1",
+                    serde_json::json!([manifest.block, hashes]),
+                )
                 .await?;
             let decoded: Vec<Bytes> = alloy_rlp::decode_exact(STANDARD.decode(page)?)?;
             assert_eq!(decoded.iter().map(keccak256).collect::<Vec<_>>(), hashes);
@@ -610,7 +642,10 @@ fn witness_pages_reconstruct_the_canonical_debug_witness() -> eyre::Result<()> {
         }
         assert_eq!(codes, expected.codes);
         let created: String = http
-            .request("debug_executionWitnessCodesV1", rpc_params![hash, [keccak256(&runtime)]])
+            .request(
+                "debug_executionWitnessCodesV1",
+                serde_json::json!([hash, [keccak256(&runtime)]]),
+            )
             .await?;
         assert_eq!(alloy_rlp::decode_exact::<Vec<Bytes>>(STANDARD.decode(created)?)?, [runtime]);
 
@@ -618,13 +653,15 @@ fn witness_pages_reconstruct_the_canonical_debug_witness() -> eyre::Result<()> {
         let missing = [manifest.hashes[0], B256::ZERO];
         let unknown = B256::repeat_byte(0xee);
         for (method, params, code) in [
-            ("debug_executionWitnessCodesV1", rpc_params![hash, missing], -32002),
-            ("debug_executionWitnessCodesV1", rpc_params![unknown, [B256::ZERO]], -32001),
-            ("debug_executionWitnessManifestV1", rpc_params![unknown], -32001),
+            ("debug_executionWitnessCodesV1", serde_json::json!([hash, missing]), -32002),
+            ("debug_executionWitnessCodesV1", serde_json::json!([unknown, [B256::ZERO]]), -32001),
+            ("debug_executionWitnessManifestV1", serde_json::json!([unknown]), -32001),
         ] {
-            let error = http.request::<String, _>(method, params).await.unwrap_err();
-            let jsonrpsee::core::client::Error::Call(error) = error else { panic!("{error}") };
-            assert_eq!(error.code(), code, "{method}: {error}");
+            let error = http.request::<_, String>(method, params).await.unwrap_err();
+            let alloy_transport::TransportError::ErrorResp(error) = error else {
+                panic!("{error}")
+            };
+            assert_eq!(error.code, code, "{method}: {error}");
         }
         Ok(())
     })
@@ -638,7 +675,6 @@ fn etna_block_start_call_takes_its_arguments_from_each_block() -> eyre::Result<(
     run_live_test(async {
         use alethia_reth_primitives::etna::ETNA_SYSTEM_CALLER;
         use alloy_primitives::{Address, Bloom, U256, address};
-        use jsonrpsee::{core::client::ClientT, rpc_params};
         use reth_storage_api::{AccountReader, ReceiptProvider, StateProviderFactory};
         let spec = fixture_chain_spec();
         let genesis = spec.genesis_hash();
@@ -650,14 +686,14 @@ fn etna_block_start_call_takes_its_arguments_from_each_block() -> eyre::Result<(
             fcu(client, genesis, genesis, None).await?;
         }
         let served: Option<Address> =
-            ca.request("taikoAuth_etnaStakingAddress", rpc_params![]).await?;
+            ca.request("taikoAuth_etnaStakingAddress", serde_json::json!([])).await?;
         assert_eq!(served, Some(address!("0x1670010000000000000000000000000000010003")));
         // A chain without a built-in address serves JSON null.
         let hoodi = launch_test_node(alethia_reth_chainspec::TAIKO_HOODI.clone()).await?;
         let served: serde_json::Value = hoodi
             .auth_server_handle()
             .http_client()
-            .request("taikoAuth_etnaStakingAddress", rpc_params![])
+            .request("taikoAuth_etnaStakingAddress", serde_json::json!([]))
             .await?;
         assert_eq!(served, serde_json::Value::Null);
 
@@ -687,7 +723,10 @@ fn etna_block_start_call_takes_its_arguments_from_each_block() -> eyre::Result<(
         let traces: serde_json::Value = http
             .request(
                 "debug_traceBlockByHash",
-                rpc_params![block1.block.hash(), serde_json::json!({"tracer":"callTracer"})],
+                serde_json::json!([
+                    block1.block.hash(),
+                    serde_json::json!({"tracer":"callTracer"})
+                ]),
             )
             .await?;
         assert_eq!(traces.as_array().map(Vec::len), Some(1), "{traces}");

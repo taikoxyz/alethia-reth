@@ -819,7 +819,7 @@ fn etna_witness_drops_destroyed_storage_even_when_a_balance_survives() -> eyre::
             init.clone(),
         );
         let next = if destroy {
-            // EIP-8246 keeps the refunded wei. Retry CREATE2 at the balance-only address.
+            // EIP-8246 keeps the wei sent after SELFDESTRUCT. Retry CREATE2 at that address.
             signed_tx_with_key(POOL_SENDER_KEY, 1, factory, init.clone())
         } else {
             // EIP-6780 preserves the contract when SELFDESTRUCT runs in a later transaction.

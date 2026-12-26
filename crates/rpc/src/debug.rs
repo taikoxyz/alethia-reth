@@ -433,8 +433,8 @@ fn record_witness_changes(
             delegations.push((account.address, code.clone()));
         }
 
-        if account.selfdestructed && account.current.is_none() {
-            // The deployed code is still part of the witness, but its slots are gone.
+        if account.selfdestructed {
+            // EIP-8246 can preserve a balance after SELFDESTRUCT, but never the storage.
             created.storage.remove(&account.address);
         } else if account.created {
             created.storage.entry(account.address).or_default();

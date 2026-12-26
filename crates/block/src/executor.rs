@@ -12,7 +12,7 @@ use alloy_eips::{
     eip7825::MAX_TX_GAS_LIMIT_OSAKA,
     eip7928::{BlockAccessIndex, BlockAccessList},
 };
-use alloy_primitives::{Address, Bytes, U256, Uint};
+use alloy_primitives::{Address, Bytes, U256, Uint, map::B256Set};
 use evm2::{
     EvmFeatures, TxResult, TxResultWithState, TxStateChanges,
     block::ethereum::{
@@ -588,7 +588,7 @@ impl<'a, Spec: TaikoExecutorSpec + EthChainSpec> BlockExecutor for TaikoBlockExe
 
     /// Returns accumulated state without validating the final header commitment.
     fn into_state(self) -> BundleState {
-        self.state.into_bundle()
+        block_bundle(self.state)
     }
 
     /// Validates Etna inputs and runs the active history and beacon root contracts.
@@ -754,7 +754,7 @@ impl<'a, Spec: TaikoExecutorSpec + EthChainSpec> BlockExecutor for TaikoBlockExe
             gas_used: self.gas.used(),
             blob_gas_used: 0,
         };
-        Ok((BlockExecutionOutput::new(result, self.state.into_bundle()), bal))
+        Ok((BlockExecutionOutput::new(result, block_bundle(self.state)), bal))
     }
 
     /// Returns the execution output with a canonical access list when recording was enabled.
@@ -818,6 +818,32 @@ impl<Spec: TaikoExecutorSpec + EthChainSpec> TaikoBlockExecutor<'_, Spec> {
 
         Ok(())
     }
+}
+
+/// Keeps an EIP-7702 marker only if an authority ends the block with it and had
+/// different code in the parent. Filter before batching to preserve historical code.
+fn block_bundle(state: BlockState) -> BundleState {
+    let mut bundle = state.into_bundle();
+    let mut unused_markers: B256Set = bundle
+        .contracts
+        .iter()
+        .filter_map(|(&hash, code)| code.is_eip7702().then_some(hash))
+        .collect();
+    if unused_markers.is_empty() {
+        return bundle;
+    }
+
+    for account in bundle.state.values() {
+        if account.is_contract_changed() &&
+            let Some(info) = &account.info
+        {
+            unused_markers.remove(&info.code_hash);
+        }
+    }
+    for hash in unused_markers {
+        bundle.contracts.remove(&hash);
+    }
+    bundle
 }
 
 /// Decode post-Ontake `extra_data` into the configured base-fee sharing percentage.

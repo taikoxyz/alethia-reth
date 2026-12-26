@@ -404,6 +404,32 @@ pub fn sign_eip1559(
     Signed::new_unhashed(tx, signature).into()
 }
 
+/// The sender authorizes itself after the transaction increments its nonce.
+pub fn sign_delegation(
+    signer: &alloy_signer_local::PrivateKeySigner,
+    nonce: u64,
+    address: Address,
+    to: Address,
+) -> reth_ethereum_primitives::TransactionSigned {
+    use alloy_consensus::{SignableTransaction, Signed, TxEip7702};
+    use alloy_eips::eip7702::Authorization;
+    use alloy_signer::SignerSync;
+
+    let auth = Authorization { chain_id: U256::from(FIXTURE_CHAIN_ID), address, nonce: nonce + 1 };
+    let signature = signer.sign_hash_sync(&auth.signature_hash()).unwrap();
+    let tx = TxEip7702 {
+        chain_id: FIXTURE_CHAIN_ID,
+        nonce,
+        gas_limit: 1_000_000,
+        max_fee_per_gas: 1_000_000_000,
+        to,
+        authorization_list: vec![auth.into_signed(signature)],
+        ..Default::default()
+    };
+    let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
+    Signed::new_unhashed(tx, signature).into()
+}
+
 pub fn signed_tx(
     nonce: u64,
     anchor: bool,

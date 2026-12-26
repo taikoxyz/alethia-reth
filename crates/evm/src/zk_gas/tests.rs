@@ -9,7 +9,6 @@ use evm2::{
     ethereum::{RecoveredTxEnvelope, TxEnvelope},
     evm::InMemoryDB,
     interpreter::{InstrStop, Interpreter, Message, MessageResult, op as opcode},
-    registry::HandlerError,
 };
 use reth_evm_ethereum::EthEvmEnv;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -19,7 +18,7 @@ use crate::{
 };
 
 use super::{
-    adapter::ZK_GAS_LIMIT_ERR,
+    adapter::ZkGasLimitExceeded,
     meter::{ZkGasMeter, ZkGasOutcome},
     schedule::{FAILSAFE_MULTIPLIER, ZkGasSchedule, schedule_for},
     unzen::{TX_INTRINSIC_ZK_GAS, UNZEN_ZK_GAS_SCHEDULE},
@@ -948,11 +947,7 @@ fn assert_spawn_limit_rejected_before_dispatch(family: SpawnFamily) {
     let inspected_error = inspected_result.expect_err("inspected wrapper charge must be fatal");
     let plain_error = plain_result.expect_err("plain wrapper charge must be fatal");
     for err in [inspected_error, plain_error] {
-        assert!(
-            matches!(err, HandlerError::Fatal(ref message) if message.to_string() == ZK_GAS_LIMIT_ERR),
-            "{}: {err}",
-            family.name()
-        );
+        assert!(ZkGasLimitExceeded::matches(&err), "{}: {err}", family.name());
     }
     assert!(!dispatched, "{} must not dispatch child work", family.name());
     assert_eq!(inspected_zk_gas, family.prefix_zk_gas(schedule), "{}", family.name());
@@ -1075,7 +1070,7 @@ fn assert_no_step_bookkeeping_leak_across_transacts(
         NoopInspector::default(),
     );
     let err = evm.call_tx(&tx_env(16_000_000)).expect_err("nested call must bust the limit");
-    assert!(err.to_string().contains(ZK_GAS_LIMIT_ERR), "unexpected error: {err}");
+    assert!(ZkGasLimitExceeded::matches(&err), "unexpected error: {err}");
 
     let _ = evm
         .call_tx(&cheap_tx_env(cheap_target))
@@ -1205,10 +1200,7 @@ fn unzen_adapter_raises_dedicated_error_when_limit_is_exceeded() {
 
     let err = evm.call_tx(&tx_env(16_000_000)).expect_err("Unzen tx should abort");
 
-    assert!(matches!(
-        err,
-        HandlerError::Fatal(message) if message.to_string() == ZK_GAS_LIMIT_ERR
-    ));
+    assert!(ZkGasLimitExceeded::matches(&err), "{err}");
     assert!(evm.meter().is_some());
 }
 
@@ -1233,10 +1225,7 @@ fn production_metered_path_stays_metered_when_noop_inspector_is_enabled() {
     evm.set_inspector(NoopInspector::default());
     let err = evm.call_tx(&tx_env(16_000_000)).expect_err("Unzen tx should stay metered");
 
-    assert!(matches!(
-        err,
-        HandlerError::Fatal(message) if message.to_string() == ZK_GAS_LIMIT_ERR
-    ));
+    assert!(ZkGasLimitExceeded::matches(&err), "{err}");
 }
 
 #[test]

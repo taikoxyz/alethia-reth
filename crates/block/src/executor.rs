@@ -20,7 +20,6 @@ use evm2::{
         execution::{commit_detached_transaction, map_transaction_error},
     },
     evm::Bal,
-    registry::HandlerError,
 };
 use reth_chainspec::EthChainSpec;
 use reth_ethereum_primitives::{Receipt, TransactionSigned};
@@ -34,10 +33,10 @@ use std::sync::Arc;
 
 use crate::factory::TaikoBlockExecutionCtx;
 use alethia_reth_chainspec::spec::{MissingEtnaStakingAddress, TaikoExecutorSpec};
+pub use alethia_reth_evm::zk_gas::adapter::ZkGasLimitExceeded;
 use alethia_reth_evm::{
     alloy::{TAIKO_GOLDEN_TOUCH_ADDRESS, TaikoAnchorEvm, TaikoSystemCallEvm, TaikoZkGasEvm},
-    handler::get_treasury_address,
-    zk_gas::{adapter::ZK_GAS_LIMIT_ERR, meter::ZkGasOutcome},
+    zk_gas::meter::ZkGasOutcome,
 };
 use alethia_reth_primitives::{
     decode_shasta_basefee_sharing_pctg,
@@ -60,19 +59,6 @@ pub struct CommittedBlockExecutionOutcome<T, R> {
     /// Transactions that were accepted by the executor and included in execution.
     pub committed_transactions: Vec<Recovered<T>>,
 }
-
-/// Dedicated block-execution error raised when a block hits the zk gas limit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ZkGasLimitExceeded;
-
-impl std::fmt::Display for ZkGasLimitExceeded {
-    /// Formats the dedicated zk gas limit error message.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(ZK_GAS_LIMIT_ERR)
-    }
-}
-
-impl std::error::Error for ZkGasLimitExceeded {}
 
 /// Dedicated block-execution error raised when imported `header.difficulty` does not match
 /// the recomputed finalized block zk gas.
@@ -580,33 +566,23 @@ impl<'a, Spec: TaikoExecutorSpec + EthChainSpec> BlockExecutor for TaikoBlockExe
             return Ok(());
         }
 
-        // Initialize the golden touch address nonce if it is not already set.
         if !self.block_start_applied {
-            let account_info = self
+            let nonce = self
                 .evm
                 .read_account_info(&Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS))
-                .map_err(BlockExecutionError::other)?;
-
-            // Decode the base fee share percentage from the block's extra data.
-            let base_fee_share_pgtg = if self.spec.is_shasta_active(self.evm.block().timestamp.to())
+                .map_err(BlockExecutionError::other)?
+                .map_or(0, |account| account.nonce);
+            let base_fee_share_pctg = if self.spec.is_shasta_active(self.evm.block().timestamp.to())
             {
-                decode_shasta_basefee_sharing_pctg(self.ctx.extra_data.as_ref()) as u64
+                u64::from(decode_shasta_basefee_sharing_pctg(self.ctx.extra_data.as_ref()))
             } else if self.spec.is_ontake_active_at_block(self.evm.block().number.to()) {
                 decode_post_ontake_extra_data(self.ctx.extra_data.clone())
             } else {
                 0
             };
 
-            let _ = self
-                .evm
-                .transact_system_call(
-                    Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS),
-                    get_treasury_address(self.evm.version().chain_id),
-                    encode_anchor_system_call_data(
-                        base_fee_share_pgtg,
-                        account_info.map_or(0, |account| account.nonce),
-                    ),
-                )
+            self.evm
+                .set_anchor_context(base_fee_share_pctg, nonce)
                 .map_err(BlockExecutionError::other)?;
 
             self.block_start_applied = true;
@@ -674,7 +650,7 @@ impl<'a, Spec: TaikoExecutorSpec + EthChainSpec> BlockExecutor for TaikoBlockExe
 
         let result = match self.evm.transact(&tx_env).map(|executed| executed.detach()) {
             Ok(result) => result,
-            Err(HandlerError::Fatal(err)) if err.to_string() == ZK_GAS_LIMIT_ERR => {
+            Err(err) if ZkGasLimitExceeded::matches(&err) => {
                 return Err(self.exhaust_zk_gas());
             }
             Err(err) => {
@@ -812,17 +788,6 @@ impl<Spec: TaikoExecutorSpec + EthChainSpec> TaikoBlockExecutor<'_, Spec> {
     }
 }
 
-/// Encode anchor pre-execution context for the treasury system call.
-///
-/// The payload is a fixed 16-byte big-endian blob (`u64 base_fee_share_pctg || u64 caller_nonce`)
-/// that the EVM-side system-call hook decodes before transaction execution.
-fn encode_anchor_system_call_data(base_fee_share_pctg: u64, caller_nonce: u64) -> Bytes {
-    let mut buf = [0u8; 16];
-    buf[..8].copy_from_slice(&base_fee_share_pctg.to_be_bytes());
-    buf[8..].copy_from_slice(&caller_nonce.to_be_bytes());
-    Bytes::copy_from_slice(&buf)
-}
-
 /// Decode post-Ontake `extra_data` into the configured base-fee sharing percentage.
 ///
 /// Ontake+ blocks store the percentage as a `uint256`; only the low 64 bits are consumed here.
@@ -851,8 +816,8 @@ mod test {
     use reth_primitives_traits::SignedTransaction;
 
     use alethia_reth_evm::{
-        alloy::decode_anchor_system_call_data,
         factory::TaikoEvmFactory,
+        handler::get_treasury_address,
         spec::TaikoSpecId,
         zk_gas::unzen::{BLOCK_ZK_GAS_LIMIT, TX_INTRINSIC_ZK_GAS},
     };
@@ -1046,6 +1011,56 @@ mod test {
             ]
         );
         assert_eq!(state.get_account(&ETNA_SYSTEM_CALLER).expect("db read"), None);
+    }
+
+    #[test]
+    fn etna_staking_reads_preserve_pre_execution_writes_in_the_access_list() {
+        let access_list = |read_both: bool, ending: &[u8]| {
+            let mut code = Vec::new();
+            if read_both {
+                code.extend(call_with_word(&[opcode::TIMESTAMP], BEACON_ROOTS_ADDRESS));
+                code.push(opcode::POP);
+                code.extend(call_with_word(
+                    &[opcode::PUSH1, 1, opcode::NUMBER, opcode::SUB],
+                    HISTORY_STORAGE_ADDRESS,
+                ));
+                code.push(opcode::POP);
+            }
+            code.extend_from_slice(ending);
+            let mut db = db_with_contracts(&[]);
+            insert_system_contracts(&mut db);
+            insert_contract(&mut db, etna_test_staking_address(), Bytecode::new_raw(code.into()));
+            let mut ctx = etna_execution_ctx(BLOCK_START_ROOT);
+            ctx.parent_hash = B256::repeat_byte(0x77);
+            let mut executor = TaikoBlockExecutor::new(
+                TaikoEvmFactory.create_evm(db, etna_evm_env()),
+                ctx,
+                Arc::new(etna_chain_spec()),
+                RethReceiptBuilder::default(),
+            );
+            executor.enable_block_access_list_builder();
+            executor.apply_pre_execution_changes().unwrap();
+            executor.finish_with_block_access_list().unwrap().1.unwrap()
+        };
+
+        let endings: [(&str, &[u8]); 3] = [
+            ("stop", &[opcode::STOP]),
+            ("revert", &[opcode::PUSH0, opcode::PUSH0, opcode::REVERT]),
+            ("halt", &[opcode::INVALID]),
+        ];
+        for (outcome, ending) in endings {
+            let control = access_list(false, ending);
+            for (address, count) in [(HISTORY_STORAGE_ADDRESS, 1), (BEACON_ROOTS_ADDRESS, 2)] {
+                let account = control.iter().find(|entry| entry.address == address).unwrap();
+                assert!(account.storage_reads.is_empty(), "{outcome}: {address}");
+                assert_eq!(account.storage_changes.len(), count, "{outcome}: {address}");
+                for slot in &account.storage_changes {
+                    assert_eq!(slot.changes.len(), 1);
+                    assert_eq!(slot.changes[0].block_access_index, BlockAccessIndex::PRE_EXECUTION);
+                }
+            }
+            assert_eq!(access_list(true, ending), control, "{outcome}");
+        }
     }
 
     #[test]
@@ -1611,21 +1626,6 @@ mod test {
     }
 
     #[test]
-    fn test_encode_anchor_system_call_data() {
-        let base_fee_share_pctg = U64::random().to::<u64>();
-        let caller_nonce = U64::random().to::<u64>();
-        let encoded_data = encode_anchor_system_call_data(base_fee_share_pctg, caller_nonce);
-        assert_eq!(encoded_data.len(), 16);
-        assert_eq!(&encoded_data[..8], &base_fee_share_pctg.to_be_bytes());
-        assert_eq!(&encoded_data[8..], &caller_nonce.to_be_bytes());
-
-        let (decoded_pctg, decoded_nonce) =
-            decode_anchor_system_call_data(&encoded_data).expect("decoding should succeed");
-        assert_eq!(decoded_pctg, base_fee_share_pctg);
-        assert_eq!(decoded_nonce, caller_nonce);
-    }
-
-    #[test]
     fn test_decode_post_ontake_extra_data() {
         let base_fee_share_pctg = U64::random().to::<u64>();
 
@@ -1821,6 +1821,33 @@ mod test {
                 .expect("pre-Unzen reserve should be a no-op");
             assert!(executor.can_fit_another_transaction_zk_gas());
         }
+    }
+
+    #[test]
+    fn inspector_error_with_the_same_message_does_not_exhaust_zk_gas() {
+        struct FailingInspector;
+
+        impl evm2::Inspector<TaikoEvmTypes> for FailingInspector {
+            fn step(&mut self, interp: &mut evm2::interpreter::Interpreter<'_, '_, TaikoEvmTypes>) {
+                let message = ZkGasLimitExceeded.to_string();
+                let stop = interp.fail(evm2::ExecutionError::Fatal(message.into()));
+                interp.set_stop(stop);
+            }
+        }
+
+        let db = db_with_contracts(&[(BENCH_CALLER, 0)]);
+        let evm = TaikoEvmFactory.create_evm_with_inspector(db, unzen_evm_env(), FailingInspector);
+        let mut executor = TaikoBlockExecutor::new(
+            evm,
+            unzen_execution_ctx(),
+            Arc::new(unzen_chain_spec()),
+            RethReceiptBuilder::default(),
+        );
+        let tx = recovered_tx(BENCH_CALLER, BENCH_SUCCESS_TARGET, 0, 1);
+        let err = executor.execute_transaction(tx.clone()).unwrap_err();
+        assert!(!is_zk_gas_limit_exceeded(&err), "{err:?}");
+        executor.evm_mut().set_inspector(evm2::NoopInspector::default());
+        executor.execute_transaction(tx).expect("the block must still accept transactions");
     }
 
     #[test]

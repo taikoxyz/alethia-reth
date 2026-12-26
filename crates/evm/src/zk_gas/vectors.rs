@@ -27,7 +27,6 @@ use evm2::{
     ethereum::{RecoveredTxEnvelope, TxEnvelope},
     evm::InMemoryDB,
     interpreter::{Host, Interpreter, op as opcode, opcode::OpCode},
-    registry::HandlerError,
 };
 use reth_evm_ethereum::EthEvmEnv;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -39,7 +38,7 @@ use crate::{
 };
 
 use super::{
-    adapter::ZK_GAS_LIMIT_ERR,
+    adapter::ZkGasLimitExceeded,
     meter::ZkGasMeter,
     schedule::ZkGasSchedule,
     trace::{
@@ -326,7 +325,7 @@ where
         Ok(result) if result.is_success() => HarnessStatus::Success,
         Ok(result) if result.is_revert() => HarnessStatus::Revert,
         Ok(_) => HarnessStatus::Halt,
-        Err(HandlerError::Fatal(message)) if message.to_string() == ZK_GAS_LIMIT_ERR => {
+        Err(err) if ZkGasLimitExceeded::matches(&err) => {
             return HarnessExpected { frame_zk_gas: None, status: HarnessStatus::ZkLimit };
         }
         Err(err) => panic!("harness tx failed on the {path} path: {err}"),

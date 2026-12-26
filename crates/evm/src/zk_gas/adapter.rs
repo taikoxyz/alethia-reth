@@ -6,9 +6,10 @@
 
 use alloy_primitives::{Address, Bytes, Log, U256};
 use evm2::{
-    Evm, ExecutionError, Inspector,
+    AnyError, Evm, ExecutionError, Inspector,
     bytecode::Bytecode,
     interpreter::{InstrStop, Interpreter, Message, MessageResult, op},
+    registry::HandlerError,
 };
 
 use super::{
@@ -17,8 +18,28 @@ use super::{
 };
 use crate::evm::TaikoEvmTypes;
 
-/// Fatal execution error for a charge that would exceed the block zk gas budget.
+/// Display text shared by the EVM and block executor for zk gas exhaustion.
 pub const ZK_GAS_LIMIT_ERR: &str = "zk gas limit exceeded";
+
+/// Signals that the current transaction cannot fit in the block's remaining zk gas budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZkGasLimitExceeded;
+
+impl ZkGasLimitExceeded {
+    /// Only a meter abort permits block truncation. Inspectors can report unrelated fatal errors.
+    pub fn matches(error: &HandlerError) -> bool {
+        matches!(error, HandlerError::Fatal(err) if err.downcast_ref::<Self>().is_some())
+    }
+}
+
+impl std::fmt::Display for ZkGasLimitExceeded {
+    /// Preserves the error text exposed to callers.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(ZK_GAS_LIMIT_ERR)
+    }
+}
+
+impl std::error::Error for ZkGasLimitExceeded {}
 
 /// Meters execution against the host's block meter and forwards inspection hooks to the caller.
 pub struct ZkGasInspector<I> {
@@ -66,7 +87,7 @@ impl<I> ZkGasInspector<I> {
 
 /// Raises an execution error that cannot be caught by a parent CALL.
 fn abort(interp: &mut Interpreter<'_, '_, TaikoEvmTypes>) {
-    let stop = interp.fail(ExecutionError::Fatal(ZK_GAS_LIMIT_ERR.into()));
+    let stop = interp.fail(ExecutionError::Fatal(AnyError::new(ZkGasLimitExceeded)));
     interp.set_stop(stop);
 }
 

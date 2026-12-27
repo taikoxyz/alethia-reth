@@ -339,8 +339,7 @@ mod tests {
     #[test]
     fn engine_args_validation_rejects_masking_and_invalid_thresholds() {
         disable_state_masking_by_default();
-        let mut engine = EngineArgs::default();
-        engine.num_state_masking_blocks = 30;
+        let mut engine = EngineArgs { num_state_masking_blocks: 30, ..Default::default() };
         assert!(validate_engine_args(&engine).is_err());
 
         engine.num_state_masking_blocks = 0;

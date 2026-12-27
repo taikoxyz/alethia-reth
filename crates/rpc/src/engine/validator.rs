@@ -400,7 +400,7 @@ mod tests {
     use reth_primitives_traits::BlockBody as _;
 
     fn etna_validator() -> TaikoEngineValidator {
-        let mut spec = unzen_chain_spec();
+        let mut spec = TAIKO_DEVNET.as_ref().clone();
         spec.inner.hardforks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(100));
         TaikoEngineValidator::new(Arc::new(spec))
     }
@@ -468,7 +468,7 @@ mod tests {
 
     #[test]
     fn legacy_osaka_sidecars_preserve_honest_blocks_and_reject_discarded_data() {
-        let mut spec = unzen_chain_spec();
+        let mut spec = TAIKO_DEVNET.as_ref().clone();
         spec.inner.hardforks.insert(TaikoHardfork::Unzen, ForkCondition::Timestamp(50));
         spec.inner.hardforks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(100));
         let validator = TaikoEngineValidator::new(Arc::new(spec));
@@ -676,12 +676,6 @@ mod tests {
         let error = convert_etna(with_slot)
             .expect_err("a payload-borne slot number must fail closed at conversion");
         assert_eq!(error.to_string(), "slot number not supported in this engine API version");
-    }
-
-    fn unzen_chain_spec() -> TaikoChainSpec {
-        let mut chain_spec = (*TAIKO_DEVNET).as_ref().clone();
-        chain_spec.inner.hardforks.insert(TaikoHardfork::Unzen, ForkCondition::Timestamp(0));
-        chain_spec
     }
 
     fn sample_unzen_execution_data(

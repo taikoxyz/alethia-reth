@@ -385,8 +385,8 @@ fn build(
 /// post-execution changes, which validate the header difficulty), the state root, and the
 /// post-execution consensus checks.
 ///
-/// Execution goes through `execute_transaction` one tx at a time instead of `execute_block`,
-/// whose `prover`-feature override silently skips failing txs.
+/// Execution goes through `execute_transaction` one tx at a time, so a failing tx rejects the block
+/// instead of being filtered out.
 fn import(
     input: &BlockInput,
     parent: &SealedHeader,

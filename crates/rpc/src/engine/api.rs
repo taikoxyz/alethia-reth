@@ -440,7 +440,6 @@ pub(crate) mod tests {
         }
         spec.inner.hardforks.insert(TaikoHardfork::Unzen, ForkCondition::Timestamp(50));
         spec.inner.hardforks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(100));
-        spec.inner.hardforks.insert(TaikoHardfork::Shasta, ForkCondition::Timestamp(0));
         let spec = Arc::new(spec);
         let api_spec = spec.clone();
         let (payload_tx, mut payload_rx) =
@@ -589,52 +588,6 @@ pub(crate) mod tests {
         ForkchoiceState { head_block_hash: B256::with_last_byte(head), ..Default::default() }
     }
 
-    #[test]
-    fn unzen_payload_overwrites_block_value_with_header_difficulty() {
-        let chain_spec = unzen_chain_spec();
-        let built_payload = sample_built_payload(U256::from(7_u64), U256::from(1_u64), 1);
-
-        let envelope = convert_built_payload_to_execution_payload_envelope_v2(
-            chain_spec.as_ref(),
-            built_payload,
-        );
-
-        assert_eq!(envelope.block_value, U256::from(7_u64));
-    }
-
-    #[test]
-    fn pre_unzen_payload_preserves_original_block_value() {
-        let chain_spec = pre_unzen_chain_spec();
-        let built_payload = sample_built_payload(U256::from(7_u64), U256::from(1_u64), 1);
-
-        let envelope = convert_built_payload_to_execution_payload_envelope_v2(
-            chain_spec.as_ref(),
-            built_payload,
-        );
-
-        assert_eq!(envelope.block_value, U256::from(1_u64));
-    }
-
-    fn unzen_chain_spec() -> Arc<alethia_reth_chainspec::spec::TaikoChainSpec> {
-        let mut chain_spec = (*TAIKO_DEVNET).as_ref().clone();
-        chain_spec.inner.hardforks.insert(TaikoHardfork::Unzen, ForkCondition::Timestamp(0));
-        Arc::new(chain_spec)
-    }
-
-    fn pre_unzen_chain_spec() -> Arc<alethia_reth_chainspec::spec::TaikoChainSpec> {
-        let mut chain_spec = (*TAIKO_DEVNET).as_ref().clone();
-        chain_spec.inner.hardforks.insert(TaikoHardfork::Unzen, ForkCondition::Timestamp(10));
-        Arc::new(chain_spec)
-    }
-
-    fn sample_built_payload(difficulty: U256, fees: U256, timestamp: u64) -> EthBuiltPayload {
-        let block = sample_unzen_block(difficulty, timestamp);
-        let recovered_block =
-            Arc::new(reth_primitives_traits::RecoveredBlock::new_unhashed(block, Vec::new()));
-
-        EthBuiltPayload::new(recovered_block, fees, None, None)
-    }
-
     #[tokio::test]
     async fn get_payload_checks_the_built_block_fork() {
         let (module, _, _) = rpc_fixture();
@@ -667,6 +620,9 @@ pub(crate) mod tests {
                     response["result"]["executionPayload"]["timestamp"],
                     format!("0x{timestamp:x}")
                 );
+                // Unzen carries the header difficulty in blockValue; earlier forks carry the fees.
+                let block_value = if timestamp == 99 { "0x7" } else { "0x3e7" };
+                assert_eq!(response["result"]["blockValue"], block_value, "{response}");
             }
             let response = rpc_call(&module, "engine_getPayloadV6", id).await;
             if timestamp != 100 {

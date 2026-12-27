@@ -171,7 +171,7 @@ fn pre_unzen_header_still_rejects_nonzero_difficulty() {
 
 #[test]
 fn unzen_header_allows_nonzero_difficulty() {
-    let consensus = test_consensus(unzen_chain_spec());
+    let consensus = test_consensus(devnet_chain_spec());
     let header = Header { difficulty: U256::from(7_u64), ..canonical_unzen_header() };
 
     consensus
@@ -181,7 +181,7 @@ fn unzen_header_allows_nonzero_difficulty() {
 
 #[test]
 fn unzen_headers_require_canonical_fork_fields() {
-    let consensus = test_consensus(unzen_chain_spec());
+    let consensus = test_consensus(devnet_chain_spec());
     let header = canonical_unzen_header();
     for noncanonical in [
         Header { parent_beacon_block_root: None, ..header.clone() },
@@ -198,7 +198,7 @@ fn unzen_headers_require_canonical_fork_fields() {
 
 #[test]
 fn osaka_rejects_blocks_above_the_encoded_size_limit() {
-    let mut spec = unzen_chain_spec();
+    let mut spec = devnet_chain_spec();
     spec.inner.hardforks.insert(EthereumHardfork::Osaka, ForkCondition::Timestamp(2));
     let consensus = test_consensus(spec);
     let make_block = |timestamp, input_len| {
@@ -325,7 +325,7 @@ fn shipped_taiko_specs_never_activate_amsterdam() {
 
 #[test]
 fn unzen_post_execution_rejects_body_past_truncation_point() {
-    let consensus = test_consensus(unzen_chain_spec());
+    let consensus = test_consensus(devnet_chain_spec());
     let result = BlockExecutionResult::<Receipt>::default();
     let header = Header {
         timestamp: 1,
@@ -449,12 +449,6 @@ fn devnet_chain_spec() -> TaikoChainSpec {
 fn pre_unzen_chain_spec() -> TaikoChainSpec {
     let mut chain_spec = devnet_chain_spec();
     chain_spec.inner.hardforks.insert(TaikoHardfork::Unzen, ForkCondition::Never);
-    chain_spec
-}
-
-fn unzen_chain_spec() -> TaikoChainSpec {
-    let mut chain_spec = devnet_chain_spec();
-    chain_spec.inner.hardforks.insert(TaikoHardfork::Unzen, ForkCondition::Timestamp(0));
     chain_spec
 }
 

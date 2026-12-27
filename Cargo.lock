@@ -117,8 +117,10 @@ dependencies = [
  "reth-storage-errors",
  "reth-transaction-pool",
  "reth-trie-common",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -138,6 +140,7 @@ dependencies = [
  "reth-network-peers",
  "reth-primitives-traits",
  "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -293,7 +296,6 @@ dependencies = [
  "reth-errors",
  "reth-ethereum",
  "reth-evm",
- "reth-evm-ethereum",
  "reth-execution-cache",
  "reth-payload-builder",
  "reth-payload-builder-primitives",
@@ -329,6 +331,7 @@ dependencies = [
  "serde_json",
  "serde_with",
  "sha2 0.10.9",
+ "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -368,7 +371,6 @@ dependencies = [
  "reth-ethereum-engine-primitives",
  "reth-ethereum-primitives",
  "reth-evm",
- "reth-evm-ethereum",
  "reth-node-api",
  "reth-node-builder",
  "reth-node-core",

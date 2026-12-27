@@ -1,5 +1,4 @@
 use super::{lookup::MAX_BACKWARD_SCAN_BLOCKS, *};
-use alethia_reth_block::{executor::TaikoBlockExecutor, factory::TaikoBlockExecutionCtx};
 use alethia_reth_chainspec::{TAIKO_DEVNET, TAIKO_MAINNET, hardfork::TaikoHardfork};
 use alethia_reth_consensus::validation::ANCHOR_V4_SELECTOR;
 use alethia_reth_db::model::{
@@ -8,7 +7,6 @@ use alethia_reth_db::model::{
 };
 use alloy_consensus::{BlockBody, Header, TxLegacy};
 use alloy_primitives::{Address, Bytes, Signature, TxKind, U256};
-use evm2::evm::InMemoryDB;
 use reth_db::{
     ClientVersion,
     mdbx::{DatabaseArguments, init_db},
@@ -18,7 +16,6 @@ use reth_db::{
 };
 use reth_db_api::transaction::DbTxMut;
 use reth_ethereum::{TransactionSigned, chainspec::MAINNET};
-use reth_evm_ethereum::{EthEvmEnv, RethReceiptBuilder};
 use reth_primitives_traits::{RecoveredBlock, SealedHeader};
 use reth_provider::{
     BlockWriter, ProviderFactory,
@@ -27,7 +24,6 @@ use reth_provider::{
 };
 use std::sync::Arc;
 
-use alethia_reth_evm::{factory::TaikoEvmFactory, spec::TaikoSpecId};
 use alloy_hardforks::ForkCondition;
 
 fn build_test_anchor_tx(input: &Bytes) -> TransactionSigned {
@@ -169,39 +165,6 @@ fn create_test_api(
 fn combined_tx_lists_gas_limit_rejects_u64_overflow() {
     assert_eq!(super::combined_tx_lists_gas_limit(30_000_000, 4).unwrap(), 120_000_000);
     assert!(super::combined_tx_lists_gas_limit(u64::MAX, 2).is_err());
-}
-
-#[test]
-fn reserves_anchor_zk_gas_for_tx_pool_selection() {
-    let mut state = InMemoryDB::default();
-    let env = EthEvmEnv::<alethia_reth_evm::evm::TaikoEvmTypes>::new(
-        TaikoSpecId::UNZEN,
-        Default::default(),
-        TAIKO_DEVNET.inner.chain().id(),
-    );
-    let evm = TaikoEvmFactory.create_evm(&mut state, env);
-    let ctx = TaikoBlockExecutionCtx {
-        parent_hash: Default::default(),
-        parent_beacon_block_root: Some(Default::default()),
-        ommers: &[],
-        withdrawals: None,
-        basefee_per_gas: 0,
-        extra_data: Default::default(),
-        is_unzen_active: true,
-        expected_difficulty: None,
-        finalized_block_zk_gas: Default::default(),
-    };
-    let mut executor = TaikoBlockExecutor::new(
-        evm,
-        ctx.clone(),
-        TAIKO_DEVNET.clone(),
-        RethReceiptBuilder::default(),
-    );
-
-    super::reserve_anchor_zk_gas_for_tx_pool_selection(&mut executor)
-        .expect("tx-pool anchor reserve should fit");
-
-    assert_eq!(ctx.finalized_block_zk_gas(), super::TX_POOL_ANCHOR_ZK_GAS_RESERVE);
 }
 
 #[test]

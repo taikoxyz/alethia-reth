@@ -213,16 +213,13 @@ where
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::sync::Arc;
-
     use super::*;
     use alloy_consensus::{SignableTransaction, TxEip1559, transaction::SignerRecoverable};
     use alloy_primitives::{Address, Bytes};
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
-    use evm2::bytecode::Bytecode;
-    use reth_evm::{BlockExecutionError, BlockExecutor, BlockValidationError, Evm};
-    use reth_evm_ethereum::RethReceiptBuilder;
+    use evm2::{bytecode::Bytecode, evm::Db};
+    use reth_evm::{BlockExecutionError, BlockExecutor, Evm};
     use reth_transaction_pool::{
         TransactionOrigin,
         noop::NoopTransactionPool,
@@ -231,16 +228,16 @@ pub(super) mod tests {
 
     use alethia_reth_block::{
         config::TaikoNextBlockEnvAttributes,
-        executor::{TaikoBlockExecutor, ZkGasLimitExceeded},
         testutil::{
-            BENCH_LIMIT_TARGET, BENCH_SUCCESS_TARGET, ExecutorBackedBuilder, db_with_contracts,
-            etna_chain_spec, etna_evm_env, etna_execution_ctx, insert_contract, recovered_tx,
-            recovered_tx_with_input, unzen_chain_spec, unzen_evm_env, unzen_execution_ctx,
+            BENCH_LIMIT_TARGET, BENCH_SMALL_LIMIT_TARGET, BENCH_SUCCESS_TARGET,
+            BENCH_SWITCH_TARGET, ExecutorBackedBuilder, FailingStorageDb, db_with_contracts,
+            etna_execution_ctx, etna_executor, executor_backed_builder, insert_contract,
+            recovered_tx, recovered_tx_with_input, test_executor, unzen_chain_spec, unzen_evm_env,
+            unzen_execution_ctx, unzen_executor,
         },
         tx_selection::selection_state_seed,
     };
     use alethia_reth_consensus::validation::{ANCHOR_V3_V4_GAS_LIMIT, ANCHOR_V4_SELECTOR};
-    use alethia_reth_evm::factory::TaikoEvmFactory;
     use alethia_reth_primitives::addresses::TAIKO_GOLDEN_TOUCH_ADDRESS;
 
     const BENCH_SUCCESS_CALLER: Address = Address::with_last_byte(0x30);
@@ -271,20 +268,8 @@ pub(super) mod tests {
 
     #[test]
     fn execute_provided_transactions_stops_on_zk_gas_error_only_before_etna() {
-        let chain_spec = Arc::new(unzen_chain_spec());
-        let mut state = db_with_contracts(&[
-            (BENCH_SUCCESS_CALLER, 0),
-            (BENCH_LIMIT_CALLER, 0),
-            (BENCH_LATE_CALLER, 0),
-        ]);
-        let evm = TaikoEvmFactory.create_evm(&mut state, unzen_evm_env());
-        let executor = TaikoBlockExecutor::new(
-            evm,
-            unzen_execution_ctx(),
-            chain_spec,
-            RethReceiptBuilder::default(),
-        );
-        let mut builder = ExecutorBackedBuilder::new(executor);
+        let accounts = [(BENCH_SUCCESS_CALLER, 0), (BENCH_LIMIT_CALLER, 0), (BENCH_LATE_CALLER, 0)];
+        let mut builder = unzen_builder(&accounts);
         let cancel = CancelOnDrop::default();
         let transactions = vec![
             recovered_tx(BENCH_SUCCESS_CALLER, BENCH_SUCCESS_TARGET, 0, 1),
@@ -304,11 +289,7 @@ pub(super) mod tests {
         assert_eq!(builder.executor.receipts().len(), 1);
 
         // Etna meters no zk gas, so the same list runs to the end.
-        let mut builder = etna_builder(&[
-            (BENCH_SUCCESS_CALLER, 0),
-            (BENCH_LIMIT_CALLER, 0),
-            (BENCH_LATE_CALLER, 0),
-        ]);
+        let mut builder = etna_builder(&accounts);
         execute_provided_transactions(&mut builder, &transactions, 0, None, &cancel)
             .expect("an Etna build has no zk gas limit");
         assert_eq!(builder.executor.receipts().len(), 3);
@@ -316,18 +297,8 @@ pub(super) mod tests {
 
     #[test]
     fn execute_pool_transactions_errors_when_legacy_anchor_hits_zk_gas_limit() {
-        let chain_spec = Arc::new(unzen_chain_spec());
-        let mut state = db_with_contracts(&[(Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS), 0)]);
-        let evm = TaikoEvmFactory.create_evm(&mut state, unzen_evm_env());
-        let executor = TaikoBlockExecutor::new(
-            evm,
-            unzen_execution_ctx(),
-            chain_spec.clone(),
-            RethReceiptBuilder::default(),
-        );
-        let mut builder = ExecutorBackedBuilder::new(executor);
-        builder.next_error = Some(BlockExecutionError::other(ZkGasLimitExceeded));
-        let anchor_tx = test_anchor_transaction(BENCH_LIMIT_TARGET);
+        let mut builder = unzen_builder(&[(Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS), 0)]);
+        let anchor_tx = test_anchor_transaction(BENCH_SMALL_LIMIT_TARGET);
         let pool = NoopTransactionPool::default();
         let cancel = CancelOnDrop::default();
         let parent_header = RethHeader { timestamp: 0, number: 0, ..Default::default() };
@@ -336,7 +307,7 @@ pub(super) mod tests {
         let result = execute_pool_transactions(
             &mut builder,
             &pool,
-            &chain_spec,
+            &unzen_chain_spec(),
             &PoolExecutionContext {
                 anchor_tx: Some(&anchor_tx),
                 parent_header: &parent_header,
@@ -362,20 +333,11 @@ pub(super) mod tests {
 
     #[test]
     fn new_mode_keeps_selecting_after_a_pool_zk_gas_overflow() {
-        let chain_spec = Arc::new(unzen_chain_spec());
-        let mut state = db_with_contracts(&[
+        let mut builder = unzen_builder(&[
             (Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS), 0),
             (BENCH_LIMIT_CALLER, 0),
             (BENCH_SUCCESS_CALLER, 0),
         ]);
-        let evm = TaikoEvmFactory.create_evm(&mut state, unzen_evm_env());
-        let executor = TaikoBlockExecutor::new(
-            evm,
-            unzen_execution_ctx(),
-            chain_spec.clone(),
-            RethReceiptBuilder::default(),
-        );
-        let mut builder = ExecutorBackedBuilder::new(executor);
         let anchor_tx = test_anchor_transaction(BENCH_SUCCESS_TARGET);
         let limit = recovered_tx(BENCH_LIMIT_CALLER, BENCH_LIMIT_TARGET, 0, 20);
         let success = recovered_tx(BENCH_SUCCESS_CALLER, BENCH_SUCCESS_TARGET, 0, 10);
@@ -395,7 +357,7 @@ pub(super) mod tests {
         let outcome = execute_pool_transactions(
             &mut builder,
             &pool,
-            &chain_spec,
+            &unzen_chain_spec(),
             &PoolExecutionContext {
                 anchor_tx: Some(&anchor_tx),
                 parent_header: &parent_header,
@@ -447,7 +409,6 @@ pub(super) mod tests {
     /// Builds a new-mode payload at `timestamp` from `pool`, with the same parent and anchor every
     /// time, and returns how many transactions it committed, the anchor included.
     fn committed_in_new_mode_at(
-        chain_spec: &Arc<TaikoChainSpec>,
         pool: &TestPool,
         anchor_tx: &Recovered<EthTransactionSigned>,
         timestamp: u64,
@@ -464,28 +425,25 @@ pub(super) mod tests {
                 "42600114600857005b6201000060002050600856"
             ))),
         );
-        let mut state = db;
         let mut evm_env = unzen_evm_env();
         evm_env.block.timestamp = U256::from(timestamp);
-        let evm = TaikoEvmFactory.create_evm(&mut state, evm_env);
-        let executor = TaikoBlockExecutor::new(
-            evm,
+        let mut builder = executor_backed_builder(test_executor(
+            db,
+            unzen_chain_spec(),
+            evm_env,
             unzen_execution_ctx(),
-            chain_spec.clone(),
-            RethReceiptBuilder::default(),
-        );
-        let mut builder = ExecutorBackedBuilder::new(executor);
+        ));
         let parent_header = RethHeader { timestamp: 0, number: 0, ..Default::default() };
         let env = test_env_attributes(timestamp);
 
         let outcome = execute_pool_transactions(
             &mut builder,
             pool,
-            chain_spec,
+            &unzen_chain_spec(),
             &PoolExecutionContext {
                 anchor_tx: Some(anchor_tx),
                 parent_header: &parent_header,
-                block_state_seed: selection_state_seed(B256::repeat_byte(0x66), &env, &[]),
+                block_state_seed: selection_state_seed(B256::repeat_byte(0x66), &env),
                 block_timestamp: timestamp,
                 payload_id: format!("timestamp-{timestamp}"),
                 base_fee: 0,
@@ -502,7 +460,6 @@ pub(super) mod tests {
 
     #[test]
     fn new_mode_reruns_a_remembered_overflow_once_the_timestamp_changes() {
-        let chain_spec = Arc::new(unzen_chain_spec());
         let anchor_tx = test_anchor_transaction(BENCH_SUCCESS_TARGET);
         let switch = recovered_tx(BENCH_LIMIT_CALLER, BENCH_TIMESTAMP_TARGET, 0, 10);
         let switch_hash = *switch.tx_hash();
@@ -513,36 +470,32 @@ pub(super) mod tests {
 
         // At timestamp 1 the transaction hashes in a loop and overflows: only the anchor commits.
         let remembered = ZkOverflowMemory::default();
-        assert_eq!(committed_in_new_mode_at(&chain_spec, &pool, &anchor_tx, 1, &remembered), 1);
+        assert_eq!(committed_in_new_mode_at(&pool, &anchor_tx, 1, &remembered), 1);
         assert!(remembered.state(&switch_hash).is_some());
 
         // At timestamp 2 it stops at once and fits, with a fresh memory and with the one that
         // remembers its overflow at timestamp 1.
         let fresh = ZkOverflowMemory::default();
-        assert_eq!(committed_in_new_mode_at(&chain_spec, &pool, &anchor_tx, 2, &fresh), 2);
-        assert_eq!(committed_in_new_mode_at(&chain_spec, &pool, &anchor_tx, 2, &remembered), 2);
+        assert_eq!(committed_in_new_mode_at(&pool, &anchor_tx, 2, &fresh), 2);
+        assert_eq!(committed_in_new_mode_at(&pool, &anchor_tx, 2, &remembered), 2);
         assert_eq!(remembered.state(&switch_hash), None);
+    }
+
+    /// Returns an Unzen builder over the standard test contracts and `accounts`.
+    fn unzen_builder(accounts: &[(Address, u64)]) -> ExecutorBackedBuilder<'static> {
+        executor_backed_builder(unzen_executor(db_with_contracts(accounts), unzen_execution_ctx()))
     }
 
     /// Returns an Etna builder over the standard test contracts and `accounts`, with the
     /// pre-execution changes applied.
-    fn etna_builder(
-        accounts: &[(Address, u64)],
-    ) -> ExecutorBackedBuilder<TaikoBlockExecutor<'static>> {
-        let state = db_with_contracts(accounts);
-        let evm = TaikoEvmFactory.create_evm(state, etna_evm_env());
-        let executor = TaikoBlockExecutor::new(
-            evm,
-            etna_execution_ctx(B256::with_last_byte(1)),
-            Arc::new(etna_chain_spec()),
-            RethReceiptBuilder::default(),
-        );
-        let mut builder = ExecutorBackedBuilder::new(executor);
+    fn etna_builder(accounts: &[(Address, u64)]) -> ExecutorBackedBuilder<'static> {
+        let ctx = etna_execution_ctx(B256::with_last_byte(1));
+        let mut builder = executor_backed_builder(etna_executor(db_with_contracts(accounts), ctx));
         builder.apply_pre_execution_changes().expect("Etna pre-execution changes should apply");
         builder
     }
 
-    fn nonce_of(builder: &mut ExecutorBackedBuilder<impl BlockExecutor>, address: Address) -> u64 {
+    fn nonce_of(builder: &mut ExecutorBackedBuilder<'_>, address: Address) -> u64 {
         builder
             .executor
             .evm_mut()
@@ -574,20 +527,20 @@ pub(super) mod tests {
     #[test]
     fn singleton_given_list_keeps_non_transaction_errors() {
         let caller = Address::with_last_byte(0x52);
-        let tx = recovered_tx(caller, BENCH_SUCCESS_TARGET, 0, 1);
 
         // A failure that is not about the transaction is never turned into a left-out
         // transaction, whether it is an internal error or a non-transaction validation error.
-        let failures = [
-            ("internal", BlockExecutionError::msg("state read failed")),
-            (
-                "other validation",
-                BlockExecutionError::Validation(BlockValidationError::msg("state read failed")),
-            ),
-        ];
-        for (case, failure) in failures {
-            let mut builder = etna_builder(&[(caller, 0)]);
-            builder.next_error = Some(failure);
+        let unreadable = recovered_tx(caller, BENCH_SWITCH_TARGET, 0, 1);
+        let unrecoverable = recovered_tx(Address::ZERO, BENCH_SUCCESS_TARGET, 0, 1);
+        for (tx, expected) in
+            [(unreadable, "injected database fault"), (unrecoverable, "has no recoverable signer")]
+        {
+            let db = FailingStorageDb {
+                inner: db_with_contracts(&[(caller, 0)]),
+                failing: (BENCH_SWITCH_TARGET, U256::ZERO),
+            };
+            let ctx = etna_execution_ctx(B256::with_last_byte(1));
+            let mut builder = executor_backed_builder(etna_executor(Db::new(db), ctx));
             let err = execute_provided_transactions(
                 &mut builder,
                 std::slice::from_ref(&tx),
@@ -597,7 +550,7 @@ pub(super) mod tests {
             )
             .err()
             .expect("a non-transaction failure must fail the build");
-            assert!(err.to_string().contains("state read failed"), "{case}: {err}");
+            assert!(err.to_string().contains(expected), "{err}");
         }
     }
 

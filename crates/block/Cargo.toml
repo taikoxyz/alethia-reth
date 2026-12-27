@@ -11,7 +11,7 @@ path = "src/lib.rs"
 [features]
 default = ["net"]
 prover = ["dep:reth-storage-api", "dep:reth-trie-common"]
-test-utils = ["dep:reth-storage-api", "dep:reth-trie-common"]
+test-utils = []
 net = [
     "std",
     "alethia-reth-primitives/net",
@@ -68,6 +68,7 @@ reth-storage-api = { workspace = true, default-features = false, optional = true
 reth-storage-errors = { workspace = true, default-features = false }
 reth-transaction-pool = { workspace = true, optional = true }
 reth-trie-common = { workspace = true, default-features = false, optional = true }
+thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
@@ -77,3 +78,4 @@ reth-storage-api = { workspace = true }
 reth-transaction-pool = { workspace = true, features = ["test-utils"] }
 reth-trie-common = { workspace = true }
 tokio = { workspace = true, features = ["rt"] }
+tracing-subscriber = { workspace = true }

@@ -4,7 +4,6 @@ use crate::extra_data::{ETNA_BASEFEE_SHARING_PCTG, ETNA_EXTRA_DATA_LEN};
 use alloy_consensus::Header;
 use alloy_primitives::{Address, B256, address};
 use alloy_rlp::{Encodable, length_of_length};
-use core::fmt;
 use reth_ethereum_primitives::TransactionSigned;
 
 /// Consensus bound on an Etna executionBlock's length in bytes, so every block fits in one blob.
@@ -32,20 +31,12 @@ pub const ETNA_BLOCK_START_CALL_GAS: u64 = 40_000_000;
 pub const ETNA_SYSTEM_CALLER: Address = address!("0xfffffffffffffffffffffffffffffffffffffffe");
 
 /// Error returned when an activated non-genesis block omits its beacon root commitment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("Etna block {block_number} requires a non-zero parent beacon block root")]
 pub struct MissingEtnaBeaconRoot {
     /// Height of the block whose beacon root is absent or zero.
     pub block_number: u64,
 }
-
-impl fmt::Display for MissingEtnaBeaconRoot {
-    /// Describes the violated per-block beacon root requirement.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Etna block {} requires a non-zero parent beacon block root", self.block_number)
-    }
-}
-
-impl core::error::Error for MissingEtnaBeaconRoot {}
 
 /// Requires a non-zero parent beacon block root after Etna, except for the genesis block.
 pub fn validate_etna_root(
@@ -60,9 +51,13 @@ pub fn validate_etna_root(
 }
 
 /// Error returned when an activated non-genesis block breaks the Etna extra data layout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidEtnaExtraData {
     /// The extra data is not 29 bytes long.
+    #[error(
+        "Etna block {block_number} requires {ETNA_EXTRA_DATA_LEN}-byte extraData \
+         [basefeeSharingPctg | generation | anchorBlockNumber | missBitmap], got {len} bytes"
+    )]
     Length {
         /// Height of the block whose extra data has the wrong length.
         block_number: u64,
@@ -70,6 +65,10 @@ pub enum InvalidEtnaExtraData {
         len: usize,
     },
     /// Byte 0, the base-fee sharing percentage, is not [`ETNA_BASEFEE_SHARING_PCTG`].
+    #[error(
+        "Etna block {block_number} requires extraData basefeeSharingPctg \
+         {ETNA_BASEFEE_SHARING_PCTG}, got {pctg}"
+    )]
     BasefeeSharingPctg {
         /// Height of the block whose base-fee sharing percentage is wrong.
         block_number: u64,
@@ -77,27 +76,6 @@ pub enum InvalidEtnaExtraData {
         pctg: u8,
     },
 }
-
-impl fmt::Display for InvalidEtnaExtraData {
-    /// Describes the required Etna layout and the observed violation.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Length { block_number, len } => write!(
-                f,
-                "Etna block {block_number} requires {ETNA_EXTRA_DATA_LEN}-byte extraData \
-                 [basefeeSharingPctg | generation | anchorBlockNumber | missBitmap], \
-                 got {len} bytes"
-            ),
-            Self::BasefeeSharingPctg { block_number, pctg } => write!(
-                f,
-                "Etna block {block_number} requires extraData basefeeSharingPctg \
-                 {ETNA_BASEFEE_SHARING_PCTG}, got {pctg}"
-            ),
-        }
-    }
-}
-
-impl core::error::Error for InvalidEtnaExtraData {}
 
 /// Requires the 29-byte Etna extra data layout `[basefeeSharingPctg | generation |
 /// anchorBlockNumber | missBitmap]` after Etna, except for the genesis block.
@@ -109,14 +87,6 @@ pub fn validate_etna_extra_data(
     if !is_etna_active || block_number == 0 {
         return Ok(());
     }
-    check_etna_extra_data_layout(block_number, extra_data)
-}
-
-/// Checks the length and byte 0; `block_number` only labels the error.
-fn check_etna_extra_data_layout(
-    block_number: u64,
-    extra_data: &[u8],
-) -> Result<(), InvalidEtnaExtraData> {
     if extra_data.len() != ETNA_EXTRA_DATA_LEN {
         return Err(InvalidEtnaExtraData::Length { block_number, len: extra_data.len() });
     }
@@ -132,7 +102,7 @@ fn check_etna_extra_data_layout(
 /// (bytes 13..29), each as one 32-byte big-endian ABI word. Returns `None` unless `extra_data`
 /// passes the header layout check; the field values are not checked.
 pub fn etna_block_start_calldata(extra_data: &[u8]) -> Option<[u8; ETNA_BLOCK_START_CALLDATA_LEN]> {
-    check_etna_extra_data_layout(0, extra_data).ok()?;
+    validate_etna_extra_data(true, 1, extra_data).ok()?;
     let mut calldata = [0u8; ETNA_BLOCK_START_CALLDATA_LEN];
     calldata[..4].copy_from_slice(&ETNA_BLOCK_START_SELECTOR);
     calldata[30..36].copy_from_slice(&extra_data[1..7]);

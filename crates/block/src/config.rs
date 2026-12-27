@@ -1,5 +1,5 @@
 //! Taiko block and EVM configuration used by node and payload services.
-use std::{borrow::Cow, sync::Arc};
+use std::sync::Arc;
 
 use alethia_reth_evm::evm::TaikoEvmTypes;
 use alloy_consensus::{BlockHeader, Header};
@@ -7,19 +7,19 @@ use alloy_consensus::{BlockHeader, Header};
 use alloy_eips::Decodable2718;
 use alloy_hardforks::EthereumHardforks;
 use alloy_primitives::{Address, B256, Bytes, U256};
-use alloy_rpc_types_eth::Withdrawals;
 use evm2::env::BlockEnv;
 use reth_chainspec::EthChainSpec;
 use reth_ethereum_forks::Hardforks;
 use reth_ethereum_primitives::EthPrimitives;
+#[cfg(any(feature = "net", feature = "prover", not(feature = "std")))]
+use reth_evm::BlockExecutionError;
 #[cfg(feature = "net")]
 use reth_evm::ConfigureEngineEvm;
-#[cfg(any(feature = "prover", not(feature = "std")))]
-use reth_evm::{BlockExecutionError, Database, Executor};
 use reth_evm::{ConfigureEvm, EvmEnvFor};
+#[cfg(any(feature = "prover", not(feature = "std")))]
+use reth_evm::{Database, Executor};
 #[cfg(feature = "net")]
 use reth_evm::{ExecutableTxIterator, ExecutionCtxFor};
-use reth_evm_ethereum::RethReceiptBuilder;
 #[cfg(feature = "net")]
 use reth_payload_primitives::ExecutionPayload;
 use reth_primitives_traits::{BlockTy, SealedBlock, SealedHeader};
@@ -29,10 +29,9 @@ use reth_primitives_traits::{SignedTransaction, TxTy};
 use reth_rpc_eth_api::helpers::pending_block::BuildPendingEnv;
 use reth_storage_errors::any::AnyError;
 
-use crate::{
-    assembler::TaikoBlockAssembler,
-    factory::{TaikoBlockExecutionCtx, TaikoBlockExecutorFactory},
-};
+#[cfg(feature = "reth-std")]
+use crate::assembler::TaikoBlockAssembler;
+use crate::factory::{TaikoBlockExecutionCtx, TaikoBlockExecutorFactory};
 use alethia_reth_chainspec::{
     hardfork::{TaikoHardfork, TaikoHardforks},
     spec::TaikoChainSpec,
@@ -42,65 +41,24 @@ use alethia_reth_evm::{factory::TaikoEvmFactory, spec::TaikoSpecId};
 use alethia_reth_primitives::engine::types::TaikoExecutionData;
 
 /// Error when base fee is missing from a block header.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("missing base_fee_per_gas in block {block_number}")]
 pub struct MissingBaseFee {
     /// The block number where base fee was missing.
     pub block_number: u64,
 }
-
-impl std::fmt::Display for MissingBaseFee {
-    /// Formats the missing-base-fee error with the affected block number.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "missing base_fee_per_gas in block {}", self.block_number)
-    }
-}
-
-impl std::error::Error for MissingBaseFee {}
-
-/// Error when an Unzen payload sidecar is missing the hash-relevant header difficulty.
-#[derive(Debug)]
-pub struct MissingUnzenHeaderDifficulty {
-    /// The block number whose payload sidecar lacked the header difficulty.
-    pub block_number: u64,
-}
-
-impl std::fmt::Display for MissingUnzenHeaderDifficulty {
-    /// Formats the missing-header-difficulty error with the affected block number.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "missing header difficulty for Unzen payload at block {}", self.block_number)
-    }
-}
-
-impl std::error::Error for MissingUnzenHeaderDifficulty {}
 
 /// A complete configuration of EVM for Taiko network.
 #[derive(Debug, Clone)]
 pub struct TaikoEvmConfig {
     /// Block executor factory configured for Taiko execution rules.
     pub executor_factory: TaikoBlockExecutorFactory,
-    /// Block assembler used to construct finalized block objects.
-    pub block_assembler: TaikoBlockAssembler,
 }
 
 impl TaikoEvmConfig {
-    /// Creates a new Taiko EVM configuration with the given chain spec and extra context.
+    /// Creates the EVM configuration for the given chain spec.
     pub fn new(chain_spec: Arc<TaikoChainSpec>) -> Self {
-        Self::new_with_evm_factory(chain_spec, TaikoEvmFactory)
-    }
-
-    /// Creates a new Taiko EVM configuration with the given chain spec and EVM factory.
-    pub fn new_with_evm_factory(
-        chain_spec: Arc<TaikoChainSpec>,
-        evm_factory: TaikoEvmFactory,
-    ) -> Self {
-        Self {
-            block_assembler: TaikoBlockAssembler,
-            executor_factory: TaikoBlockExecutorFactory::new(
-                RethReceiptBuilder::default(),
-                chain_spec,
-                evm_factory,
-            ),
-        }
+        Self { executor_factory: TaikoBlockExecutorFactory::new(chain_spec) }
     }
 
     /// Returns the chain spec associated with this configuration.
@@ -122,8 +80,6 @@ fn blob_basefee(spec: TaikoSpecId) -> U256 {
 /// Normalizes the parent beacon block root for Unzen/Cancun execution contexts.
 ///
 /// Unzen activates Cancun semantics, which require a parent beacon block root for block execution.
-/// Imported payloads can supply an explicit value, but local next-block building falls back to the
-/// zero root when Unzen is active.
 fn normalize_parent_beacon_block_root(
     is_unzen_active: bool,
     parent_beacon_block_root: Option<B256>,
@@ -137,8 +93,6 @@ impl ConfigureEvm for TaikoEvmConfig {
     /// The error type that is returned by [`Self::next_evm_env`].
     type Error = AnyError;
     /// Context required for configuring next block environment.
-    ///
-    /// Contains values that can't be derived from the parent block.
     type NextBlockEnvCtx = TaikoNextBlockEnvAttributes;
     /// Configured [`reth_evm::BlockExecutorFactory`], contains [`TaikoEvmFactory`] internally.
     type BlockExecutorFactory = TaikoBlockExecutorFactory;
@@ -155,7 +109,7 @@ impl ConfigureEvm for TaikoEvmConfig {
     /// Returns reference to the configured [`TaikoBlockAssembler`].
     #[cfg(feature = "reth-std")]
     fn block_assembler(&self) -> &Self::BlockAssembler {
-        &self.block_assembler
+        &TaikoBlockAssembler
     }
 
     /// Prover hooks need Taiko filtering even when reth's standard executor is available.
@@ -167,18 +121,13 @@ impl ConfigureEvm for TaikoEvmConfig {
         crate::guest_executor::GuestExecutor::new(self, db)
     }
 
-    /// Shares the guest's accepted state across successive blocks.
-    #[cfg(any(feature = "prover", not(feature = "std")))]
-    fn batch_executor<DB: Database>(
-        &self,
-        db: DB,
-    ) -> impl Executor<DB, Primitives = EthPrimitives, Error = BlockExecutionError> {
-        self.executor(db)
-    }
-
     /// Creates a new [`reth_evm_ethereum::EthEvmEnv`] for the given header.
     fn evm_env(&self, header: &Header) -> Result<EvmEnvFor<Self>, Self::Error> {
-        let spec = taiko_evm_spec(&self.chain_spec().inner, header);
+        let spec = taiko_spec_by_timestamp_and_block_number(
+            self.chain_spec(),
+            header.timestamp,
+            header.number,
+        );
         let basefee: u64 = header
             .base_fee_per_gas()
             .ok_or_else(|| AnyError::new(MissingBaseFee { block_number: header.number() }))?;
@@ -186,11 +135,7 @@ impl ConfigureEvm for TaikoEvmConfig {
             number: U256::from(header.number()),
             beneficiary: header.beneficiary(),
             timestamp: U256::from(header.timestamp()),
-            difficulty: if self.chain_spec().is_unzen_active(header.timestamp()) {
-                header.difficulty()
-            } else {
-                U256::ZERO
-            },
+            difficulty: U256::ZERO,
             prevrandao: header.mix_hash.into(),
             gas_limit: U256::from(header.gas_limit()),
             basefee: U256::from(basefee),
@@ -203,34 +148,22 @@ impl ConfigureEvm for TaikoEvmConfig {
     }
 
     /// Returns the configured [`reth_evm_ethereum::EthEvmEnv`] for `parent + 1` block.
-    ///
-    /// This is intended for usage in block building after the merge and requires additional
-    /// attributes that can't be derived from the parent block: attributes that are determined by
-    /// the CL, such as the timestamp, suggested fee recipient, and randomness value.
     fn next_evm_env(
         &self,
         parent: &Header,
         attributes: &Self::NextBlockEnvCtx,
     ) -> Result<EvmEnvFor<Self>, Self::Error> {
-        let spec = taiko_spec_by_timestamp_and_block_number(
-            &self.chain_spec().inner,
-            attributes.timestamp,
-            parent.number + 1,
-        );
-        let block_env = BlockEnv::<TaikoEvmTypes> {
-            number: U256::from(parent.number + 1),
+        let number = parent.number + 1;
+        self.evm_env(&Header {
+            number,
             beneficiary: attributes.suggested_fee_recipient,
-            timestamp: U256::from(attributes.timestamp),
-            difficulty: U256::ZERO,
-            prevrandao: attributes.prev_randao.into(),
-            gas_limit: U256::from(attributes.gas_limit),
-            basefee: U256::from(attributes.base_fee_per_gas),
-            blob_basefee: blob_basefee(spec),
-            slot_num: U256::from(if spec == TaikoSpecId::ETNA { parent.number + 1 } else { 0 }),
+            timestamp: attributes.timestamp,
+            mix_hash: attributes.prev_randao,
+            gas_limit: attributes.gas_limit,
+            base_fee_per_gas: Some(attributes.base_fee_per_gas),
+            slot_number: self.chain_spec().is_etna_active(attributes.timestamp).then_some(number),
             ..Default::default()
-        };
-
-        Ok(self.evm_factory().evm_env(spec, block_env, self.chain_spec().chain().id()))
+        })
     }
 
     /// Returns the configured [`reth_evm::BlockExecutorFactory::ExecutionCtx`] for a given block.
@@ -242,18 +175,10 @@ impl ConfigureEvm for TaikoEvmConfig {
         Self: 'a,
     {
         let is_unzen_active = self.chain_spec().is_unzen_active(block.header().timestamp);
-        let basefee_per_gas = block
-            .header()
-            .base_fee_per_gas
-            .ok_or_else(|| AnyError::new(MissingBaseFee { block_number: block.header().number }))?;
         Ok(TaikoBlockExecutionCtx {
             parent_hash: block.header().parent_hash,
             parent_beacon_block_root: block.header().parent_beacon_block_root,
-            ommers: &[],
-            withdrawals: Some(Cow::Owned(Withdrawals::new(vec![]))),
-            basefee_per_gas,
             extra_data: block.header().extra_data.clone(),
-            is_unzen_active,
             expected_difficulty: is_unzen_active.then_some(block.header().difficulty),
             finalized_block_zk_gas: Default::default(),
         })
@@ -273,11 +198,7 @@ impl ConfigureEvm for TaikoEvmConfig {
                 is_unzen_active,
                 ctx.parent_beacon_block_root,
             ),
-            ommers: &[],
-            withdrawals: Some(Cow::Owned(Withdrawals::new(vec![]))),
-            basefee_per_gas: ctx.base_fee_per_gas,
             extra_data: ctx.extra_data,
-            is_unzen_active,
             expected_difficulty: None,
             finalized_block_zk_gas: Default::default(),
         })
@@ -291,31 +212,16 @@ impl ConfigureEngineEvm<TaikoExecutionData> for TaikoEvmConfig {
         &self,
         payload: &TaikoExecutionData,
     ) -> Result<EvmEnvFor<Self>, Self::Error> {
-        let timestamp = payload.timestamp();
-        let block_number = payload.block_number();
-
-        let blob_params = self.chain_spec().blob_params_at_timestamp(timestamp);
-        let spec =
-            taiko_spec_by_timestamp_and_block_number(self.chain_spec(), timestamp, block_number);
-
-        let block_env = BlockEnv::<TaikoEvmTypes> {
-            number: U256::from(block_number),
+        self.evm_env(&Header {
+            number: payload.block_number(),
             beneficiary: payload.execution_payload.fee_recipient,
-            timestamp: U256::from(timestamp),
-            difficulty: U256::ZERO,
-            prevrandao: payload.execution_payload.prev_randao.into(),
-            gas_limit: U256::from(payload.execution_payload.gas_limit),
-            basefee: U256::from(payload.execution_payload.base_fee_per_gas.saturating_to::<u64>()),
-            blob_basefee: blob_basefee(spec),
-            slot_num: U256::from(payload.slot_number().unwrap_or_default()),
+            timestamp: payload.timestamp(),
+            mix_hash: payload.execution_payload.prev_randao,
+            gas_limit: payload.execution_payload.gas_limit,
+            base_fee_per_gas: Some(payload.execution_payload.base_fee_per_gas.saturating_to()),
+            slot_number: payload.slot_number(),
             ..Default::default()
-        };
-
-        let mut env = self.evm_factory().evm_env(spec, block_env, self.chain_spec().chain().id());
-        if let Some(params) = blob_params {
-            env.version.max_blobs_per_tx = params.max_blobs_per_tx as usize;
-        }
-        Ok(env)
+        })
     }
 
     /// Returns an [`ExecutionCtxFor`] for the given payload.
@@ -329,16 +235,14 @@ impl ConfigureEngineEvm<TaikoExecutionData> for TaikoEvmConfig {
         // execution must validate it against the sidecar value the same way block re-execution
         // does. Requiring the sidecar value keeps `engine_newPayload` fail-closed instead of
         // silently skipping the check.
-        let expected_difficulty = if self
-            .chain_spec()
-            .commits_zk_gas_to_difficulty(payload.timestamp())
-        {
-            Some(payload.taiko_sidecar.header_difficulty.ok_or_else(|| {
-                AnyError::new(MissingUnzenHeaderDifficulty { block_number: payload.block_number() })
-            })?)
-        } else {
-            None
-        };
+        let expected_difficulty =
+            if self.chain_spec().commits_zk_gas_to_difficulty(payload.timestamp()) {
+                Some(payload.taiko_sidecar.header_difficulty.ok_or_else(|| {
+                    AnyError::new(BlockExecutionError::msg("missing header difficulty"))
+                })?)
+            } else {
+                None
+            };
         Ok(TaikoBlockExecutionCtx {
             parent_hash: payload.parent_hash(),
             parent_beacon_block_root: normalize_parent_beacon_block_root(
@@ -347,11 +251,7 @@ impl ConfigureEngineEvm<TaikoExecutionData> for TaikoEvmConfig {
                 // independently of sidecar data.
                 if is_etna_active { payload.parent_beacon_block_root() } else { None },
             ),
-            ommers: &[],
-            withdrawals: payload.withdrawals().map(|w| Cow::Owned(w.clone().into())),
-            basefee_per_gas: payload.execution_payload.base_fee_per_gas.saturating_to(),
             extra_data: payload.execution_payload.extra_data.clone(),
-            is_unzen_active,
             expected_difficulty,
             finalized_block_zk_gas: Default::default(),
         })
@@ -393,14 +293,6 @@ pub struct TaikoNextBlockEnvAttributes {
     pub parent_beacon_block_root: Option<B256>,
 }
 
-/// Map the latest active hardfork at the given header to a [`TaikoSpecId`].
-pub fn taiko_evm_spec<C>(chain_spec: &C, header: &Header) -> TaikoSpecId
-where
-    C: EthereumHardforks + EthChainSpec + Hardforks,
-{
-    taiko_spec_by_timestamp_and_block_number(chain_spec, header.timestamp, header.number)
-}
-
 /// Map the latest active hardfork at the given timestamp or block number to a [`TaikoSpecId`].
 pub fn taiko_spec_by_timestamp_and_block_number<C>(
     chain_spec: &C,
@@ -415,7 +307,6 @@ where
     } else if chain_spec.fork(TaikoHardfork::Unzen).active_at_timestamp(timestamp) {
         TaikoSpecId::UNZEN
     } else if chain_spec.fork(TaikoHardfork::Shasta).active_at_timestamp(timestamp) {
-        // London is on from genesis for Taiko, so Shasta reduces to the timestamp activation.
         TaikoSpecId::SHASTA
     } else if chain_spec
         .fork(TaikoHardfork::Pacaya)
@@ -463,55 +354,37 @@ mod tests {
     use super::*;
     use alethia_reth_chainspec::{TAIKO_DEVNET, hardfork::TaikoHardfork};
     use alloy_hardforks::ForkCondition;
-    use std::sync::Arc;
 
-    #[cfg(feature = "net")]
-    fn config_with_unzen_at(timestamp: u64) -> TaikoEvmConfig {
+    #[test]
+    fn latest_active_fork_selects_the_spec() {
         let mut chain_spec = (*TAIKO_DEVNET).as_ref().clone();
-        chain_spec
-            .inner
-            .hardforks
-            .insert(TaikoHardfork::Unzen, ForkCondition::Timestamp(timestamp));
-        TaikoEvmConfig::new(Arc::new(chain_spec))
+        for (fork, condition) in [
+            (TaikoHardfork::Ontake, ForkCondition::Block(1)),
+            (TaikoHardfork::Pacaya, ForkCondition::Block(2)),
+            (TaikoHardfork::Shasta, ForkCondition::Timestamp(4)),
+            (TaikoHardfork::Unzen, ForkCondition::Timestamp(5)),
+            (TaikoHardfork::Etna, ForkCondition::Timestamp(10)),
+        ] {
+            chain_spec.inner.hardforks.insert(fork, condition);
+        }
+
+        for (timestamp, block_number, expected) in [
+            (3, 0, TaikoSpecId::GENESIS),
+            (3, 1, TaikoSpecId::ONTAKE),
+            (3, 2, TaikoSpecId::PACAYA),
+            (4, 2, TaikoSpecId::SHASTA),
+            (9, 2, TaikoSpecId::UNZEN),
+            (10, 2, TaikoSpecId::ETNA),
+        ] {
+            let selected =
+                taiko_spec_by_timestamp_and_block_number(&chain_spec, timestamp, block_number);
+            assert_eq!(selected, expected, "timestamp {timestamp}, block {block_number}");
+        }
     }
 
     #[test]
-    fn unzen_takes_precedence_over_shasta() {
-        let mut chain_spec = (*TAIKO_DEVNET).as_ref().clone();
-        chain_spec.inner.hardforks.insert(TaikoHardfork::Shasta, ForkCondition::Timestamp(0));
-        chain_spec.inner.hardforks.insert(TaikoHardfork::Unzen, ForkCondition::Timestamp(0));
-
-        let selected = taiko_spec_by_timestamp_and_block_number(&chain_spec, 0, 1);
-        assert_eq!(selected, TaikoSpecId::UNZEN);
-    }
-
-    #[test]
-    fn etna_takes_precedence_over_unzen() {
-        let mut chain_spec = (*TAIKO_DEVNET).as_ref().clone();
-        chain_spec.inner.hardforks.insert(TaikoHardfork::Unzen, ForkCondition::Timestamp(0));
-        chain_spec.inner.hardforks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(10));
-
-        assert_eq!(taiko_spec_by_timestamp_and_block_number(&chain_spec, 9, 1), TaikoSpecId::UNZEN);
-        assert_eq!(taiko_spec_by_timestamp_and_block_number(&chain_spec, 10, 1), TaikoSpecId::ETNA);
-    }
-
-    #[test]
-    fn shasta_remains_active_before_unzen_timestamp() {
-        let mut chain_spec = (*TAIKO_DEVNET).as_ref().clone();
-        chain_spec.inner.hardforks.insert(TaikoHardfork::Shasta, ForkCondition::Timestamp(0));
-        chain_spec.inner.hardforks.insert(TaikoHardfork::Unzen, ForkCondition::Timestamp(10));
-
-        let selected = taiko_spec_by_timestamp_and_block_number(&chain_spec, 0, 1);
-        assert_eq!(selected, TaikoSpecId::SHASTA);
-    }
-
-    #[test]
-    fn unzen_evm_env_sets_zero_blob_excess_gas_and_price() {
-        let mut chain_spec = (*TAIKO_DEVNET).as_ref().clone();
-        chain_spec.inner.hardforks.insert(TaikoHardfork::Shasta, ForkCondition::Timestamp(0));
-        chain_spec.inner.hardforks.insert(TaikoHardfork::Unzen, ForkCondition::Timestamp(0));
-
-        let config = TaikoEvmConfig::new(Arc::new(chain_spec));
+    fn unzen_evm_env_sets_minimum_blob_fee_and_osaka_tx_gas_cap() {
+        let config = TaikoEvmConfig::new(TAIKO_DEVNET.clone());
         let header =
             Header { number: 1, timestamp: 0, base_fee_per_gas: Some(1), ..Header::default() };
 
@@ -523,17 +396,6 @@ mod tests {
     #[test]
     fn pre_unzen_normalization_discards_supplied_parent_beacon_block_root() {
         assert_eq!(normalize_parent_beacon_block_root(false, Some(B256::repeat_byte(0x11))), None);
-    }
-
-    #[test]
-    fn unzen_normalization_preserves_supplied_parent_beacon_block_root() {
-        let root = B256::repeat_byte(0x22);
-        assert_eq!(normalize_parent_beacon_block_root(true, Some(root)), Some(root));
-    }
-
-    #[test]
-    fn unzen_normalization_falls_back_to_zero_root_when_missing() {
-        assert_eq!(normalize_parent_beacon_block_root(true, None), Some(B256::ZERO));
     }
 
     #[cfg(feature = "net")]
@@ -550,7 +412,7 @@ mod tests {
         let overrides =
             alloy_rpc_types_eth::BlockOverrides { beacon_root: Some(root), ..Default::default() };
         let attributes = TaikoNextBlockEnvAttributes::build_pending_env(&parent, Some(&overrides));
-        let config = config_with_unzen_at(0);
+        let config = TaikoEvmConfig::new(TAIKO_DEVNET.clone());
 
         let ctx = config
             .context_for_next_block(&parent, attributes)
@@ -641,18 +503,8 @@ mod tests {
         }
 
         #[test]
-        fn unzen_payload_ctx_expects_sidecar_header_difficulty() {
-            let config = config_with_unzen_at(0);
-            let payload = sample_payload(Some(U256::from(42_u64)));
-
-            let ctx = config.context_for_payload(&payload).expect("payload ctx should build");
-
-            assert_eq!(ctx.expected_difficulty, Some(U256::from(42_u64)));
-        }
-
-        #[test]
         fn unzen_payload_ctx_rejects_missing_header_difficulty() {
-            let config = config_with_unzen_at(0);
+            let config = TaikoEvmConfig::new(TAIKO_DEVNET.clone());
             let payload = sample_payload(None);
 
             let err = config
@@ -663,19 +515,22 @@ mod tests {
         }
 
         #[test]
-        fn payload_ctx_expects_no_difficulty_outside_unzen() {
+        fn payload_ctx_expects_the_sidecar_difficulty_only_in_unzen() {
             let mut spec = (*TAIKO_DEVNET).as_ref().clone();
             spec.inner.hardforks.insert(TaikoHardfork::Unzen, ForkCondition::Timestamp(50));
             spec.inner.hardforks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(100));
             let config = TaikoEvmConfig::new(Arc::new(spec));
+            let difficulty = Some(U256::from(42_u64));
             // An Etna payload carries no sidecar difficulty.
-            for (timestamp, header_difficulty) in [(49, Some(U256::from(42_u64))), (100, None)] {
+            for (timestamp, header_difficulty, expected) in
+                [(49, difficulty, None), (50, difficulty, difficulty), (100, None, None)]
+            {
                 let mut payload = sample_payload(header_difficulty);
                 payload.execution_payload.timestamp = timestamp;
 
                 let ctx = config.context_for_payload(&payload).expect("payload ctx should build");
 
-                assert_eq!(ctx.expected_difficulty, None, "timestamp {timestamp}");
+                assert_eq!(ctx.expected_difficulty, expected, "timestamp {timestamp}");
             }
         }
     }

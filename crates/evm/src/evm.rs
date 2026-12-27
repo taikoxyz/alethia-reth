@@ -199,7 +199,7 @@ mod test {
         let mut db = InMemoryDB::default();
         db.insert_account_info(&golden, AccountInfo { nonce: 1, ..Default::default() });
         let mut evm = TaikoEvmFactory.create_evm(db, Default::default());
-        evm.set_anchor_context(25, 1).unwrap();
+        evm.set_anchor_context(25).unwrap();
         let tx = |nonce| {
             Recovered::new_unchecked(
                 TxEnvelope::Legacy(TxLegacy {

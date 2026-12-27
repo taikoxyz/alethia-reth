@@ -120,7 +120,7 @@ where
 
         debug!(target: "payload_builder", id=%payload_id, parent_hash=?parent_header.hash(), parent_number=parent_header.number, "building new payload");
 
-        let block_state_seed = selection_state_seed(parent_header.hash(), &env_attributes, &[]);
+        let block_state_seed = selection_state_seed(parent_header.hash(), &env_attributes);
         let mut builder = evm_config
             .builder_for_next_block(db, &parent_header, env_attributes)
             .map_err(PayloadBuilderError::other)?;
@@ -299,11 +299,14 @@ fn ensure_within_max_block_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alethia_reth_block::{factory::TaikoBlockExecutorFactory, testutil::etna_chain_spec};
+    use alethia_reth_block::{
+        factory::TaikoBlockExecutorFactory,
+        testutil::{etna_chain_spec, recovered_tx},
+    };
     use alethia_reth_chainspec::{TAIKO_DEVNET, spec::TaikoDevnetConfigExt};
     use alethia_reth_primitives::payload::attributes::{RpcL1Origin, TaikoBlockMetadata};
-    use alloy_consensus::{Header, Signed, TxLegacy};
-    use alloy_primitives::{Address, B256, Bytes, Signature, TxKind};
+    use alloy_consensus::Header;
+    use alloy_primitives::{Address, B256, Bytes};
     use alloy_rlp::Encodable;
     use alloy_rpc_types_engine::{PayloadAttributes as EthPayloadAttributes, PayloadId};
     use evm2::block::BlockExecutionResult;
@@ -388,22 +391,11 @@ mod tests {
         let ctx = evm_config
             .context_for_next_block(parent, env_attributes)
             .expect("the Etna execution context builds");
-        let tx: TransactionSigned = Signed::new_unhashed(
-            TxLegacy {
-                chain_id: Some(167),
-                nonce: 0,
-                gas_price: 1_000_000_000,
-                gas_limit: 21_000,
-                to: TxKind::Call(Address::repeat_byte(0x66)),
-                value: U256::ZERO,
-                input: Bytes::new(),
-            },
-            Signature::new(U256::from(1), U256::from(2), false),
-        )
-        .into();
+        let tx =
+            recovered_tx(Address::ZERO, Address::repeat_byte(0x66), 0, 1_000_000_000).into_inner();
         let output = BlockExecutionResult { gas_used, ..Default::default() };
         evm_config
-            .block_assembler
+            .block_assembler()
             .assemble_block(BlockAssemblerInput::<TaikoBlockExecutorFactory>::new(
                 evm_env,
                 ctx,

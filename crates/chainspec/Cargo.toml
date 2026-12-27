@@ -31,3 +31,4 @@ reth-ethereum-forks = { workspace = true, default-features = false }
 reth-network-peers = { workspace = true, default-features = false }
 reth-primitives-traits = { workspace = true }
 serde_json = { workspace = true }
+thiserror = { workspace = true }

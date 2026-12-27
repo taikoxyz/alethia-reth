@@ -162,24 +162,12 @@ impl TaikoExecutorSpec for TaikoChainSpec {
 
 /// Error returned when Etna is scheduled on a chain without a built-in `EtnaStaking` proxy address.
 /// Every Etna block starts with a call to that proxy, so such a chain must not start.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("Etna is scheduled on chain {chain_id}, which has no built-in EtnaStaking proxy address")]
 pub struct MissingEtnaStakingAddress {
     /// Chain id whose address lookup found no `EtnaStaking` proxy address.
     pub chain_id: u64,
 }
-
-impl Display for MissingEtnaStakingAddress {
-    /// Names the chain that schedules Etna without an `EtnaStaking` proxy address.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Etna is scheduled on chain {}, which has no built-in EtnaStaking proxy address",
-            self.chain_id
-        )
-    }
-}
-
-impl std::error::Error for MissingEtnaStakingAddress {}
 
 /// Refuses a spec that schedules Etna (any condition other than [`ForkCondition::Never`]) without a
 /// built-in `EtnaStaking` proxy address.

@@ -8,11 +8,7 @@ use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 use reth::transaction_pool::{PoolConsensusTx, PoolTransaction, TransactionPool};
 use reth_db_api::transaction::{DbTx, DbTxMut};
 use reth_ethereum::TransactionSigned;
-use reth_evm::{
-    ConfigureEvm,
-    database::StateProviderDatabase,
-    execute::{BlockBuilder, BlockExecutionError},
-};
+use reth_evm::{ConfigureEvm, database::StateProviderDatabase, execute::BlockBuilder};
 use reth_node_api::NodePrimitives;
 use reth_provider::{
     BlockReaderIdExt, ChainSpecProvider, DBProvider, DatabaseProviderFactory, StateProvider,
@@ -26,7 +22,6 @@ use tracing::info;
 use crate::eth::error::internal_eth_error;
 use alethia_reth_block::{
     config::{TaikoEvmConfig, TaikoNextBlockEnvAttributes},
-    executor::TaikoBlockExecutor,
     tx_selection::{
         DEFAULT_DA_ZLIB_GUARD_BYTES, SelectionOutcome, TxSelectionConfig, ZkOverflowMemory,
         select_and_execute_pool_transactions, selection_state_seed,
@@ -36,6 +31,7 @@ use alethia_reth_chainspec::spec::TaikoExecutorSpec as _;
 use alethia_reth_db::model::{
     BatchToLastBlock, STORED_L1_HEAD_ORIGIN_KEY, StoredL1HeadOriginTable, StoredL1OriginTable,
 };
+use alethia_reth_evm::zk_gas::unzen::BLOCK_ZK_GAS_LIMIT;
 use alethia_reth_primitives::payload::attributes::RpcL1Origin;
 
 mod lookup;
@@ -58,13 +54,7 @@ pub struct PreBuiltTxList<T> {
 /// headroom for anchor execution changes while retaining 98% of the Unzen block budget for user
 /// transactions. Revisit this value if the anchor implementation changes substantially.
 const TX_POOL_ANCHOR_ZK_GAS_RESERVE: u64 = 2_000_000;
-
-/// Applies the anchor zk gas safety margin before tx-pool transaction simulation.
-fn reserve_anchor_zk_gas_for_tx_pool_selection(
-    executor: &mut TaikoBlockExecutor<'_>,
-) -> Result<(), BlockExecutionError> {
-    executor.reserve_block_zk_gas(TX_POOL_ANCHOR_ZK_GAS_RESERVE)
-}
+const _: () = assert!(TX_POOL_ANCHOR_ZK_GAS_RESERVE < BLOCK_ZK_GAS_LIMIT);
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -336,13 +326,15 @@ where
             base_fee_per_gas: base_fee,
             parent_beacon_block_root: None,
         };
-        let state_seed = selection_state_seed(parent.hash(), &env_attributes, &[]);
+        let state_seed = selection_state_seed(parent.hash(), &env_attributes);
         let mut builder = self
             .evm_config
             .builder_for_next_block(&mut db, parent, env_attributes)
             .map_err(internal_eth_error)?;
 
-        reserve_anchor_zk_gas_for_tx_pool_selection(builder.executor_mut())
+        builder
+            .executor_mut()
+            .reserve_block_zk_gas(TX_POOL_ANCHOR_ZK_GAS_RESERVE)
             .map_err(|err| EthApiError::Internal(err.into()))?;
 
         info!(target: "taiko_rpc_payload_builder", ?base_fee, ?block_max_gas_limit, ?max_bytes_per_tx_list, ?locals, ?max_transactions_lists, "Building prebuilt transaction lists from the pool");

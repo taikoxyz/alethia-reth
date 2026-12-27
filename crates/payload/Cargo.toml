@@ -12,7 +12,6 @@ path = "src/lib.rs"
 alethia-reth-block = { path = "../block" }
 alethia-reth-chainspec = { path = "../chainspec" }
 alethia-reth-consensus = { path = "../consensus" }
-alethia-reth-evm = { path = "../evm" }
 alethia-reth-primitives = { path = "../primitives", features = ["serde"] }
 alloy-consensus = { workspace = true }
 alloy-eips = { workspace = true }
@@ -24,7 +23,6 @@ reth-basic-payload-builder = { workspace = true }
 reth-errors = { workspace = true }
 reth-ethereum = { workspace = true }
 reth-evm = { workspace = true }
-reth-evm-ethereum = { workspace = true }
 reth-execution-cache = { workspace = true }
 reth-payload-builder = { workspace = true }
 reth-payload-builder-primitives = { workspace = true }

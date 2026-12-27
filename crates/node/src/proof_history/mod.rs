@@ -19,10 +19,7 @@ use alethia_reth_rpc::{
     eth::proofs::{TaikoEthProofApiServer, TaikoEthProofExt},
     proof_state::ProofHistoryReadiness,
 };
-use reth::{
-    providers::DatabaseProviderFactory,
-    tasks::TaskExecutor,
-};
+use reth::{providers::DatabaseProviderFactory, tasks::TaskExecutor};
 use reth_db::database_metrics::DatabaseMetrics;
 use reth_ethereum::EthPrimitives;
 use reth_node_api::FullNodeComponents;

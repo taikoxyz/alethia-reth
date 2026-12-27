@@ -33,8 +33,9 @@ impl TaikoEvm<'_> {
 
 /// Configures the pre-Etna anchor identity for block execution and transaction replay.
 pub trait TaikoAnchorEvm {
-    /// Installs the pre-Etna fee share and nonce, recording both marker accounts for witnesses.
-    fn set_anchor_context(&mut self, base_fee_share_pctg: u64, nonce: u64) -> HandlerResult<()>;
+    /// Installs the pre-Etna fee share and the golden-touch nonce from state, recording both
+    /// marker accounts for witnesses.
+    fn set_anchor_context(&mut self, base_fee_share_pctg: u64) -> HandlerResult<()>;
 
     /// Allows replay to infer the anchor nonce from state. Block execution disables this
     /// fallback so only the anchor marker can grant fee exemptions.
@@ -43,11 +44,11 @@ pub trait TaikoAnchorEvm {
 
 impl TaikoAnchorEvm for TaikoEvm<'_> {
     /// Reads through the overlay so the witness sees both accounts without warming the next tx.
-    fn set_anchor_context(&mut self, base_fee_share_pctg: u64, nonce: u64) -> HandlerResult<()> {
+    fn set_anchor_context(&mut self, base_fee_share_pctg: u64) -> HandlerResult<()> {
         if !self.config_spec_id().is_enabled_in(TaikoSpecId::ETNA) {
             let caller = Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS);
             let treasury = get_treasury_address(self.version().chain_id);
-            self.read_account_info(&caller)?;
+            let nonce = self.read_account_info(&caller)?.map_or(0, |account| account.nonce);
             self.read_account_info(&treasury)?;
             self.ext_mut().context =
                 Some(TaikoEvmExtraExecutionCtx::new(base_fee_share_pctg, caller, nonce));
@@ -205,10 +206,10 @@ impl TaikoSystemCallEvm for TaikoEvm<'_> {
             caller == Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS) &&
             contract == get_treasury_address(self.version().chain_id)
         {
-            let (share, nonce) = decode_anchor_system_call_data(&data).ok_or_else(|| {
+            let (share, _) = decode_anchor_system_call_data(&data).ok_or_else(|| {
                 HandlerError::Fatal("invalid encoded anchor system call data".into())
             })?;
-            self.set_anchor_context(share, nonce)?;
+            self.set_anchor_context(share)?;
             let mut marker = TxResultWithState::default();
             marker.result.status = true;
             marker.result.stop = InstrStop::Return;
@@ -838,7 +839,7 @@ mod tests {
                 if inspected {
                     reth_evm::Evm::set_inspector(&mut evm, NoopInspector::default());
                 }
-                evm.set_anchor_context(25, 0).unwrap();
+                evm.set_anchor_context(25).unwrap();
                 evm.set_per_transact_zk_gas_reset_enabled(false);
                 evm.charge_tx_intrinsic_zk_gas().unwrap();
                 let result = evm.transact(&tx).unwrap().commit();
@@ -967,7 +968,7 @@ mod tests {
             ],
         );
         let mut evm = TaikoEvmFactory.create_evm(db, fork_env(chain_id, TaikoSpecId::UNZEN));
-        evm.set_anchor_context(25, 7).unwrap();
+        evm.set_anchor_context(25).unwrap();
         let output = evm.call_tx(&anchor_tx(treasury, 7)).unwrap();
         assert!(output.is_success());
         assert_eq!(

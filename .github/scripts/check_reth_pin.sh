@@ -15,6 +15,12 @@ if [ "$count" -ne 1 ]; then
     exit 1
 fi
 
+if [[ "$sources" != git+https://github.com/paradigmxyz/reth\?* ]] ||
+    grep -qE '^source = "git\+https://github\.com/ethereum-optimism/(optimism|reth)(\.git)?[?#]' Cargo.lock; then
+    echo "Error: expected upstream paradigmxyz/reth and a local proof store" >&2
+    exit 1
+fi
+
 # A crate resolved from that reth source must not also resolve from another source (e.g. crates.io).
 duplicates=$(awk -v reth="$sources" '
     function flush() {

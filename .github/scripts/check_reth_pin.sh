@@ -15,11 +15,10 @@ if [ "$count" -ne 1 ]; then
     exit 1
 fi
 
-# Reth bundles a server-only jsonrpsee fork. Client bindings use the published
-# jsonrpsee crate, so restrict the duplicate check to the reth API boundary.
+# A crate resolved from that reth source must not also resolve from another source (e.g. crates.io).
 duplicates=$(awk -v reth="$sources" '
     function flush() {
-        if (name ~ /^reth(-|$)/) { if (source == reth) in_reth[name] = 1; else other[name] = 1 }
+        if (name != "") { if (source == reth) in_reth[name] = 1; else other[name] = 1 }
         name = ""; source = ""
     }
     /^\[\[package\]\]/ { flush() }

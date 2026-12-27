@@ -114,17 +114,16 @@ impl TaikoPayloadBuilderAttributes {
         Self::try_new_for_fork(parent, attributes, false)
     }
 
-    /// Normalizes payload attributes under the rules of the target fork and rejects those that
-    /// break them. Every job requires `blockMetadata.timestamp` to equal the attributes' timestamp.
-    /// An Etna job requires a slot number and a `targetGasLimit` equal to `blockMetadata.gasLimit`;
-    /// an earlier job allows neither. Engine attribute validation knows the parent, and checks that
-    /// the slot is the parent's number plus one.
-    pub fn try_new_for_fork(
-        parent: B256,
-        attributes: TaikoPayloadAttributes,
+    /// Rejects payload attributes that break the rules of the target fork. Every job requires
+    /// `blockMetadata.timestamp` to equal the attributes' timestamp. An Etna job requires a slot
+    /// number and a `targetGasLimit` equal to `blockMetadata.gasLimit`; an earlier job allows
+    /// neither. Only the caller knows the parent, so it checks that the slot is the parent's
+    /// number plus one.
+    pub fn validate_for_fork(
+        attributes: &TaikoPayloadAttributes,
         is_etna_active: bool,
-    ) -> Result<Self, alloy_rlp::Error> {
-        if !block_metadata_timestamp_matches(&attributes) {
+    ) -> Result<(), alloy_rlp::Error> {
+        if !block_metadata_timestamp_matches(attributes) {
             return Err(alloy_rlp::Error::Custom(
                 "block metadata timestamp must match payload attributes timestamp",
             ));
@@ -178,8 +177,7 @@ impl TaikoPayloadBuilderAttributes {
                 .parent_beacon_block_root
                 .is_some_and(|root| !root.is_zero())
             {
-                // A non-zero root would build a header that pre-Etna import rejects. Engine
-                // validation already refuses it; this covers every other route into a payload job.
+                // A non-zero root would build a header that pre-Etna import rejects.
                 return Err(alloy_rlp::Error::Custom(
                     "non-zero parent_beacon_block_root is unsupported on Taiko",
                 ));
@@ -192,6 +190,16 @@ impl TaikoPayloadBuilderAttributes {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// Normalizes payload attributes that pass [`Self::validate_for_fork`] for the target fork.
+    pub fn try_new_for_fork(
+        parent: B256,
+        attributes: TaikoPayloadAttributes,
+        is_etna_active: bool,
+    ) -> Result<Self, alloy_rlp::Error> {
+        Self::validate_for_fork(&attributes, is_etna_active)?;
 
         let id = payload_id_taiko(&parent, &attributes, PAYLOAD_ID_VERSION_V2);
 
@@ -357,7 +365,7 @@ pub fn payload_id_taiko(
 
 /// Returns whether `blockMetadata.timestamp` equals the attributes' timestamp, as every job
 /// requires.
-pub fn block_metadata_timestamp_matches(attributes: &TaikoPayloadAttributes) -> bool {
+fn block_metadata_timestamp_matches(attributes: &TaikoPayloadAttributes) -> bool {
     attributes.block_metadata.timestamp == U256::from(attributes.payload_attributes.timestamp)
 }
 

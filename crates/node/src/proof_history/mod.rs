@@ -155,20 +155,13 @@ where
         + Send
         + Sync
         + 'static,
-    Node::Provider:
-        HeaderProvider<Header = reth::primitives::Header> + Clone + Send + Sync + 'static,
 {
     let (storage, readiness) = handles;
     let eth_ext =
         TaikoEthProofExt::new(ctx.registry.eth_api().clone(), storage.clone(), readiness.clone());
     ctx.modules.add_or_replace_if_module_configured(RethRpcModule::Eth, eth_ext.into_rpc())?;
 
-    let debug_ext = TaikoDebugWitnessExt::new(
-        ctx.node().provider().clone(),
-        ctx.registry.eth_api().clone(),
-        storage,
-        readiness,
-    );
+    let debug_ext = TaikoDebugWitnessExt::new(ctx.registry.eth_api().clone(), storage, readiness);
     ctx.modules.add_or_replace_if_module_configured(RethRpcModule::Debug, debug_ext.into_rpc())?;
     Ok(())
 }

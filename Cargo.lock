@@ -359,7 +359,6 @@ dependencies = [
  "alethia-reth-db",
  "alethia-reth-evm",
  "alethia-reth-primitives",
- "alethia-reth-rpc-types",
  "alloy-consensus",
  "alloy-eips",
  "alloy-hardforks",
@@ -374,10 +373,8 @@ dependencies = [
  "evm2",
  "eyre",
  "jsonrpsee",
- "jsonrpsee-core 0.26.0",
- "jsonrpsee-core 0.26.1",
- "jsonrpsee-proc-macros 0.26.0",
- "jsonrpsee-types 0.26.1",
+ "jsonrpsee-core",
+ "jsonrpsee-types",
  "op-alloy-flz",
  "reth",
  "reth-chain-state",
@@ -399,7 +396,6 @@ dependencies = [
  "reth-provider",
  "reth-prune-types",
  "reth-rpc",
- "reth-rpc-builder",
  "reth-rpc-convert",
  "reth-rpc-engine-api",
  "reth-rpc-eth-api",
@@ -413,14 +409,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "alethia-reth-rpc-types"
-version = "1.5.1"
-dependencies = [
- "alloy-primitives",
- "serde",
 ]
 
 [[package]]
@@ -5232,30 +5220,11 @@ name = "jsonrpsee"
 version = "0.26.1"
 source = "git+https://github.com/paradigmxyz/reth?tag=v2.12.1#749867fecaafa39bdc1b176976df0cee2c8f8f37"
 dependencies = [
- "jsonrpsee-core 0.26.1",
- "jsonrpsee-proc-macros 0.26.1",
+ "jsonrpsee-core",
+ "jsonrpsee-proc-macros",
  "jsonrpsee-server",
- "jsonrpsee-types 0.26.1",
+ "jsonrpsee-types",
  "tokio",
- "tracing",
-]
-
-[[package]]
-name = "jsonrpsee-core"
-version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "316c96719901f05d1137f19ba598b5fe9c9bc39f4335f67f6be8613921946480"
-dependencies = [
- "async-trait",
- "futures-util",
- "http",
- "jsonrpsee-types 0.26.0",
- "pin-project",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tower",
  "tracing",
 ]
 
@@ -5269,7 +5238,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
- "jsonrpsee-types 0.26.1",
+ "jsonrpsee-types",
  "parking_lot",
  "pin-project",
  "rand 0.9.2",
@@ -5280,19 +5249,6 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
-]
-
-[[package]]
-name = "jsonrpsee-proc-macros"
-version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2da3f8ab5ce1bb124b6d082e62dffe997578ceaf0aeb9f3174a214589dc00f07"
-dependencies = [
- "heck",
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "syn 2.0.117",
 ]
 
 [[package]]
@@ -5317,8 +5273,8 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "jsonrpsee-core 0.26.1",
- "jsonrpsee-types 0.26.1",
+ "jsonrpsee-core",
+ "jsonrpsee-types",
  "parking_lot",
  "pin-project",
  "serde",
@@ -5329,18 +5285,6 @@ dependencies = [
  "tokio-tungstenite",
  "tower",
  "tracing",
-]
-
-[[package]]
-name = "jsonrpsee-types"
-version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc88ff4688e43cc3fa9883a8a95c6fa27aa2e76c96e610b737b6554d650d7fd5"
-dependencies = [
- "http",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -9398,7 +9342,7 @@ dependencies = [
  "itertools 0.14.0",
  "jiff",
  "jsonrpsee",
- "jsonrpsee-types 0.26.1",
+ "jsonrpsee-types",
  "parking_lot",
  "pin-project",
  "reth-chain-state",
@@ -9526,7 +9470,7 @@ dependencies = [
  "auto_impl",
  "dyn-clone",
  "evm2",
- "jsonrpsee-types 0.26.1",
+ "jsonrpsee-types",
  "reth-evm",
  "reth-primitives-traits",
  "reth-rpc-traits",
@@ -9542,8 +9486,8 @@ dependencies = [
  "alloy-primitives",
  "alloy-rlp",
  "alloy-rpc-types-engine",
- "jsonrpsee-core 0.26.1",
- "jsonrpsee-types 0.26.1",
+ "jsonrpsee-core",
+ "jsonrpsee-types",
  "metrics",
  "reth-chainspec",
  "reth-engine-primitives",
@@ -9586,7 +9530,7 @@ dependencies = [
  "evm2-inspectors",
  "futures",
  "jsonrpsee",
- "jsonrpsee-types 0.26.1",
+ "jsonrpsee-types",
  "parking_lot",
  "reth-chain-state",
  "reth-chainspec",
@@ -9630,8 +9574,8 @@ dependencies = [
  "fixed-cache",
  "futures",
  "itertools 0.14.0",
- "jsonrpsee-core 0.26.1",
- "jsonrpsee-types 0.26.1",
+ "jsonrpsee-core",
+ "jsonrpsee-types",
  "metrics",
  "parking_lot",
  "rand 0.9.2",
@@ -9683,8 +9627,8 @@ source = "git+https://github.com/paradigmxyz/reth?tag=v2.12.1#749867fecaafa39bdc
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-engine",
- "jsonrpsee-core 0.26.1",
- "jsonrpsee-types 0.26.1",
+ "jsonrpsee-core",
+ "jsonrpsee-types",
  "reth-concurrency",
  "reth-errors",
  "reth-network-api",

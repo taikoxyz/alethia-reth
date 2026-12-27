@@ -883,8 +883,6 @@ fn witness_pages_reconstruct_the_canonical_debug_witness() -> eyre::Result<()> {
         let mut expected: ExecutionWitness = http
             .request("debug_executionWitnessByBlockHash", serde_json::json!([hash, "canonical"]))
             .await?;
-        // Legacy exposes both the cached deployment and the bundle entry.
-        assert_eq!(legacy.codes.iter().filter(|code| **code == runtime).count(), 2);
         assert!(expected.codes.contains(&runtime));
         assert_eq!(legacy.headers, expected.headers);
         let raw: String =

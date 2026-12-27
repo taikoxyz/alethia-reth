@@ -25,19 +25,7 @@ impl From<TaikoApiError> for ErrorObjectOwned {
     /// Converts the TaikoApiError into the jsonrpsee ErrorObject.
     fn from(error: TaikoApiError) -> Self {
         let code = ErrorCode::ServerError(-32000).code();
-        match error {
-            TaikoApiError::GethNotFound => ErrorObjectOwned::owned(code, "not found", None::<()>),
-            TaikoApiError::ProposalLastBlockUncertain => ErrorObjectOwned::owned(
-                code,
-                "proposal last block uncertain: BatchToLastBlockID missing and no newer proposal observed",
-                None::<()>,
-            ),
-            TaikoApiError::ProposalLastBlockLookbackExceeded => ErrorObjectOwned::owned(
-                code,
-                "proposal last block lookback exceeded: BatchToLastBlockID missing and lookback limit reached",
-                None::<()>,
-            ),
-        }
+        ErrorObjectOwned::owned(code, error.to_string(), None::<()>)
     }
 }
 

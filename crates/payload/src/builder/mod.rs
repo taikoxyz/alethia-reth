@@ -36,9 +36,7 @@ use self::execution::{
     execute_provided_transactions,
 };
 
-/// Transaction-phase execution helpers for legacy/new-mode payload construction.
 mod execution;
-/// Runner for the shared Unzen zk gas block vectors.
 #[cfg(test)]
 mod zk_gas_vectors;
 

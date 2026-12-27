@@ -160,7 +160,7 @@ fn adjusted_estimate(estimated_after: u64, state: &DaRatioState) -> u64 {
 ///
 /// This is the single definition of "compressed tx-list size" used for transaction selection
 /// (DA limiting), so every selection path measures the same way.
-pub fn zlib_compressed_len(rlp_bytes: &[u8]) -> u64 {
+fn zlib_compressed_len(rlp_bytes: &[u8]) -> u64 {
     let mut encoder = ZlibEncoder::new(Vec::new(), zlib_compression());
     if encoder.write_all(rlp_bytes).is_err() {
         return u64::MAX;

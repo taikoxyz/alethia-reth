@@ -1,5 +1,4 @@
 #![cfg_attr(not(test), deny(missing_docs, clippy::missing_docs_in_private_items))]
-#![cfg_attr(test, allow(missing_docs, clippy::missing_docs_in_private_items))]
 //! Taiko consensus validation rules and base-fee helpers.
 
 /// Anchor selector constants and gas limits (always available, no heavy deps).

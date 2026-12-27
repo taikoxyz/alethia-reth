@@ -11,7 +11,6 @@ members = [
     "crates/payload",
     "crates/primitives",
     "crates/rpc",
-    "crates/rpc-types",
     "vendor/reth-optimism-trie",
 ]
 resolver = "2"
@@ -54,8 +53,6 @@ humantime = "2.3"
 # RPC servers must share reth’s jsonrpsee types.
 alloy-transport = { version = "2.7.0", default-features = false }
 jsonrpsee = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
-jsonrpsee-client-core = { package = "jsonrpsee-core", version = "0.26.0", features = ["client"] }
-jsonrpsee-client-macros = { package = "jsonrpsee-proc-macros", version = "0.26.0" }
 jsonrpsee-core = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 jsonrpsee-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 

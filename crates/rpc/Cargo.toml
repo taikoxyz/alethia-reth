@@ -8,11 +8,6 @@ license.workspace = true
 [lib]
 path = "src/lib.rs"
 
-[features]
-default = []
-client = ["dep:jsonrpsee-client-core", "dep:jsonrpsee-client-macros"]
-serde = []
-
 [dependencies]
 alethia-reth-block = { path = "../block" }
 alethia-reth-chainspec = { path = "../chainspec" }
@@ -20,7 +15,6 @@ alethia-reth-consensus = { path = "../consensus" }
 alethia-reth-db = { path = "../db" }
 alethia-reth-evm = { path = "../evm" }
 alethia-reth-primitives = { path = "../primitives", features = ["serde"] }
-alethia-reth-rpc-types = { path = "../rpc-types" }
 alloy-consensus = { workspace = true }
 alloy-eips = { workspace = true }
 alloy-hardforks = { workspace = true }
@@ -35,8 +29,6 @@ base64 = { workspace = true }
 evm2 = { workspace = true }
 eyre = { workspace = true }
 jsonrpsee = { workspace = true, features = ["macros", "server"] }
-jsonrpsee-client-core = { workspace = true, optional = true }
-jsonrpsee-client-macros = { workspace = true, optional = true }
 jsonrpsee-core = { workspace = true }
 jsonrpsee-types = { workspace = true }
 op-alloy-flz = { workspace = true }
@@ -58,7 +50,6 @@ reth-payload-primitives = { workspace = true }
 reth-primitives-traits = { workspace = true }
 reth-provider = { workspace = true }
 reth-rpc = { workspace = true }
-reth-rpc-builder = { workspace = true }
 reth-rpc-convert = { workspace = true }
 reth-rpc-engine-api = { workspace = true }
 reth-rpc-eth-api = { workspace = true }

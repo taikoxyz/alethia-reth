@@ -31,7 +31,6 @@ mod limits;
 /// Memory of zk gas overflows and the execution state each happened at.
 mod overflow;
 
-pub use limits::zlib_compressed_len;
 pub use overflow::{ZkOverflowMemory, advance_selection_state, selection_state_seed};
 
 /// Returns the appropriate pool error for the exceeded limit.

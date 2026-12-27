@@ -61,26 +61,6 @@ mod tests {
     use reth_node_api::PayloadBuilderError;
 
     #[test]
-    fn only_pruned_parent_state_is_unbuildable() {
-        assert!(is_pruned_parent_state(&ProviderError::StateAtBlockPruned(7)));
-        assert!(is_pruned_parent_state(&ProviderError::InsufficientChangesets {
-            requested: 2,
-            available: 3..=5,
-        }));
-        for transient in [
-            // At the prune boundary the parent's state is still there.
-            ProviderError::InsufficientChangesets { requested: 3, available: 3..=5 },
-            // No Finish checkpoint.
-            ProviderError::InsufficientChangesets { requested: 0, available: 0..=0 },
-            // Past the tip.
-            ProviderError::InsufficientChangesets { requested: 6, available: 0..=5 },
-            ProviderError::StateForHashNotFound(B256::ZERO),
-        ] {
-            assert!(!is_pruned_parent_state(&transient), "{transient:?}");
-        }
-    }
-
-    #[test]
     fn failed_builds_answer_cannot_build_on_parent_only_for_pruned_parent_reads() {
         let failed = || EngineApiError::GetPayloadError(PayloadBuilderError::MissingPayload);
         for pruned in [
@@ -99,14 +79,18 @@ mod tests {
         let expected = ErrorObjectOwned::from(failed());
         for read in [
             Ok(()),
+            // At the prune boundary the parent's state is still there.
+            Err(ProviderError::InsufficientChangesets { requested: 3, available: 3..=5 }),
+            // No Finish checkpoint.
             Err(ProviderError::InsufficientChangesets { requested: 0, available: 0..=0 }),
+            // Past the tip.
+            Err(ProviderError::InsufficientChangesets { requested: 6, available: 0..=5 }),
             Err(ProviderError::StateForHashNotFound(B256::ZERO)),
         ] {
             let error = failed_build_error(failed(), || read);
             assert_eq!(error, expected);
         }
 
-        // Errors other than a failed build never read the parent's state.
         let error = failed_build_error(EngineApiError::UnknownPayload, || {
             panic!("only a failed build reads the parent's state")
         });

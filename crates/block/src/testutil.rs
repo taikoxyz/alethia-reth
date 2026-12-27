@@ -26,10 +26,7 @@ use crate::{
     executor::TaikoBlockExecutor,
     factory::{TaikoBlockExecutionCtx, TaikoBlockExecutorFactory},
 };
-use alethia_reth_chainspec::{
-    TAIKO_DEVNET,
-    spec::{TaikoChainSpec, TaikoDevnetConfigExt},
-};
+use alethia_reth_chainspec::{TAIKO_DEVNET, spec::TaikoChainSpec};
 use alethia_reth_evm::{factory::TaikoEvmFactory, spec::TaikoSpecId};
 
 /// Target address for contracts whose execution succeeds within the zk gas budget.

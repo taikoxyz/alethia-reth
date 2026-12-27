@@ -4,7 +4,6 @@ use std::sync::Arc;
 use reth::{
     CliContext,
     args::{DefaultEngineValues, EngineArgs},
-    chainspec::EthChainSpec,
     core::version,
 };
 use reth_cli_commands::{NodeCommand, launcher::Launcher};
@@ -12,7 +11,7 @@ use reth_db::mdbx::init_db;
 use reth_node_builder::{NodeBuilder, NodeConfig};
 
 use alethia_reth_node::{
-    chainspec::spec::{TaikoDevnetConfigExt, TaikoExecutorSpec, validate_etna_staking_address},
+    chainspec::spec::{TaikoChainSpec, validate_etna_staking_address},
     db::model::Tables,
     proof_history::ProofHistoryConfig,
 };
@@ -68,8 +67,8 @@ pub struct TaikoNodeCommand(
 
 /// Applies `--devnet-etna-timestamp` to `chain`, failing startup on any chain other than Taiko
 /// devnet or a variant of it that differs only in alloc and chain id.
-fn apply_devnet_etna_override<S: TaikoDevnetConfigExt>(
-    chain: &mut Arc<S>,
+fn apply_devnet_etna_override(
+    chain: &mut Arc<TaikoChainSpec>,
     timestamp: Option<u64>,
 ) -> eyre::Result<()> {
     let Some(timestamp) = timestamp else { return Ok(()) };
@@ -86,21 +85,20 @@ fn apply_devnet_etna_override<S: TaikoDevnetConfigExt>(
 
 /// Prepares the chain spec for startup: applies the devnet overrides, then refuses a chain that
 /// schedules Etna without a built-in `EtnaStaking` proxy address.
-fn prepare_chain_spec<S: TaikoDevnetConfigExt + TaikoExecutorSpec + EthChainSpec>(
-    chain: &mut Arc<S>,
+fn prepare_chain_spec(
+    chain: &mut Arc<TaikoChainSpec>,
     devnet_unzen_timestamp: u64,
     devnet_etna_timestamp: Option<u64>,
 ) -> eyre::Result<()> {
     if devnet_unzen_timestamp != 0 && devnet_etna_timestamp.is_some() {
         eyre::bail!("--devnet-unzen-timestamp and --devnet-etna-timestamp cannot be combined");
     }
-    if let Some(overridden_chain) =
-        chain.as_ref().clone_with_devnet_unzen_timestamp(devnet_unzen_timestamp)
+    if let Some(overridden_chain) = chain.clone_with_devnet_unzen_timestamp(devnet_unzen_timestamp)
     {
         *chain = Arc::new(overridden_chain);
     }
     apply_devnet_etna_override(chain, devnet_etna_timestamp)?;
-    validate_etna_staking_address(chain.as_ref())?;
+    validate_etna_staking_address(chain)?;
     Ok(())
 }
 

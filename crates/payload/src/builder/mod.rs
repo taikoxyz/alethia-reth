@@ -300,7 +300,7 @@ mod tests {
         factory::TaikoBlockExecutorFactory,
         testutil::{etna_chain_spec, recovered_tx},
     };
-    use alethia_reth_chainspec::{TAIKO_DEVNET, spec::TaikoDevnetConfigExt};
+    use alethia_reth_chainspec::TAIKO_DEVNET;
     use alethia_reth_primitives::payload::attributes::{RpcL1Origin, TaikoBlockMetadata};
     use alloy_consensus::Header;
     use alloy_primitives::{Address, B256, Bytes};

@@ -1,4 +1,4 @@
-//! Taiko chain-spec wrapper types and helper traits.
+//! The Taiko chain specification.
 use std::fmt::Display;
 
 use alloy_chains::Chain;
@@ -139,13 +139,6 @@ impl EthChainSpec for TaikoChainSpec {
     }
 }
 
-impl TaikoExecutorSpec for TaikoChainSpec {
-    /// Returns the `EtnaStaking` proxy address built in for this spec's chain id.
-    fn etna_staking_address(&self) -> Option<Address> {
-        alethia_reth_primitives::addresses::etna_staking_address(self.inner.chain.id())
-    }
-}
-
 /// Error returned when Etna is scheduled on a chain without a built-in `EtnaStaking` proxy address.
 /// Every Etna block starts with a call to that proxy, so such a chain must not start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -157,8 +150,8 @@ pub struct MissingEtnaStakingAddress {
 
 /// Refuses a spec that schedules Etna (any condition other than [`ForkCondition::Never`]) without a
 /// built-in `EtnaStaking` proxy address.
-pub fn validate_etna_staking_address<S: TaikoExecutorSpec + EthChainSpec>(
-    spec: &S,
+pub fn validate_etna_staking_address(
+    spec: &TaikoChainSpec,
 ) -> Result<(), MissingEtnaStakingAddress> {
     if spec.taiko_fork_activation(TaikoHardfork::Etna) != ForkCondition::Never &&
         spec.etna_staking_address().is_none()
@@ -168,22 +161,17 @@ pub fn validate_etna_staking_address<S: TaikoExecutorSpec + EthChainSpec>(
     Ok(())
 }
 
-/// Helper trait for applying Taiko devnet specific overrides.
-pub trait TaikoDevnetConfigExt: Sized {
+impl TaikoChainSpec {
+    /// Returns the `EtnaStaking` proxy address that every Etna block's start call targets, or
+    /// `None` when the chain has none.
+    pub fn etna_staking_address(&self) -> Option<Address> {
+        alethia_reth_primitives::addresses::etna_staking_address(self.inner.chain.id())
+    }
+
     /// Returns a copy with Unzen activated at `timestamp`. `None` off the devnet, for zero (Unzen
     /// is already active at genesis there), and when the spec schedules Etna, which the override
     /// could move Unzen past.
-    fn clone_with_devnet_unzen_timestamp(&self, timestamp: u64) -> Option<Self>;
-    /// Returns a devnet spec activating Etna at `timestamp` (zero: at genesis), preserving custom
-    /// allocations and chain id. Returns `None` unless every Genesis field outside `alloc` and
-    /// `config.chainId` matches canonical devnet, or when the spec activates Unzen other than
-    /// canonical devnet does.
-    fn clone_with_devnet_etna_timestamp(&self, timestamp: u64) -> Option<Self>;
-}
-
-impl TaikoDevnetConfigExt for TaikoChainSpec {
-    /// Overrides the devnet Unzen timestamp.
-    fn clone_with_devnet_unzen_timestamp(&self, timestamp: u64) -> Option<Self> {
+    pub fn clone_with_devnet_unzen_timestamp(&self, timestamp: u64) -> Option<Self> {
         if timestamp == 0 ||
             self.genesis_hash() != TAIKO_DEVNET_GENESIS_HASH ||
             self.taiko_fork_activation(TaikoHardfork::Etna) != ForkCondition::Never
@@ -207,9 +195,12 @@ impl TaikoDevnetConfigExt for TaikoChainSpec {
 
         Some(cloned)
     }
-    /// Rebuilds the spec from canonical devnet's fork table plus Etna at `timestamp`, keeping the
-    /// custom `alloc` and chain id.
-    fn clone_with_devnet_etna_timestamp(&self, timestamp: u64) -> Option<Self> {
+
+    /// Returns a devnet spec activating Etna at `timestamp` (zero: at genesis), preserving custom
+    /// allocations and chain id. Returns `None` unless every Genesis field outside `alloc` and
+    /// `config.chainId` matches canonical devnet, or when the spec activates Unzen other than
+    /// canonical devnet does.
+    pub fn clone_with_devnet_etna_timestamp(&self, timestamp: u64) -> Option<Self> {
         let unzen = self.taiko_fork_activation(TaikoHardfork::Unzen);
         if unzen != ForkCondition::Never &&
             unzen != TAIKO_DEVNET.taiko_fork_activation(TaikoHardfork::Unzen)
@@ -237,14 +228,6 @@ impl TaikoDevnetConfigExt for TaikoChainSpec {
         inner.hardforks.insert(EthereumHardfork::Amsterdam, activation);
         Some(Self { inner })
     }
-}
-
-/// Fork activation and executor settings for Taiko chains.
-#[auto_impl::auto_impl(&, Arc)]
-pub trait TaikoExecutorSpec: TaikoHardforks {
-    /// Returns the `EtnaStaking` proxy address that every Etna block's start call targets, or
-    /// `None` when the chain has none.
-    fn etna_staking_address(&self) -> Option<Address>;
 }
 
 #[cfg(test)]

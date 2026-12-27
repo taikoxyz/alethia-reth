@@ -327,7 +327,7 @@ fn etna_access_list_item_bound_fails_pool_builds_and_given_list_imports() -> eyr
 #[test]
 fn devnet_etna_genesis_serves_preselection_and_pending_simulation() -> eyre::Result<()> {
     run_live_test(async {
-        use alethia_reth_chainspec::{TAIKO_DEVNET, spec::TaikoDevnetConfigExt};
+        use alethia_reth_chainspec::TAIKO_DEVNET;
         use serde_json::{Value, json};
         let spec = std::sync::Arc::new(TAIKO_DEVNET.clone_with_devnet_etna_timestamp(0).unwrap());
         let node = launch_test_node(spec.clone()).await?;

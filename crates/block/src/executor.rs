@@ -1,7 +1,7 @@
 //! Taiko block executor integrating anchor pre-execution and tx filtering.
 use alethia_reth_chainspec::{
     hardfork::TaikoHardforks,
-    spec::{MissingEtnaStakingAddress, TaikoChainSpec, TaikoExecutorSpec},
+    spec::{MissingEtnaStakingAddress, TaikoChainSpec},
 };
 use alethia_reth_evm::evm::{TaikoEvm, TaikoEvmTypes};
 #[cfg(feature = "prover")]

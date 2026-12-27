@@ -42,29 +42,6 @@ impl<'a> ZkGasMeter<'a> {
         }
     }
 
-    /// Test-only constructor that seeds finalized and in-flight usage directly.
-    ///
-    /// The charge path caps in-flight usage at the remaining block budget, so boundary states
-    /// around (and past) the block limit cannot be reached through public charging — this
-    /// bypass exists to pin [`Self::commit_would_exceed_block_limit`] against
-    /// [`Self::commit_transaction`].
-    #[cfg(test)]
-    pub(crate) const fn with_usage_for_tests(
-        schedule: &'a ZkGasSchedule,
-        block_zk_gas_used: u64,
-        tx_zk_gas_used: u64,
-    ) -> Self {
-        let remaining_zk_gas =
-            schedule.block_limit.saturating_sub(block_zk_gas_used).saturating_sub(tx_zk_gas_used);
-        Self {
-            schedule,
-            block_zk_gas_used,
-            tx_budget: remaining_zk_gas + tx_zk_gas_used,
-            remaining_zk_gas,
-            trace: None,
-        }
-    }
-
     /// Resets the in-flight zk gas for the current transaction.
     pub fn reset_transaction(&mut self) {
         self.remaining_zk_gas = self.tx_budget;
@@ -105,15 +82,6 @@ impl<'a> ZkGasMeter<'a> {
         Ok(())
     }
 
-    /// Returns `true` when [`Self::commit_transaction`] would fail: committing the in-flight
-    /// transaction zk gas would exceed the block budget or overflow `u64` arithmetic.
-    pub const fn commit_would_exceed_block_limit(&self) -> bool {
-        match self.block_zk_gas_used.checked_add(self.tx_zk_gas_used()) {
-            Some(next_block) => next_block > self.schedule.block_limit,
-            None => true,
-        }
-    }
-
     /// Returns `true` when the block budget left after finalized usage can still pay one more
     /// transaction's intrinsic zk gas (see [`Self::charge_tx_intrinsic`]).
     ///
@@ -127,11 +95,6 @@ impl<'a> ZkGasMeter<'a> {
     /// Returns the finalized zk gas from fully committed transactions.
     pub const fn block_zk_gas_used(&self) -> u64 {
         self.block_zk_gas_used
-    }
-
-    /// Returns the consensus schedule that backs this meter.
-    pub const fn schedule(&self) -> &'a ZkGasSchedule {
-        self.schedule
     }
 
     /// Returns the in-flight zk gas accumulated for the current transaction.

@@ -196,28 +196,6 @@ fn reservation_survives_reset_and_is_excluded_from_the_commit_trace() {
     );
 }
 
-#[test]
-fn meter_commit_would_exceed_agrees_with_commit_transaction_at_boundaries() {
-    let schedule = schedule_for(TaikoSpecId::UNZEN).expect("Unzen schedule");
-
-    // In-flight usage that lands exactly on the block limit commits.
-    let mut at_limit = ZkGasMeter::with_usage_for_tests(schedule, schedule.block_limit - 1, 1);
-    assert!(!at_limit.commit_would_exceed_block_limit());
-    assert!(at_limit.commit_transaction().is_ok());
-    assert_eq!(at_limit.block_zk_gas_used(), schedule.block_limit);
-
-    // One zk gas past the limit is rejected, and the predicate agrees before the commit runs.
-    let mut past_limit = ZkGasMeter::with_usage_for_tests(schedule, schedule.block_limit - 1, 2);
-    assert!(past_limit.commit_would_exceed_block_limit());
-    assert!(matches!(past_limit.commit_transaction(), Err(ZkGasOutcome::LimitExceeded)));
-
-    // A `u64` overflow in the running block total also counts as exceeding the limit.
-    let overflow_schedule = ZkGasSchedule { block_limit: u64::MAX, ..UNZEN_ZK_GAS_SCHEDULE };
-    let mut overflowing = ZkGasMeter::with_usage_for_tests(&overflow_schedule, u64::MAX, 1);
-    assert!(overflowing.commit_would_exceed_block_limit());
-    assert!(matches!(overflowing.commit_transaction(), Err(ZkGasOutcome::LimitExceeded)));
-}
-
 /// Records the opcode and EVM gas cost of every step, and whether a step ran a child.
 #[derive(Default)]
 struct StepGasProbe {

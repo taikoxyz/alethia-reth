@@ -191,8 +191,8 @@ mod tests {
 
     use alethia_reth_node::chainspec::{
         TAIKO_DEVNET, TAIKO_MAINNET,
-        hardfork::TaikoHardfork,
-        spec::{MissingEtnaStakingAddress, TaikoChainSpec, TaikoExecutorSpec},
+        hardfork::{TaikoHardfork, TaikoHardforks},
+        spec::{MissingEtnaStakingAddress, TaikoChainSpec},
     };
     use alloy_hardforks::ForkCondition;
     use reth::chainspec::EthChainSpec;

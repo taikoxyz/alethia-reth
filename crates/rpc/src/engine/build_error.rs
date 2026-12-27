@@ -3,9 +3,6 @@
 //! Reth's payload job reports every failed build as `missing payload`, so the handler reads the
 //! parent's state once after an Etna build fails.
 
-use alethia_reth_primitives::etna::{
-    ENGINE_CANNOT_BUILD_ON_PARENT_CODE, ENGINE_CANNOT_BUILD_ON_PARENT_MESSAGE,
-};
 use alloy_eips::eip2935::HISTORY_STORAGE_ADDRESS;
 use alloy_primitives::B256;
 use jsonrpsee_types::ErrorObjectOwned;
@@ -47,8 +44,8 @@ pub(crate) fn failed_build_error(
         is_pruned_parent_state(&read_error)
     {
         return ErrorObjectOwned::owned(
-            ENGINE_CANNOT_BUILD_ON_PARENT_CODE,
-            ENGINE_CANNOT_BUILD_ON_PARENT_MESSAGE,
+            -38_100,
+            "cannot build on parent",
             Some(read_error.to_string()),
         );
     }

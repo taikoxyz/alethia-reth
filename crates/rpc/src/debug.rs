@@ -551,18 +551,12 @@ mod tests {
 
     #[test]
     fn decode_recovered_tx_list_skips_unrecoverable_transactions() {
-        // `r = 0` makes the signer unrecoverable; the payload builder skips such transactions too.
-        let tx = TxLegacy {
-            chain_id: Some(1),
-            nonce: 0,
-            gas_price: 1,
-            gas_limit: 21_000,
-            to: TxKind::Call(Address::ZERO),
-            value: U256::ZERO,
-            input: Bytes::new(),
-        };
+        // A legacy transaction with `r = 0` has an unrecoverable signature. Previously this aborted
+        // the whole request; it must now be skipped, matching the payload builder's lenient tx-list
+        // ingestion so the replay reflects what the node would have executed.
         let signature = Signature::new(U256::ZERO, U256::from(1u64), false);
-        let signed: TransactionSigned = Signed::new_unchecked(tx, signature, B256::ZERO).into();
+        let signed: TransactionSigned =
+            Signed::new_unchecked(TxLegacy::default(), signature, B256::ZERO).into();
         let mut encoded = Vec::new();
         vec![signed].encode(&mut encoded);
 
@@ -632,15 +626,7 @@ mod tests {
             word = keccak256(word);
             input.extend_from_slice(word.as_slice());
         }
-        let tx = TxLegacy {
-            chain_id: Some(1),
-            nonce: 0,
-            gas_price: 1,
-            gas_limit: 21_000,
-            to: TxKind::Call(Address::ZERO),
-            value: U256::ZERO,
-            input: input.into(),
-        };
+        let tx = TxLegacy { input: input.into(), ..Default::default() };
         let signature = Signature::new(U256::from(1u64), U256::from(1u64), false);
         let signed: TransactionSigned = Signed::new_unchecked(tx, signature, B256::ZERO).into();
         let mut encoded = Vec::new();
@@ -653,23 +639,6 @@ mod tests {
     fn blob_transaction() -> TransactionSigned {
         let signature = Signature::new(U256::from(1u64), U256::from(1u64), false);
 
-        Signed::new_unchecked(
-            TxEip4844 {
-                chain_id: 1,
-                nonce: 0,
-                gas_limit: 21_000,
-                max_fee_per_gas: 1,
-                max_priority_fee_per_gas: 0,
-                to: Address::ZERO,
-                value: U256::ZERO,
-                access_list: Default::default(),
-                blob_versioned_hashes: vec![B256::ZERO],
-                max_fee_per_blob_gas: 1,
-                input: Bytes::new(),
-            },
-            signature,
-            B256::ZERO,
-        )
-        .into()
+        Signed::new_unchecked(TxEip4844::default(), signature, B256::ZERO).into()
     }
 }

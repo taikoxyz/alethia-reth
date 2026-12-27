@@ -19,11 +19,7 @@ pub fn decode_shasta_basefee_sharing_pctg(extra: &[u8]) -> u8 {
 
 /// Returns the proposal ID encoded in Shasta extra data (bytes 1..7, big-endian).
 pub fn decode_shasta_proposal_id(extra: &[u8]) -> Option<u64> {
-    if extra.len() < SHASTA_EXTRA_DATA_LEN {
-        return None;
-    }
-
     let mut buf = [0u8; 8];
-    buf[2..].copy_from_slice(&extra[1..7]);
+    buf[2..].copy_from_slice(extra.get(1..SHASTA_EXTRA_DATA_LEN)?);
     Some(u64::from_be_bytes(buf))
 }

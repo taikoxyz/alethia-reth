@@ -217,15 +217,20 @@ where
         }
 
         let block = if is_etna_active {
-            // Validation above requires the sidecar fields of a V4 payload; reconstruct roots from
-            // the actual body and the access-list hash from the access list.
             if payload.taiko_sidecar.slot_number != Some(payload.execution_payload.block_number) {
                 return Err(NewPayloadError::other(
                     TaikoPayloadValidationError::EtnaSlotNumberMismatch,
                 ));
             }
             let parent_beacon_block_root = payload.parent_beacon_block_root();
-            let mut block = payload.into_payload().try_into_block()?;
+            // Validation above requires every field of a V4 payload. The conversion takes the roots
+            // from the actual body and the access-list hash from the access list.
+            let v4 = payload.into_payload_v4().ok_or_else(|| {
+                NewPayloadError::other(TaikoPayloadValidationError::InvalidEtnaPayload(
+                    "missing Etna fields",
+                ))
+            })?;
+            let mut block = v4.try_into_block()?;
             block.header.parent_beacon_block_root = parent_beacon_block_root;
             block.header.requests_hash = Some(EMPTY_REQUESTS_HASH);
             if block.body.transactions.iter().any(|tx| !is_allowed_tx_type(tx)) {
@@ -363,13 +368,9 @@ where
                 .validate_etna_payload(payload)
                 .map_err(|err| EngineObjectValidationError::InvalidParams(Box::new(err))),
             PayloadOrAttributes::PayloadAttributes(attributes) => {
-                TaikoPayloadBuilderAttributes::try_new_for_fork(
-                    B256::ZERO,
-                    attributes.clone(),
-                    true,
-                )
-                .map(drop)
-                .map_err(|err| EngineObjectValidationError::InvalidParams(Box::new(err)))
+                TaikoPayloadBuilderAttributes::try_new_for_fork(attributes, true)
+                    .map(drop)
+                    .map_err(|err| EngineObjectValidationError::InvalidParams(Box::new(err)))
             }
         }
     }
@@ -520,20 +521,19 @@ mod tests {
                 1 => {
                     data.taiko_sidecar.osaka.as_mut().unwrap().parent_beacon_block_root = B256::ZERO
                 }
-                2 => data.execution_payload.transactions = None,
-                3 => {
+                2 => {
                     data.taiko_sidecar.osaka.as_mut().unwrap().withdrawals.push(Default::default())
                 }
-                4 => data.taiko_sidecar.osaka.as_mut().unwrap().blob_gas_used = 1,
-                5 => data.taiko_sidecar.osaka.as_mut().unwrap().excess_blob_gas = 1,
-                6 => data
+                3 => data.taiko_sidecar.osaka.as_mut().unwrap().blob_gas_used = 1,
+                4 => data.taiko_sidecar.osaka.as_mut().unwrap().excess_blob_gas = 1,
+                5 => data
                     .taiko_sidecar
                     .osaka
                     .as_mut()
                     .unwrap()
                     .expected_blob_versioned_hashes
                     .push(B256::with_last_byte(1)),
-                7 => data
+                6 => data
                     .taiko_sidecar
                     .osaka
                     .as_mut()

@@ -106,7 +106,7 @@ pub struct TaikoEvmExtraExecutionCtx {
 }
 
 impl TaikoEvmExtraExecutionCtx {
-    /// Creates the authoritative context installed by the anchor system call.
+    /// Creates the authoritative context of a pre-Etna block from its fee share and anchor nonce.
     pub fn new(
         base_fee_share_pctg: u64,
         anchor_caller_address: Address,

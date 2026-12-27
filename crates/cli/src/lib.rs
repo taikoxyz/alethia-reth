@@ -29,7 +29,6 @@ use reth_storage_api::noop::NoopProvider;
 
 use crate::command::{TaikoNodeCommand, disable_state_masking_by_default};
 
-/// Node command that adds Taiko's tables, startup checks and options.
 pub mod command;
 /// Chain-spec parser implementations for Taiko network names and genesis input.
 pub mod parser;

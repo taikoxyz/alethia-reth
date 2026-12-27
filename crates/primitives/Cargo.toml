@@ -5,21 +5,18 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[lib]
-path = "src/lib.rs"
-
 [features]
 default = ["serde", "net"]
 serde = [
     "dep:serde",
-    "dep:serde_json",
     "alloy-primitives/serde",
     "alloy-rpc-types-engine/serde",
-    "alloy-rpc-types-eth/serde",
+    "alloy-rpc-types-eth?/serde",
 ]
 
 net = [
     "std",
+    "dep:alloy-rpc-types-eth",
     "dep:reth-chainspec",
     "dep:reth-engine-local",
     "dep:reth-engine-primitives",
@@ -41,7 +38,7 @@ alloy-consensus = { workspace = true }
 alloy-primitives = { workspace = true }
 alloy-rlp = { workspace = true }
 alloy-rpc-types-engine = { workspace = true }
-alloy-rpc-types-eth = { workspace = true }
+alloy-rpc-types-eth = { workspace = true, optional = true }
 alloy-serde = { workspace = true }
 reth-chainspec = { workspace = true, default-features = false, optional = true }
 reth-engine-local = { workspace = true, default-features = false, optional = true }
@@ -51,8 +48,10 @@ reth-ethereum-primitives = { workspace = true, default-features = false }
 reth-payload-primitives = { workspace = true, default-features = false, optional = true }
 reth-primitives-traits = { workspace = true }
 serde = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
 serde_with = { workspace = true, features = ["base64"] }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

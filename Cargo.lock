@@ -169,14 +169,12 @@ name = "alethia-reth-consensus"
 version = "1.5.1"
 dependencies = [
  "alethia-reth-chainspec",
- "alethia-reth-evm",
  "alethia-reth-primitives",
  "alloy-consensus",
  "alloy-eips",
  "alloy-hardforks",
  "alloy-primitives",
  "alloy-sol-types",
- "reth-chainspec",
  "reth-consensus",
  "reth-consensus-common",
  "reth-ethereum-consensus",

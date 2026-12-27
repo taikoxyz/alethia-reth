@@ -1,65 +1,24 @@
 //! Taiko execution payload and sidecar representations.
 use alloy_primitives::{Address, B256, Bloom, Bytes, U256};
-use alloy_rpc_types_engine::{
-    ExecutionPayload, ExecutionPayloadV1, ExecutionPayloadV2, ExecutionPayloadV3,
-    ExecutionPayloadV4,
-};
+use alloy_rpc_types_engine::ExecutionPayloadV1;
 use alloy_rpc_types_eth::Withdrawal;
 use reth_payload_primitives::ExecutionPayload as ExecutionPayloadTr;
 
 /// Represents the execution data for the Taiko network, which includes the execution payload and a
 /// sidecar.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TaikoExecutionData {
-    /// Base execution payload fields returned to the engine API.
-    #[cfg_attr(feature = "serde", serde(flatten))]
+    /// Base (V1) execution payload fields, as submitted through the engine API.
+    #[serde(flatten)]
     pub execution_payload: TaikoExecutionPayloadV1,
     /// Taiko-specific sidecar metadata paired with the execution payload.
-    #[cfg_attr(feature = "serde", serde(flatten))]
+    #[serde(flatten)]
     pub taiko_sidecar: TaikoExecutionDataSidecar,
 }
 
-impl TaikoExecutionData {
-    /// Converts the data into the engine `ExecutionPayload` enum: V4 when the sidecar carries the
-    /// Osaka fields, a block access list and a slot number, V3 with the Osaka fields alone, V1
-    /// otherwise.
-    pub fn into_payload(self) -> ExecutionPayload {
-        let Self { execution_payload, taiko_sidecar } = self;
-        let payload_inner = ExecutionPayloadV1::from(execution_payload);
-        let Some(osaka) = taiko_sidecar.osaka else {
-            return ExecutionPayload::V1(payload_inner);
-        };
-        let v3 = ExecutionPayloadV3 {
-            payload_inner: ExecutionPayloadV2 { payload_inner, withdrawals: osaka.withdrawals },
-            blob_gas_used: osaka.blob_gas_used,
-            excess_blob_gas: osaka.excess_blob_gas,
-        };
-        match (taiko_sidecar.block_access_list, taiko_sidecar.slot_number) {
-            (Some(block_access_list), Some(slot_number)) => {
-                ExecutionPayload::V4(ExecutionPayloadV4 {
-                    payload_inner: v3,
-                    block_access_list,
-                    slot_number,
-                })
-            }
-            _ => ExecutionPayload::V3(v3),
-        }
-    }
-}
-
-impl From<TaikoExecutionData> for ExecutionPayload {
-    /// Converts Taiko execution data into the engine `ExecutionPayload` enum.
-    fn from(input: TaikoExecutionData) -> Self {
-        input.into_payload()
-    }
-}
-
-/// Represents the sidecar data for the Taiko execution payload, which includes the transaction
-/// hash, optional withdrawals hash, and a boolean indicating if the block is a Taiko block.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
+/// Header, body and side-parameter data that the V1 execution payload does not carry.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TaikoExecutionDataSidecar {
     /// Transactions root hash for the payload.
     pub tx_hash: B256,
@@ -71,36 +30,28 @@ pub struct TaikoExecutionDataSidecar {
     pub taiko_block: Option<bool>,
     /// RLP-encoded EIP-7928 block access list. Every Etna payload carries one, committed by the
     /// header's `blockAccessListHash`; pre-Etna payloads must leave it absent.
-    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_access_list: Option<Bytes>,
     /// EIP-7843 slot number. Every Etna payload carries its own block number here; pre-Etna
     /// payloads must leave it absent.
-    #[cfg_attr(
-        feature = "serde",
-        serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            with = "alloy_serde::quantity::opt"
-        )
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "alloy_serde::quantity::opt")]
     pub slot_number: Option<u64>,
     /// Hash-relevant Osaka payload fields retained for lossless block reconstruction.
-    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub osaka: Option<TaikoOsakaPayloadFields>,
 }
 
 /// Hash-relevant V3 payload fields and `newPayloadV5` side parameters retained internally.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TaikoOsakaPayloadFields {
     /// Withdrawals whose trie root is committed by the reconstructed block header.
     pub withdrawals: Vec<Withdrawal>,
     /// Blob gas consumed by the block.
-    #[cfg_attr(feature = "serde", serde(with = "alloy_serde::quantity"))]
+    #[serde(with = "alloy_serde::quantity")]
     pub blob_gas_used: u64,
     /// Excess blob gas carried into the block.
-    #[cfg_attr(feature = "serde", serde(with = "alloy_serde::quantity"))]
+    #[serde(with = "alloy_serde::quantity")]
     pub excess_blob_gas: u64,
     /// Parent beacon block root committed by the block header.
     pub parent_beacon_block_root: B256,
@@ -172,9 +123,8 @@ impl ExecutionPayloadTr for TaikoExecutionData {
 /// See also: <https://github.com/ethereum/execution-apis/blob/6709c2a795b707202e93c4f2867fa0bf2640a84f/src/engine/paris.md#executionpayloadv1>
 /// NOTE: we change `transactions` to `Option<Vec<Bytes>>` to ensure backward compatibility with the
 /// taiko-client driver behavior.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TaikoExecutionPayloadV1 {
     /// Keccak256 hash of the parent header, used to link this payload to the canonical chain.
     pub parent_hash: B256,
@@ -189,16 +139,16 @@ pub struct TaikoExecutionPayloadV1 {
     /// Beacon RANDAO mix committed into the payload header.
     pub prev_randao: B256,
     /// L2 block height represented by this payload.
-    #[cfg_attr(feature = "serde", serde(with = "alloy_serde::quantity"))]
+    #[serde(with = "alloy_serde::quantity")]
     pub block_number: u64,
     /// Maximum total gas that can be consumed by transactions in this payload.
-    #[cfg_attr(feature = "serde", serde(with = "alloy_serde::quantity"))]
+    #[serde(with = "alloy_serde::quantity")]
     pub gas_limit: u64,
     /// Actual gas consumed by transaction execution.
-    #[cfg_attr(feature = "serde", serde(with = "alloy_serde::quantity"))]
+    #[serde(with = "alloy_serde::quantity")]
     pub gas_used: u64,
     /// Block timestamp (seconds since Unix epoch) chosen for this payload.
-    #[cfg_attr(feature = "serde", serde(with = "alloy_serde::quantity"))]
+    #[serde(with = "alloy_serde::quantity")]
     pub timestamp: u64,
     /// Opaque protocol-specific bytes committed in the header.
     pub extra_data: Bytes,
@@ -207,7 +157,6 @@ pub struct TaikoExecutionPayloadV1 {
     /// Header hash asserted by the builder/engine for this payload.
     pub block_hash: B256,
     /// RLP-encoded signed transactions; `None` preserves legacy optional-transaction behavior.
-    #[serde(default)]
     pub transactions: Option<Vec<Bytes>>,
 }
 

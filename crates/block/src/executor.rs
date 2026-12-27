@@ -1,5 +1,8 @@
 //! Taiko block executor integrating anchor pre-execution and tx filtering.
-use alethia_reth_chainspec::spec::{MissingEtnaStakingAddress, TaikoChainSpec, TaikoExecutorSpec};
+use alethia_reth_chainspec::{
+    hardfork::TaikoHardforks,
+    spec::{MissingEtnaStakingAddress, TaikoChainSpec, TaikoExecutorSpec},
+};
 use alethia_reth_evm::evm::{TaikoEvm, TaikoEvmTypes};
 #[cfg(feature = "prover")]
 use alloy_consensus::transaction::Recovered;

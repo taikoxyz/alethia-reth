@@ -1,17 +1,11 @@
 #![cfg_attr(not(test), deny(missing_docs, clippy::missing_docs_in_private_items))]
 //! Shared primitive types used across Alethia Reth crates.
-/// Taiko-specific addresses and address derivation helpers.
 pub mod addresses;
 #[cfg(feature = "net")]
-/// Engine API payload and type definitions.
 pub mod engine;
-/// Etna fork invariants shared by payload construction and validation.
 pub mod etna;
-/// Helpers for decoding Taiko extra-data fields.
 pub mod extra_data;
-/// Payload-attribute and builder primitive types.
 pub mod payload;
-/// Shared transaction-type validation helpers.
 pub mod transaction;
 
 pub use extra_data::{

@@ -10,8 +10,9 @@ use alloy_hardforks::EthereumHardforks;
 use alloy_primitives::B256;
 use reth_consensus::{Consensus, ConsensusError, FullConsensus, HeaderValidator, ReceiptRootBloom};
 use reth_consensus_common::validation::{
-    MAX_RLP_BLOCK_SIZE, validate_against_parent_hash_number, validate_body_against_header,
-    validate_header_base_fee, validate_header_extra_data, validate_header_gas,
+    MAX_RLP_BLOCK_SIZE, validate_against_parent_hash_number, validate_against_parent_timestamp,
+    validate_body_against_header, validate_header_base_fee, validate_header_extra_data,
+    validate_header_gas,
 };
 use reth_ethereum_consensus::validate_block_post_execution;
 use reth_execution_types::BlockExecutionResult;
@@ -24,14 +25,15 @@ use crate::eip4396::{
     MAINNET_MIN_BASE_FEE, MIN_BASE_FEE, SHASTA_INITIAL_BASE_FEE, block_time_target,
     calculate_next_block_eip4396_base_fee,
 };
-use alethia_reth_chainspec::{TAIKO_MAINNET, hardfork::TaikoHardforks, spec::TaikoChainSpec};
+use alethia_reth_chainspec::{
+    TAIKO_MAINNET_CHAIN_ID, hardfork::TaikoHardforks, spec::TaikoChainSpec,
+};
 use alethia_reth_primitives::{
     SHASTA_EXTRA_DATA_LEN,
     etna::{validate_etna_extra_data, validate_etna_root},
     transaction::is_allowed_tx_type,
 };
 
-/// Anchor transaction selectors, gas rules, and validation functions.
 mod anchor;
 
 pub use anchor::{
@@ -50,8 +52,6 @@ pub trait TaikoBlockReader: Send + Sync + Debug {
 }
 
 /// Taiko consensus implementation.
-///
-/// Provides basic checks as outlined in the execution specs.
 #[derive(Debug, Clone)]
 pub struct TaikoBeaconConsensus {
     /// Chain spec used for hardfork and chain-id dependent rules.
@@ -87,20 +87,12 @@ where
             block_access_list_hash,
         )?;
         validate_zk_gas_post_execution(block, self.chain_spec.as_ref(), &result.receipts)?;
-        validate_anchor_transaction_in_block::<<N as NodePrimitives>::Block>(
-            block,
-            &self.chain_spec,
-        )
+        validate_anchor_transaction_in_block(block, &self.chain_spec)
     }
 }
 
 impl<B: Block> Consensus<B> for TaikoBeaconConsensus {
-    /// Ensures the block response data matches the header.
-    ///
-    /// This ensures the body response items match the header's hashes:
-    ///   - ommer hash
-    ///   - transaction root
-    ///   - withdrawals root
+    /// Checks the body against the header's ommers hash, transactions root and withdrawals root.
     fn validate_body_against_header(
         &self,
         body: &B::Body,
@@ -165,16 +157,11 @@ where
     H: BlockHeader,
 {
     /// Validate if header is correct and follows consensus specification.
-    ///
-    /// This is called on standalone header to check if all hashes are correct.
     fn validate_header(&self, header: &SealedHeader<H>) -> Result<(), ConsensusError> {
         let header = header.header();
         let is_etna_active = self.chain_spec.is_etna_active(header.timestamp());
         validate_etna_root(is_etna_active, header.number(), header.parent_beacon_block_root())
             .map_err(ConsensusError::msg)?;
-        if is_etna_active && header.number() != 0 {
-            validate_etna_withdrawals_root(header)?;
-        }
 
         let is_unzen = self.chain_spec.is_unzen_active(header.timestamp());
         if !self.chain_spec.commits_zk_gas_to_difficulty(header.timestamp()) &&
@@ -193,10 +180,8 @@ where
 
         validate_header_extra_data(header, MAXIMUM_EXTRA_DATA_SIZE)?;
 
-        // Shasta extraData must be the 7-byte [pctg | proposalId(6)] layout — the only shape the
-        // drivers produce and the live chains carry. Reject anything else at import so a
-        // misbehaving block producer fails loudly here instead of minting headers whose embedded
-        // proposalId consumers cannot decode.
+        // Drivers and live chains carry only the `SHASTA_EXTRA_DATA_LEN` layout. Reject others
+        // here, so a faulty producer cannot mint headers whose proposalId consumers cannot decode.
         if is_etna_active {
             validate_etna_extra_data(true, header.number(), header.extra_data())
                 .map_err(ConsensusError::msg)?;
@@ -213,6 +198,7 @@ where
             return Err(ConsensusError::msg("Amsterdam and Etna must activate together"));
         }
         if is_etna_active && header.number() != 0 {
+            validate_etna_withdrawals_root(header)?;
             if header.block_access_list_hash().is_none() {
                 return Err(ConsensusError::BlockAccessListHashMissing);
             }
@@ -241,31 +227,26 @@ where
     ) -> Result<(), ConsensusError> {
         validate_against_parent_hash_number(header.header(), parent)?;
 
-        let header_base_fee =
-            { header.header().base_fee_per_gas().ok_or(ConsensusError::BaseFeeMissing)? };
+        let header_base_fee = header.base_fee_per_gas().ok_or(ConsensusError::BaseFeeMissing)?;
 
         if self.chain_spec.is_shasta_active(header.timestamp()) {
-            // Shasta hardfork introduces stricter timestamp validation:
-            // timestamps must strictly increase (no equal timestamps allowed)
-            if header.timestamp() <= parent.timestamp() {
-                return Err(ConsensusError::TimestampIsInPast {
-                    parent_timestamp: parent.timestamp(),
-                    timestamp: header.timestamp(),
-                });
-            }
+            // Since Shasta an equal timestamp is rejected too.
+            validate_against_parent_timestamp(header.header(), parent.header())?;
             let min_base_fee_to_clamp = min_base_fee_to_clamp(self.chain_spec.as_ref());
             let block_time_target =
                 block_time_target(self.chain_spec.is_etna_active(header.timestamp()));
 
-            // Calculate the expected base fee using EIP-4396 rules. For the first post-genesis
-            // block there is no grandparent timestamp, so reuse the default Shasta base fee.
+            // The first post-genesis block has no grandparent timestamp.
             let expected_base_fee = if parent.number() == 0 {
                 SHASTA_INITIAL_BASE_FEE
             } else {
                 let parent_base_fee =
                     parent.header().base_fee_per_gas().ok_or(ConsensusError::BaseFeeMissing)?;
-                parent_block_time(self.block_reader.as_ref(), parent)
-                    .map(|block_time| {
+                self.block_reader
+                    .block_timestamp_by_hash(parent.header().parent_hash())
+                    .map(|grandparent_timestamp| {
+                        // Match taiko-geth's uint64 subtraction.
+                        let block_time = parent.timestamp().wrapping_sub(grandparent_timestamp);
                         calculate_next_block_eip4396_base_fee(
                             parent.header(),
                             block_time,
@@ -280,7 +261,6 @@ where
                     .unwrap_or(header_base_fee)
             };
 
-            // Verify the block's base fee matches the expected value.
             if header_base_fee != expected_base_fee {
                 return Err(ConsensusError::BaseFeeDiff(GotExpected {
                     got: header_base_fee,
@@ -288,8 +268,7 @@ where
                 }));
             }
         } else {
-            // For blocks before Shasta, the timestamp must be greater than or equal to the parent's
-            // timestamp.
+            // Before Shasta a block may share its parent's timestamp.
             if header.timestamp() < parent.timestamp() {
                 return Err(ConsensusError::TimestampIsInPast {
                     parent_timestamp: parent.timestamp(),
@@ -322,8 +301,8 @@ fn validate_unzen_header_fields(
     Ok(())
 }
 
-/// Validates zk-gas-specific post-execution rules that depend on both the canonical body and the
-/// committed execution result.
+/// Checks that the body of an Unzen or later block ends at the last transaction that execution
+/// committed: the transaction that hit the zk gas limit and all later ones must be absent.
 fn validate_zk_gas_post_execution<B, R>(
     block: &RecoveredBlock<B>,
     chain_spec: &TaikoChainSpec,
@@ -338,9 +317,6 @@ where
 
     let body_transaction_count = block.body().transactions().len();
     let committed_receipt_count = receipts.len();
-    // Imported Unzen-or-later blocks are only valid when the canonical body ends exactly at the
-    // last transaction that execution committed. If zk gas truncated execution earlier, the
-    // offending transaction and all later transactions must be absent from the body as well.
     if body_transaction_count == committed_receipt_count {
         return Ok(());
     }
@@ -362,39 +338,10 @@ fn validate_etna_withdrawals_root(header: &impl BlockHeader) -> Result<(), Conse
     Ok(())
 }
 
-/// Validates that the header has a base fee set (required after EIP-4396).
-#[inline]
-pub fn validate_against_parent_eip4396_base_fee<H: BlockHeader>(
-    header: &H,
-) -> Result<(), ConsensusError> {
-    if header.base_fee_per_gas().is_none() {
-        return Err(ConsensusError::BaseFeeMissing);
-    }
-
-    Ok(())
-}
-
-/// Calculates the time difference between the parent and grandparent blocks.
-fn parent_block_time<H>(
-    block_reader: &dyn TaikoBlockReader,
-    parent: &SealedHeader<H>,
-) -> Result<u64, ConsensusError>
-where
-    H: BlockHeader,
-{
-    let grandparent_hash = parent.header().parent_hash();
-    let grandparent_timestamp = block_reader
-        .block_timestamp_by_hash(grandparent_hash)
-        .ok_or(ConsensusError::ParentUnknown { hash: grandparent_hash })?;
-
-    // Match taiko-geth's uint64 subtraction.
-    Ok(parent.header().timestamp().wrapping_sub(grandparent_timestamp))
-}
-
 #[inline]
 /// Returns the minimum base fee to clamp to based on the chain ID.
 fn min_base_fee_to_clamp(chain_spec: &TaikoChainSpec) -> u64 {
-    if chain_spec.inner.chain.id() == TAIKO_MAINNET.inner.chain.id() {
+    if chain_spec.inner.chain.id() == TAIKO_MAINNET_CHAIN_ID {
         MAINNET_MIN_BASE_FEE
     } else {
         MIN_BASE_FEE

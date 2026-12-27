@@ -86,12 +86,14 @@ where
             best_payload: _,
         } = args;
         let chain_spec = client.chain_spec();
-        let attributes = normalize_payload_config(&config, chain_spec.as_ref())?;
-        let PayloadConfig { parent_header, attributes: _, payload_id, .. } = config;
+        let TaikoPayloadBuilderAttributes { transactions, anchor_transaction } =
+            normalize_payload_config(&config, chain_spec.as_ref())?;
+        let PayloadConfig { parent_header, attributes, payload_id, .. } = config;
+        let timestamp = attributes.payload_attributes.timestamp;
 
         // Etna blocks are bounded in bytes. The header is sealed after execution, so the
         // transaction byte budget leaves room for a bound on its length.
-        let is_etna = chain_spec.is_etna_active(attributes.timestamp());
+        let is_etna = chain_spec.is_etna_active(timestamp);
         let env_attributes = next_block_env_attributes(&attributes);
         let tx_bytes_budget = is_etna.then(|| {
             let header_reserve = etna_header_length_bound(&parent_header, &env_attributes);
@@ -140,7 +142,7 @@ where
 
         let base_fee = builder.evm_env().block_base_fee();
 
-        let execution = match &attributes.transactions {
+        let execution = match &transactions {
             Some(transactions) => {
                 debug!(target: "payload_builder", id=%payload_id, tx_count=transactions.len(), "using provided transaction list");
                 execute_provided_transactions(
@@ -155,15 +157,15 @@ where
                 debug!(target: "payload_builder", id=%payload_id, "selecting transactions from mempool");
                 let gas_limit = pool_gas_limit(
                     chain_spec.as_ref(),
-                    attributes.timestamp(),
-                    attributes.gas_limit,
+                    timestamp,
+                    attributes.block_metadata.gas_limit,
                 );
 
                 let ctx = PoolExecutionContext {
-                    anchor_tx: attributes.anchor_transaction.as_ref(),
+                    anchor_tx: anchor_transaction.as_ref(),
                     parent_header: &parent_header,
                     block_state_seed,
-                    block_timestamp: attributes.timestamp(),
+                    block_timestamp: timestamp,
                     payload_id: payload_id.to_string(),
                     base_fee,
                     gas_limit,
@@ -198,7 +200,7 @@ where
         let BlockBuilderOutcome { execution_result, block, block_access_list, .. } = outcome;
         // Only pool builds check the item bound. A given list is the caller's block, and import
         // judges it.
-        if attributes.transactions.is_none() &&
+        if transactions.is_none() &&
             let Some(bal) = &block_access_list
         {
             bal.as_bal().validate_gas_limit(block.gas_limit).map_err(PayloadBuilderError::other)?;
@@ -241,20 +243,14 @@ where
     }
 }
 
-/// Normalizes engine-facing payload config into the Taiko builder attribute shape.
+/// Checks a payload job's attributes against its fork and decodes their transactions.
 fn normalize_payload_config(
     config: &PayloadConfig<TaikoPayloadAttributes>,
     chain_spec: &TaikoChainSpec,
 ) -> Result<TaikoPayloadBuilderAttributes, PayloadBuilderError> {
     let is_etna_active = chain_spec.is_etna_active(config.attributes.payload_attributes.timestamp);
-    let mut attributes = TaikoPayloadBuilderAttributes::try_new_for_fork(
-        config.parent_header.hash(),
-        config.attributes.clone(),
-        is_etna_active,
-    )
-    .map_err(PayloadBuilderError::other)?;
-    attributes.id = config.payload_id;
-    Ok(attributes)
+    TaikoPayloadBuilderAttributes::try_new_for_fork(&config.attributes, is_etna_active)
+        .map_err(PayloadBuilderError::other)
 }
 
 /// Returns the gas available to pool transactions: the full block limit from Etna on, and the
@@ -267,18 +263,19 @@ fn pool_gas_limit(chain_spec: &TaikoChainSpec, timestamp: u64, gas_limit: u64) -
     }
 }
 
-/// Returns the block environment the payload job executes in, derived from its attributes.
-fn next_block_env_attributes(
-    attributes: &TaikoPayloadBuilderAttributes,
-) -> TaikoNextBlockEnvAttributes {
+/// Returns the block environment the payload job executes in, derived from its attributes. They
+/// must have passed [`normalize_payload_config`], which checks that the base fee fits `u64`.
+fn next_block_env_attributes(attributes: &TaikoPayloadAttributes) -> TaikoNextBlockEnvAttributes {
+    let TaikoPayloadAttributes { payload_attributes, block_metadata, base_fee_per_gas, .. } =
+        attributes;
     TaikoNextBlockEnvAttributes {
-        timestamp: attributes.timestamp(),
-        suggested_fee_recipient: attributes.beneficiary,
-        prev_randao: attributes.mix_hash,
-        gas_limit: attributes.gas_limit,
-        extra_data: attributes.extra_data.clone(),
-        base_fee_per_gas: attributes.base_fee_per_gas,
-        parent_beacon_block_root: attributes.parent_beacon_block_root,
+        timestamp: payload_attributes.timestamp,
+        suggested_fee_recipient: block_metadata.beneficiary,
+        prev_randao: payload_attributes.prev_randao,
+        gas_limit: block_metadata.gas_limit,
+        extra_data: block_metadata.extra_data.clone(),
+        base_fee_per_gas: base_fee_per_gas.to(),
+        parent_beacon_block_root: payload_attributes.parent_beacon_block_root,
     }
 }
 
@@ -366,22 +363,22 @@ mod tests {
     }
 
     /// Returns an Etna pool job (45M gas limit, 1 gwei base fee) and its parent.
-    fn etna_job() -> (SealedHeader, TaikoPayloadBuilderAttributes) {
+    fn etna_job() -> (SealedHeader, TaikoPayloadAttributes) {
         let mut config = test_payload_config(None);
         config.attributes.base_fee_per_gas = U256::from(1_000_000_000_u64);
         config.attributes.block_metadata.gas_limit = 45_000_000;
         config.attributes.payload_attributes.slot_number = Some(config.parent_header.number + 1);
         config.attributes.payload_attributes.target_gas_limit = Some(45_000_000);
-        let attributes = normalize_payload_config(&config, &etna_chain_spec())
+        normalize_payload_config(&config, &etna_chain_spec())
             .expect("the Etna job should normalize");
-        (config.parent_header.as_ref().clone(), attributes)
+        (config.parent_header.as_ref().clone(), config.attributes)
     }
 
     /// Assembles, with the builder's block environment and the real assembler, the block an Etna
     /// job seals after one transaction and `gas_used` gas.
     fn assemble_etna_block(
         parent: &SealedHeader,
-        attributes: &TaikoPayloadBuilderAttributes,
+        attributes: &TaikoPayloadAttributes,
         gas_used: u64,
     ) -> reth_ethereum::Block {
         let evm_config = TaikoEvmConfig::new(Arc::new(etna_chain_spec()));
@@ -408,6 +405,14 @@ mod tests {
                 Some(B256::repeat_byte(0xcd)),
             ))
             .expect("the Etna block should assemble")
+    }
+
+    #[test]
+    fn block_env_takes_the_fee_recipient_from_the_metadata_and_the_randao_from_the_attributes() {
+        let (_, attributes) = etna_job();
+        let env = next_block_env_attributes(&attributes);
+        assert_eq!(env.suggested_fee_recipient, Address::repeat_byte(0x44));
+        assert_eq!(env.prev_randao, B256::repeat_byte(0x11));
     }
 
     #[test]

@@ -1,8 +1,4 @@
 //! Lightweight anchor constants for consumers that don't need full validation.
-//!
-//! This module provides only the anchor selectors and gas-limit constants,
-//! avoiding the heavy consensus and chain-spec dependencies required by the
-//! full validation logic.
 
 use alloy_sol_types::{SolCall, sol};
 

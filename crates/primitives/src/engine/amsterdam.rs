@@ -1,16 +1,15 @@
-//! Lossless normalization of `engine_newPayloadV5` arguments into Taiko execution data.
+//! Lossless conversion between `engine_newPayloadV5` arguments and Taiko execution data.
 
 use crate::engine::types::{
     TaikoExecutionData, TaikoExecutionDataSidecar, TaikoOsakaPayloadFields,
 };
-use alloy_consensus::proofs::{calculate_withdrawals_root, ordered_trie_root_encoded};
 use alloy_primitives::{B256, Bytes};
-use alloy_rpc_types_engine::{ExecutionPayloadV3, ExecutionPayloadV4};
+use alloy_rpc_types_engine::{ExecutionPayloadV2, ExecutionPayloadV3, ExecutionPayloadV4};
 
 impl TaikoExecutionData {
     /// Normalizes the standard `engine_newPayloadV5` arguments without dropping hash-relevant
-    /// inputs. The block access list and slot number move to the sidecar, the sidecar roots come
-    /// from the actual body, and the payload carries no header difficulty.
+    /// inputs. The block access list and slot number move to the sidecar. The sidecar roots and the
+    /// header difficulty stay unset: Etna conversion takes them from the body and the fork.
     pub fn from_new_payload_v5(
         payload: ExecutionPayloadV4,
         expected_blob_versioned_hashes: Vec<B256>,
@@ -21,14 +20,12 @@ impl TaikoExecutionData {
         let ExecutionPayloadV3 { payload_inner, blob_gas_used, excess_blob_gas } = payload_inner;
         let withdrawals = payload_inner.withdrawals;
         let payload = payload_inner.payload_inner;
-        let tx_hash = ordered_trie_root_encoded(&payload.transactions);
-        let withdrawals_hash = Some(calculate_withdrawals_root(&withdrawals));
 
         Self {
             execution_payload: payload.into(),
             taiko_sidecar: TaikoExecutionDataSidecar {
-                tx_hash,
-                withdrawals_hash,
+                tx_hash: B256::ZERO,
+                withdrawals_hash: None,
                 header_difficulty: None,
                 taiko_block: Some(true),
                 block_access_list: Some(block_access_list),
@@ -44,6 +41,25 @@ impl TaikoExecutionData {
             },
         }
     }
+
+    /// Rebuilds the Engine payload of an Etna block, or returns `None` when the sidecar lacks one
+    /// of its fields. The `newPayloadV5` side parameters are dropped.
+    pub fn into_payload_v4(self) -> Option<ExecutionPayloadV4> {
+        let Self { execution_payload, taiko_sidecar } = self;
+        let osaka = taiko_sidecar.osaka?;
+        Some(ExecutionPayloadV4 {
+            payload_inner: ExecutionPayloadV3 {
+                payload_inner: ExecutionPayloadV2 {
+                    payload_inner: execution_payload.into(),
+                    withdrawals: osaka.withdrawals,
+                },
+                blob_gas_used: osaka.blob_gas_used,
+                excess_blob_gas: osaka.excess_blob_gas,
+            },
+            block_access_list: taiko_sidecar.block_access_list?,
+            slot_number: taiko_sidecar.slot_number?,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -51,12 +67,11 @@ mod tests {
     use crate::engine::types::TaikoExecutionData;
     use alloy_primitives::{Address, B256, Bloom, Bytes, U256};
     use alloy_rpc_types_engine::{
-        ExecutionPayload, ExecutionPayloadV1, ExecutionPayloadV2, ExecutionPayloadV3,
-        ExecutionPayloadV4,
+        ExecutionPayloadV1, ExecutionPayloadV2, ExecutionPayloadV3, ExecutionPayloadV4,
     };
 
     #[test]
-    fn normalization_preserves_all_amsterdam_inputs_and_derives_body_roots() {
+    fn normalization_preserves_all_amsterdam_inputs() {
         let payload = ExecutionPayloadV4 {
             payload_inner: ExecutionPayloadV3 {
                 payload_inner: ExecutionPayloadV2 {
@@ -107,14 +122,12 @@ mod tests {
         assert_eq!(osaka.execution_requests, requests);
         assert!(osaka.withdrawals.is_empty());
         assert_eq!(data.execution_payload.transactions, Some(Vec::new()));
-        assert_eq!(sidecar.tx_hash, alloy_consensus::EMPTY_ROOT_HASH);
-        assert_eq!(sidecar.withdrawals_hash, Some(alloy_consensus::EMPTY_ROOT_HASH));
 
         // The sidecar serializes the Amsterdam inputs, so a JSON round trip keeps them.
         let json = serde_json::to_value(&data).unwrap();
         assert_eq!(json["blockAccessList"], "0xc0");
         assert_eq!(json["slotNumber"], "0x9");
         assert_eq!(serde_json::from_value::<TaikoExecutionData>(json).unwrap(), data);
-        assert_eq!(data.into_payload(), ExecutionPayload::V4(payload));
+        assert_eq!(data.into_payload_v4(), Some(payload));
     }
 }

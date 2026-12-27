@@ -83,20 +83,12 @@ fn apply_devnet_etna_override(
     Ok(())
 }
 
-/// Prepares the chain spec for startup: applies the devnet overrides, then refuses a chain that
+/// Prepares the chain spec for startup: applies the devnet override, then refuses a chain that
 /// schedules Etna without a built-in `EtnaStaking` proxy address.
 fn prepare_chain_spec(
     chain: &mut Arc<TaikoChainSpec>,
-    devnet_unzen_timestamp: u64,
     devnet_etna_timestamp: Option<u64>,
 ) -> eyre::Result<()> {
-    if devnet_unzen_timestamp != 0 && devnet_etna_timestamp.is_some() {
-        eyre::bail!("--devnet-unzen-timestamp and --devnet-etna-timestamp cannot be combined");
-    }
-    if let Some(overridden_chain) = chain.clone_with_devnet_unzen_timestamp(devnet_unzen_timestamp)
-    {
-        *chain = Arc::new(overridden_chain);
-    }
     apply_devnet_etna_override(chain, devnet_etna_timestamp)?;
     validate_etna_staking_address(chain)?;
     Ok(())
@@ -157,11 +149,7 @@ impl TaikoNodeCommand {
             jit,
         };
 
-        prepare_chain_spec(
-            &mut node_config.chain,
-            ext.devnet_unzen_timestamp,
-            ext.devnet_etna_timestamp,
-        )?;
+        prepare_chain_spec(&mut node_config.chain, ext.devnet_etna_timestamp)?;
 
         let data_dir = node_config.datadir();
         let db_path = data_dir.db();
@@ -214,36 +202,23 @@ mod tests {
     #[test]
     fn startup_refuses_etna_without_a_staking_address() {
         let mut devnet = TAIKO_DEVNET.clone();
-        prepare_chain_spec(&mut devnet, 0, Some(0)).unwrap();
+        prepare_chain_spec(&mut devnet, Some(0)).unwrap();
         let mut custom = devnet_genesis_with_chain_id(167_100);
-        prepare_chain_spec(&mut custom, 0, Some(0)).unwrap();
+        prepare_chain_spec(&mut custom, Some(0)).unwrap();
         assert!(custom.is_etna_active(0));
         // The devnet override keeps the genesis chain id, so these ids still lack an address.
         for chain_id in [167_000, 167_013] {
             let mut relabelled = devnet_genesis_with_chain_id(chain_id);
-            let err = prepare_chain_spec(&mut relabelled, 0, Some(0)).unwrap_err();
+            let err = prepare_chain_spec(&mut relabelled, Some(0)).unwrap_err();
             assert_eq!(err.downcast_ref(), Some(&MissingEtnaStakingAddress { chain_id }));
         }
         let mut mainnet = TAIKO_MAINNET.clone();
-        prepare_chain_spec(&mut mainnet, 0, None).unwrap();
+        prepare_chain_spec(&mut mainnet, None).unwrap();
 
         let mut scheduled = TAIKO_MAINNET.as_ref().clone();
         scheduled.inner.hardforks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(0));
         let mut scheduled = Arc::new(scheduled);
-        let err = prepare_chain_spec(&mut scheduled, 0, None).unwrap_err();
+        let err = prepare_chain_spec(&mut scheduled, None).unwrap_err();
         assert!(err.to_string().contains("EtnaStaking"), "{err}");
-    }
-
-    #[test]
-    fn devnet_unzen_and_etna_overrides_cannot_be_combined() {
-        // Rejected before either override runs, so an alloc-only genesis cannot drop the Unzen one.
-        let mut devnet = TAIKO_DEVNET.clone();
-        assert!(prepare_chain_spec(&mut devnet, 42, Some(0)).is_err());
-        assert!(Arc::ptr_eq(&devnet, &TAIKO_DEVNET));
-        prepare_chain_spec(&mut devnet, 42, None).unwrap();
-        assert_eq!(
-            devnet.taiko_fork_activation(TaikoHardfork::Unzen),
-            ForkCondition::Timestamp(42)
-        );
     }
 }

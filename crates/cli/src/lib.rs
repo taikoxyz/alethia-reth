@@ -42,16 +42,6 @@ pub struct TaikoCliExtArgs {
     #[command(flatten)]
     pub proof_history: TaikoProofHistoryArgs,
 
-    /// Override the devnet Unzen hardfork activation timestamp (`0` keeps the embedded value).
-    #[arg(
-        long = "devnet-unzen-timestamp",
-        env = "ALETHIA_RETH_DEVNET_UNZEN_TIMESTAMP",
-        value_name = "TIMESTAMP",
-        default_value_t = 0u64,
-        help_heading = "Taiko"
-    )]
-    pub devnet_unzen_timestamp: u64,
-
     /// Activate Etna at this Unix timestamp on canonical devnet or a Genesis variant of it.
     ///
     /// All fields outside alloc and chain id must match canonical devnet. Zero activates Etna at
@@ -251,22 +241,6 @@ mod tests {
     struct TestCli {
         #[command(flatten)]
         ext: TaikoCliExtArgs,
-    }
-
-    #[test]
-    fn test_parse_devnet_unzen_timestamp() {
-        const ENV: &str = "ALETHIA_RETH_DEVNET_UNZEN_TIMESTAMP";
-        let parse = |args: &[&str]| {
-            TestCli::try_parse_from(args).expect("args should parse").ext.devnet_unzen_timestamp
-        };
-        unsafe { std::env::remove_var(ENV) };
-        assert_eq!(parse(&["alethia-reth"]), 0);
-        assert_eq!(parse(&["alethia-reth", "--devnet-unzen-timestamp", "42"]), 42);
-
-        unsafe { std::env::set_var(ENV, "42") };
-        let from_env = parse(&["alethia-reth"]);
-        unsafe { std::env::remove_var(ENV) };
-        assert_eq!(from_env, 42);
     }
 
     #[test]

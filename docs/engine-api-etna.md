@@ -200,5 +200,4 @@ canonical Taiko devnet or a custom genesis that differs from it only in `alloc` 
 `config.chainId`; on any other chain it fails startup. `0` activates Etna at genesis. A usable Etna
 devnet needs an `alloc` that predeploys EIP-2935, EIP-4788, an L2 `SignalService` with
 `usesBeaconRoots = true` and the chain's `EtnaStaking` proxy, and works only with `0`. Offline
-commands such as `stage run` and `re-execute` do not apply the override. `--devnet-unzen-timestamp`
-applies only to canonical devnet; a nonzero value next to `--devnet-etna-timestamp` fails startup.
+commands such as `stage run` and `re-execute` do not apply the override.

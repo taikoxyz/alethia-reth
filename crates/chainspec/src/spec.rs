@@ -7,15 +7,12 @@ use alloy_eips::eip7840::BlobParams;
 use alloy_genesis::Genesis;
 use alloy_hardforks::{EthereumHardfork, ForkCondition, ForkFilter, ForkId, Hardfork, Head};
 use alloy_primitives::{Address, B256, U256};
-use reth_chainspec::{
-    BaseFeeParams, ChainSpec, DepositContract, EthChainSpec, Hardforks, make_genesis_header,
-};
+use reth_chainspec::{BaseFeeParams, ChainSpec, DepositContract, EthChainSpec, Hardforks};
 use reth_ethereum_forks::EthereumHardforks;
 use reth_network_peers::NodeRecord;
-use reth_primitives_traits::SealedHeader;
 
 use crate::{
-    TAIKO_DEVNET, TAIKO_DEVNET_GENESIS_HASH,
+    TAIKO_DEVNET,
     hardfork::{TaikoHardfork, TaikoHardforks},
 };
 
@@ -168,46 +165,10 @@ impl TaikoChainSpec {
         alethia_reth_primitives::addresses::etna_staking_address(self.inner.chain.id())
     }
 
-    /// Returns a copy with Unzen activated at `timestamp`. `None` off the devnet, for zero (Unzen
-    /// is already active at genesis there), and when the spec schedules Etna, which the override
-    /// could move Unzen past.
-    pub fn clone_with_devnet_unzen_timestamp(&self, timestamp: u64) -> Option<Self> {
-        if timestamp == 0 ||
-            self.genesis_hash() != TAIKO_DEVNET_GENESIS_HASH ||
-            self.taiko_fork_activation(TaikoHardfork::Etna) != ForkCondition::Never
-        {
-            return None;
-        }
-
-        let mut cloned = self.clone();
-        let activation = ForkCondition::Timestamp(timestamp);
-        cloned.inner.hardforks.insert(TaikoHardfork::Unzen, activation);
-        for fork in [EthereumHardfork::Cancun, EthereumHardfork::Prague, EthereumHardfork::Osaka] {
-            cloned.inner.hardforks.insert(fork, activation);
-        }
-
-        // Pushing Osaka past genesis changes the genesis header schema (no blob/requests fields),
-        // so the cached `genesis_header` must be regenerated from the updated hardforks.
-        cloned.inner.genesis_header = SealedHeader::seal_slow(make_genesis_header(
-            &cloned.inner.genesis,
-            &cloned.inner.hardforks,
-        ));
-
-        Some(cloned)
-    }
-
     /// Returns a devnet spec activating Etna at `timestamp` (zero: at genesis), preserving custom
     /// allocations and chain id. Returns `None` unless every Genesis field outside `alloc` and
-    /// `config.chainId` matches canonical devnet, or when the spec activates Unzen other than
-    /// canonical devnet does.
+    /// `config.chainId` matches canonical devnet.
     pub fn clone_with_devnet_etna_timestamp(&self, timestamp: u64) -> Option<Self> {
-        let unzen = self.taiko_fork_activation(TaikoHardfork::Unzen);
-        if unzen != ForkCondition::Never &&
-            unzen != TAIKO_DEVNET.taiko_fork_activation(TaikoHardfork::Unzen)
-        {
-            return None;
-        }
-
         let genesis = self.genesis().clone();
         let mut comparable_genesis = genesis.clone();
         comparable_genesis.alloc = TAIKO_DEVNET.genesis().alloc.clone();
@@ -236,25 +197,6 @@ mod test {
     use crate::{TAIKO_DEVNET, TAIKO_MAINNET};
 
     #[test]
-    fn devnet_unzen_override_refuses_a_spec_from_the_etna_override() {
-        for etna in [0, 100] {
-            let spec = TAIKO_DEVNET.clone_with_devnet_etna_timestamp(etna).unwrap();
-            // The genesis hash alone would let the override through and move Unzen past Etna.
-            assert_eq!(spec.genesis_hash(), crate::TAIKO_DEVNET_GENESIS_HASH);
-            assert_eq!(spec.clone_with_devnet_unzen_timestamp(etna + 42), None, "Etna at {etna}");
-        }
-    }
-
-    #[test]
-    fn devnet_etna_override_refuses_a_spec_from_the_unzen_override() {
-        let spec = TAIKO_DEVNET.clone_with_devnet_unzen_timestamp(42).unwrap();
-        // Rebuilding canonical devnet's fork table would drop the delayed Unzen.
-        for etna in [0, 42, 100] {
-            assert_eq!(spec.clone_with_devnet_etna_timestamp(etna), None, "Etna at {etna}");
-        }
-    }
-
-    #[test]
     fn test_chain_spec_is_optimism() {
         let spec = TaikoChainSpec::default();
 
@@ -272,55 +214,6 @@ mod test {
     #[test]
     fn test_devnet_unzen_exposes_osaka_blob_params() {
         assert_eq!(TAIKO_DEVNET.blob_params_at_timestamp(0), Some(BlobParams::osaka()));
-    }
-
-    #[test]
-    fn test_clone_with_devnet_unzen_timestamp() {
-        let devnet_spec = (*TAIKO_DEVNET).clone();
-        let overridden = devnet_spec
-            .as_ref()
-            .clone_with_devnet_unzen_timestamp(42)
-            .expect("devnet override should succeed");
-        assert_eq!(
-            overridden.taiko_fork_activation(TaikoHardfork::Unzen),
-            ForkCondition::Timestamp(42)
-        );
-        assert_eq!(
-            overridden.ethereum_fork_activation(EthereumHardfork::Cancun),
-            ForkCondition::Timestamp(42)
-        );
-        assert_eq!(
-            overridden.ethereum_fork_activation(EthereumHardfork::Prague),
-            ForkCondition::Timestamp(42)
-        );
-        assert_eq!(
-            overridden.ethereum_fork_activation(EthereumHardfork::Osaka),
-            ForkCondition::Timestamp(42)
-        );
-        // The genesis header is a Shanghai one: no blob or requests fields.
-        assert_eq!(
-            overridden.genesis_hash(),
-            alloy_primitives::b256!(
-                "c417ef878f13238b8c19696b2ef043149b423f8450cab1e0dd3ca845ee16688d"
-            )
-        );
-        assert_eq!(
-            overridden.genesis_header().withdrawals_root,
-            Some(alloy_consensus::EMPTY_ROOT_HASH)
-        );
-        assert_eq!(overridden.genesis_header().blob_gas_used, None);
-        assert_eq!(overridden.genesis_header().requests_hash, None);
-
-        assert!(
-            devnet_spec.as_ref().clone_with_devnet_unzen_timestamp(0).is_none(),
-            "zero timestamp should skip the override"
-        );
-
-        let mainnet_spec = (*TAIKO_MAINNET).clone();
-        assert!(
-            mainnet_spec.as_ref().clone_with_devnet_unzen_timestamp(1).is_none(),
-            "non-devnet overrides should be ignored"
-        );
     }
 
     #[test]

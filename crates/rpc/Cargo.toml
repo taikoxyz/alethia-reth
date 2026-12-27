@@ -10,7 +10,7 @@ path = "src/lib.rs"
 
 [features]
 default = []
-client = []
+client = ["dep:jsonrpsee-client-core", "dep:jsonrpsee-client-macros"]
 serde = []
 
 [dependencies]
@@ -31,10 +31,12 @@ alloy-rpc-types-debug = { workspace = true }
 alloy-rpc-types-engine = { workspace = true }
 alloy-rpc-types-eth = { workspace = true }
 alloy-serde = { workspace = true }
-async-trait = { workspace = true }
 base64 = { workspace = true }
+evm2 = { workspace = true }
 eyre = { workspace = true }
-jsonrpsee = { workspace = true, features = ["macros", "server", "client"] }
+jsonrpsee = { workspace = true, features = ["macros", "server"] }
+jsonrpsee-client-core = { workspace = true, optional = true }
+jsonrpsee-client-macros = { workspace = true, optional = true }
 jsonrpsee-core = { workspace = true }
 jsonrpsee-types = { workspace = true }
 op-alloy-flz = { workspace = true }
@@ -55,7 +57,6 @@ reth-optimism-trie = { workspace = true }
 reth-payload-primitives = { workspace = true }
 reth-primitives-traits = { workspace = true }
 reth-provider = { workspace = true }
-reth-revm = { workspace = true }
 reth-rpc = { workspace = true }
 reth-rpc-builder = { workspace = true }
 reth-rpc-convert = { workspace = true }

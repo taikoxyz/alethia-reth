@@ -10,31 +10,33 @@ path = "src/lib.rs"
 
 [features]
 default = ["net"]
-prover = ["dep:alethia-reth-primitives", "dep:reth-storage-api", "dep:reth-trie-common"]
+prover = ["dep:reth-storage-api", "dep:reth-trie-common"]
 test-utils = ["dep:reth-storage-api", "dep:reth-trie-common"]
 net = [
     "std",
-    "dep:alethia-reth-primitives",
-    "alethia-reth-primitives?/net",
+    "alethia-reth-primitives/net",
+    "dep:flate2",
+    "dep:op-alloy-flz",
     "dep:reth-payload-primitives",
     "dep:reth-rpc-eth-api",
     "dep:reth-transaction-pool",
 ]
-serde = ["dep:alethia-reth-primitives", "alethia-reth-primitives?/serde"]
+serde = ["alethia-reth-primitives/serde"]
+# Downstream builds without defaults must enable reth-std if another dependency enables
+# reth-evm/std, which adds required methods to ConfigureEvm.
+reth-std = ["reth-evm/std", "reth-evm-ethereum/std"]
 std = [
+    "reth-std",
     "alethia-reth-chainspec/std",
     "alethia-reth-evm/std",
-    "alethia-reth-primitives?/std",
+    "alethia-reth-primitives/std",
     "reth-chainspec/std",
     "reth-ethereum-forks/std",
     "reth-ethereum-primitives/std",
-    "reth-evm/std",
-    "reth-evm-ethereum/std",
     "reth-execution-types/std",
     "reth-payload-primitives?/std",
     "reth-primitives-traits/std",
-    "reth-revm/std",
-    "reth-rpc-eth-api?/client",
+    "evm2/std",
     "reth-storage-api?/std",
     "reth-storage-errors/std",
     "reth-trie-common?/std",
@@ -43,16 +45,16 @@ std = [
 [dependencies]
 alethia-reth-chainspec = { path = "../chainspec", default-features = false }
 alethia-reth-evm = { path = "../evm", default-features = false }
-alethia-reth-primitives = { path = "../primitives", default-features = false, optional = true }
+alethia-reth-primitives = { path = "../primitives", default-features = false }
 alloy-consensus = { workspace = true }
 alloy-eips = { workspace = true }
-alloy-evm = { workspace = true }
 alloy-hardforks = { workspace = true }
 alloy-primitives = { workspace = true }
 alloy-rlp = { workspace = true }
 alloy-rpc-types-eth = { workspace = true }
-flate2 = { workspace = true }
-op-alloy-flz = { workspace = true }
+evm2 = { workspace = true, default-features = false }
+flate2 = { workspace = true, optional = true }
+op-alloy-flz = { workspace = true, optional = true }
 reth-chainspec = { workspace = true, default-features = false }
 reth-ethereum-forks = { workspace = true, default-features = false }
 reth-ethereum-primitives = { workspace = true, default-features = false }
@@ -61,16 +63,16 @@ reth-evm-ethereum = { workspace = true, default-features = false }
 reth-execution-types = { workspace = true, default-features = false }
 reth-payload-primitives = { workspace = true, default-features = false, optional = true }
 reth-primitives-traits = { workspace = true }
-reth-revm = { workspace = true, default-features = false }
 reth-rpc-eth-api = { workspace = true, optional = true }
 reth-storage-api = { workspace = true, default-features = false, optional = true }
 reth-storage-errors = { workspace = true, default-features = false }
 reth-transaction-pool = { workspace = true, optional = true }
 reth-trie-common = { workspace = true, default-features = false, optional = true }
-revm-database-interface = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# Pool tests enable reth's std-only trait methods even for a prover-only test build.
+alethia-reth-block = { path = ".", default-features = false, features = ["reth-std"] }
 reth-storage-api = { workspace = true }
 reth-transaction-pool = { workspace = true, features = ["test-utils"] }
 reth-trie-common = { workspace = true }

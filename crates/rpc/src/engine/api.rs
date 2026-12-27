@@ -8,11 +8,11 @@ use alethia_reth_primitives::{
 use alloy_hardforks::EthereumHardforks;
 use alloy_primitives::{B256, BlockNumber, Bytes, keccak256};
 use alloy_rpc_types_engine::{
-    ExecutionPayloadEnvelopeV2, ExecutionPayloadEnvelopeV6, ExecutionPayloadV4, ForkchoiceState,
-    ForkchoiceUpdated, PayloadId, PayloadStatus,
+    ExecutionPayloadEnvelopeV2, ExecutionPayloadEnvelopeV6, ExecutionPayloadV1, ExecutionPayloadV2,
+    ExecutionPayloadV3, ExecutionPayloadV4, ForkchoiceState, ForkchoiceUpdated, PayloadId,
+    PayloadStatus,
 };
-use async_trait::async_trait;
-use jsonrpsee::{RpcModule, proc_macros::rpc};
+use jsonrpsee::RpcModule;
 use jsonrpsee_core::RpcResult;
 use jsonrpsee_types::ErrorObjectOwned;
 use reth::{
@@ -58,60 +58,101 @@ pub fn taiko_engine_capabilities() -> EngineCapabilities {
     EngineCapabilities::new(TAIKO_ENGINE_CAPABILITIES.iter().copied())
 }
 
-/// Extension trait that gives access to Taiko engine API RPC methods.
-///
-/// Note:
-/// > The provider should use a JWT authentication layer.
-#[cfg_attr(not(feature = "client"), rpc(server, namespace = "engine"), server_bounds(Engine::PayloadAttributes: jsonrpsee::core::DeserializeOwned))]
-#[cfg_attr(feature = "client", rpc(server, client, namespace = "engine", client_bounds(Engine::PayloadAttributes: jsonrpsee::core::Serialize + Clone), server_bounds(Engine::PayloadAttributes: jsonrpsee::core::DeserializeOwned)))]
-pub trait TaikoEngineApi<Engine: EngineTypes> {
-    /// Submit a new execution payload and return validation status.
-    #[method(name = "newPayloadV2")]
-    async fn new_payload_v2(&self, payload: TaikoExecutionData) -> RpcResult<PayloadStatus>;
+/// Payload argument to `engine_newPayloadV5`. Deserialization ignores legacy Taiko
+/// sidecar properties supplied alongside the standard Etna fields.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EtnaPayload {
+    /// Header and transactions common to every payload version.
+    #[serde(flatten)]
+    base: ExecutionPayloadV1,
+    /// Withdrawals list, required even when empty.
+    withdrawals: Vec<alloy_rpc_types_eth::Withdrawal>,
+    /// Blob gas consumed, required to be zero for Taiko.
+    #[serde(with = "alloy_serde::quantity")]
+    blob_gas_used: u64,
+    /// Excess blob gas in this block's header, required to be zero for Taiko.
+    #[serde(with = "alloy_serde::quantity")]
+    excess_blob_gas: u64,
+    /// RLP bytes committed by the block access list hash.
+    block_access_list: Bytes,
+    /// The slot must equal the Etna block number.
+    #[serde(with = "alloy_serde::quantity")]
+    slot_number: u64,
+}
 
-    /// Update fork choice and optionally start payload building.
-    #[method(name = "forkchoiceUpdatedV2")]
-    async fn fork_choice_updated_v2(
-        &self,
-        fork_choice_state: ForkchoiceState,
-        payload_attributes: Option<Engine::PayloadAttributes>,
-    ) -> RpcResult<ForkchoiceUpdated>;
+impl From<EtnaPayload> for ExecutionPayloadV4 {
+    /// Preserve every consensus field for the same validation as direct imports.
+    fn from(payload: EtnaPayload) -> Self {
+        Self {
+            payload_inner: ExecutionPayloadV3 {
+                payload_inner: ExecutionPayloadV2 {
+                    payload_inner: payload.base,
+                    withdrawals: payload.withdrawals,
+                },
+                blob_gas_used: payload.blob_gas_used,
+                excess_blob_gas: payload.excess_blob_gas,
+            },
+            block_access_list: payload.block_access_list,
+            slot_number: payload.slot_number,
+        }
+    }
+}
 
-    /// Fetch a previously built payload by ID.
-    #[method(name = "getPayloadV2")]
-    async fn get_payload_v2(
-        &self,
-        payload_id: PayloadId,
-    ) -> RpcResult<Engine::ExecutionPayloadEnvelopeV2>;
+taiko_rpc! {
+    "engine", TaikoEngineApiClient,
+    bounds(Engine::PayloadAttributes: jsonrpsee::core::DeserializeOwned) (Engine::PayloadAttributes: jsonrpsee::core::Serialize + Clone);
+    client_payload(alloy_rpc_types_engine::ExecutionPayloadV4 as EtnaPayload);
+    /// Taiko Engine API methods for drivers using a JWT-authenticated endpoint.
+    pub trait TaikoEngineApi<Engine: EngineTypes> {
+        /// Submit a new execution payload and return validation status.
+        #[method(name = "newPayloadV2")]
+        async fn new_payload_v2(&self, payload: TaikoExecutionData) -> RpcResult<PayloadStatus>;
 
-    /// Submit a new Etna execution payload and return validation status.
-    #[method(name = "newPayloadV5")]
-    async fn new_payload_v5(
-        &self,
-        payload: ExecutionPayloadV4,
-        expected_blob_versioned_hashes: Vec<B256>,
-        parent_beacon_block_root: B256,
-        execution_requests: Vec<Bytes>,
-    ) -> RpcResult<PayloadStatus>;
+        /// Update fork choice and optionally start payload building.
+        #[method(name = "forkchoiceUpdatedV2")]
+        async fn fork_choice_updated_v2(
+            &self,
+            fork_choice_state: ForkchoiceState,
+            payload_attributes: Option<Engine::PayloadAttributes>,
+        ) -> RpcResult<ForkchoiceUpdated>;
 
-    /// Update fork choice and optionally start an Etna payload build.
-    #[method(name = "forkchoiceUpdatedV4")]
-    async fn fork_choice_updated_v4(
-        &self,
-        fork_choice_state: ForkchoiceState,
-        payload_attributes: Option<Engine::PayloadAttributes>,
-    ) -> RpcResult<ForkchoiceUpdated>;
+        /// Fetch a previously built payload by ID.
+        #[method(name = "getPayloadV2")]
+        async fn get_payload_v2(
+            &self,
+            payload_id: PayloadId,
+        ) -> RpcResult<Engine::ExecutionPayloadEnvelopeV2>;
 
-    /// Fetch a previously built Etna payload by ID.
-    #[method(name = "getPayloadV6")]
-    async fn get_payload_v6(
-        &self,
-        payload_id: PayloadId,
-    ) -> RpcResult<Engine::ExecutionPayloadEnvelopeV6>;
+        /// Submit a new Etna execution payload and return validation status.
+        #[method(name = "newPayloadV5")]
+        async fn new_payload_v5(
+            &self,
+            payload: EtnaPayload,
+            expected_blob_versioned_hashes: Vec<B256>,
+            parent_beacon_block_root: B256,
+            execution_requests: Vec<Bytes>,
+        ) -> RpcResult<PayloadStatus>;
 
-    /// Exchange the list of supported Engine API methods with the connected driver.
-    #[method(name = "exchangeCapabilities")]
-    async fn exchange_capabilities(&self, capabilities: Vec<String>) -> RpcResult<Vec<String>>;
+        /// Update fork choice and optionally start an Etna payload build.
+        #[method(name = "forkchoiceUpdatedV4")]
+        async fn fork_choice_updated_v4(
+            &self,
+            fork_choice_state: ForkchoiceState,
+            payload_attributes: Option<Engine::PayloadAttributes>,
+        ) -> RpcResult<ForkchoiceUpdated>;
+
+        /// Fetch a previously built Etna payload by ID.
+        #[method(name = "getPayloadV6")]
+        async fn get_payload_v6(
+            &self,
+            payload_id: PayloadId,
+        ) -> RpcResult<Engine::ExecutionPayloadEnvelopeV6>;
+
+        /// Exchange the list of supported Engine API methods with the connected driver.
+        #[method(name = "exchangeCapabilities")]
+        async fn exchange_capabilities(&self, capabilities: Vec<String>) -> RpcResult<Vec<String>>;
+    }
 }
 
 /// A concrete implementation of the `TaikoEngineApi` trait.
@@ -325,7 +366,6 @@ where
 }
 
 // This is the concrete ethereum engine API implementation.
-#[async_trait]
 impl<Provider, EngineT, Pool, Validator, ChainSpec> TaikoEngineApiServer<EngineT>
     for TaikoEngineApi<Provider, EngineT, Pool, Validator, ChainSpec>
 where
@@ -375,13 +415,13 @@ where
     /// Normalizes all four wire arguments before forwarding the internal data to Reth.
     async fn new_payload_v5(
         &self,
-        payload: ExecutionPayloadV4,
+        payload: EtnaPayload,
         expected_blob_versioned_hashes: Vec<B256>,
         parent_beacon_block_root: B256,
         execution_requests: Vec<Bytes>,
     ) -> RpcResult<PayloadStatus> {
         let data = TaikoExecutionData::from_new_payload_v5(
-            payload,
+            payload.into(),
             expected_blob_versioned_hashes,
             parent_beacon_block_root,
             execution_requests,
@@ -625,11 +665,8 @@ mod tests {
                 }
             }
         });
-        let blockchain = reth_provider::providers::BlockchainProvider::with_latest(
-            provider.clone(),
-            reth_primitives_traits::SealedHeader::seal_slow(Header::default()),
-        )
-        .unwrap();
+        let blockchain =
+            crate::eth::auth::tests::blockchain_with_latest(provider.clone(), Header::default());
         let inner = EngineApi::new(
             blockchain.clone(),
             api_spec.clone(),
@@ -663,7 +700,7 @@ mod tests {
             serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
                 .to_string();
         let (response, _) = module.raw_json_request(&request, 1).await.unwrap();
-        serde_json::from_str(response.get()).unwrap()
+        serde_json::from_str(&response).unwrap()
     }
 
     fn fcu_state(head: u8) -> ForkchoiceState {

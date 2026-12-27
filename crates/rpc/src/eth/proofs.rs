@@ -7,7 +7,6 @@ use alloy_eips::BlockId;
 use alloy_primitives::Address;
 use alloy_rpc_types_eth::EIP1186AccountProofResponse;
 use alloy_serde::JsonStorageKey;
-use async_trait::async_trait;
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 use reth_optimism_trie::{OpProofsStorage, OpProofsStore};
 use reth_rpc_eth_api::helpers::FullEthApi;
@@ -38,8 +37,7 @@ fn ensure_proof_key_count(key_count: usize) -> Result<(), EthApiError> {
 }
 
 /// RPC server trait for Taiko proof-history backed `eth_getProof`.
-#[cfg_attr(not(test), rpc(server, namespace = "eth"))]
-#[cfg_attr(test, rpc(server, client, namespace = "eth"))]
+#[rpc(server, namespace = "eth")]
 pub trait TaikoEthProofApi {
     /// Returns account and storage values with Merkle proofs at a block.
     #[method(name = "getProof")]
@@ -80,7 +78,6 @@ where
     }
 }
 
-#[async_trait]
 impl<Eth, Storage> TaikoEthProofApiServer for TaikoEthProofExt<Eth, Storage>
 where
     Eth: FullEthApi + Send + Sync + 'static,
@@ -119,9 +116,7 @@ where
             let state_provider = factory
                 .state_provider_at(canonical_state, block_number)
                 .map_err(EthApiError::from)?;
-            state_provider
-                .proof(Default::default(), address, &storage_keys)
-                .map_err(EthApiError::from)
+            state_provider.proof(address, &storage_keys).map_err(EthApiError::from)
         })
         .await;
         let proof = flatten_blocking_task(proof_task)?;

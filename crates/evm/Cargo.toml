@@ -14,20 +14,22 @@ serde = ["dep:serde"]
 # Test-only: zk gas trace export for the shared vector corpus (see `zk_gas::trace`).
 zk-gas-trace = []
 std = [
-    "alethia-reth-chainspec/std",
+    "dep:corosensei",
     "alethia-reth-primitives/std",
     "reth-evm/std",
-    "reth-revm/std",
+    "reth-evm-ethereum/std",
+    "evm2/std",
 ]
 
 [dependencies]
-alethia-reth-chainspec = { path = "../chainspec", default-features = false }
 alethia-reth-primitives = { path = "../primitives", default-features = false }
-alloy-evm = { workspace = true }
+alloy-consensus = { workspace = true }
 alloy-primitives = { workspace = true }
+corosensei = { workspace = true, optional = true }
+evm2 = { workspace = true, default-features = false }
+evm2-macros = { workspace = true }
 reth-evm = { workspace = true, default-features = false }
-reth-revm = { workspace = true, default-features = false }
-revm-database-interface = { workspace = true }
+reth-evm-ethereum = { workspace = true }
 serde = { workspace = true, optional = true }
 tracing = { workspace = true }
 

@@ -1,340 +1,211 @@
-//! Taiko EVM handler logic for fee distribution and anchor-aware validation.
-use alloy_primitives::{Address, U256};
-use reth_revm::{
-    Database, Inspector,
-    context::{
-        Block, Cfg, ContextTr, JournalTr, Transaction,
-        result::{HaltReason, InvalidTransaction},
-    },
-    context_interface::journaled_state::account::JournaledAccountTr,
-    handler::{
-        EthFrame, EvmTr, EvmTrError, FrameResult, FrameTr, Handler, PrecompileProvider,
-        instructions::InstructionProvider,
-        pre_execution::validate_account_nonce_and_code_with_components,
-    },
-    inspector::{InspectorEvmTr, InspectorHandler},
-    interpreter::{
-        Gas, InitialAndFloorGas, InterpreterResult, interpreter::EthInterpreter,
-        interpreter_action::FrameInit,
-    },
-    revm::primitives::hardfork::SpecId,
-    state::EvmState,
+//! Taiko transaction registration, anchor validation and fee settlement.
+use alloy_consensus::{Transaction, TxLegacy};
+use alloy_primitives::{Address, TxKind, U256};
+use evm2::{
+    Evm, EvmFeatures, TxResult,
+    env::TxEnvExt,
+    ethereum::{self, PreparedTx, TxEnvelope, eip1559, eip2930, eip4844, eip7702, legacy},
+    handler::{GasSettlement, TxHandlerHooks},
+    interpreter::GasTracker,
+    registry::{HandlerResult, TxRegistry, TxRequest, handler},
 };
-use tracing::debug;
 
-use crate::evm::TaikoEvmExtraExecutionCtx;
-
-/// Handler for Taiko EVM, it implements the `Handler` trait
-/// and provides methods to handle the execution of transactions and the
-/// reward for the beneficiary.
-#[derive(Default, Debug, Clone)]
-pub struct TaikoEvmHandler<CTX, ERROR, FRAME> {
-    /// Generic marker for handler type parameters.
-    _phantom: core::marker::PhantomData<(CTX, ERROR, FRAME)>,
-    // This field might will be `None` when during some execution simulation calls
-    // like `eth_call`.
-    /// Optional anchor-derived execution context for L2 block building paths.
-    extra_execution_ctx: Option<TaikoEvmExtraExecutionCtx>,
-}
-
-impl<CTX, ERROR, FRAME> TaikoEvmHandler<CTX, ERROR, FRAME> {
-    /// Creates a new instance of [`TaikoEvmHandler`] with the given extra context.
-    pub fn new(ctx: Option<TaikoEvmExtraExecutionCtx>) -> Self {
-        Self { _phantom: core::marker::PhantomData, extra_execution_ctx: ctx }
-    }
-}
-
-/// The implementation of Taiko network transaction execution.
-impl<EVM, ERROR, FRAME> Handler for TaikoEvmHandler<EVM, ERROR, FRAME>
-where
-    EVM: EvmTr<
-            Context: ContextTr<Journal: JournalTr<State = EvmState>>,
-            Precompiles: PrecompileProvider<EVM::Context, Output = InterpreterResult>,
-            Instructions: InstructionProvider<
-                Context = EVM::Context,
-                InterpreterTypes = EthInterpreter,
-            >,
-            Frame = FRAME,
-        >,
-    ERROR: EvmTrError<EVM>,
-    FRAME: FrameTr<FrameResult = FrameResult, FrameInit = FrameInit>,
-{
-    /// The EVM type containing Context, Instruction, and Precompiles implementations.
-    type Evm = EVM;
-    /// The error type returned by this handler.
-    type Error = ERROR;
-    /// The halt reason type included in the output
-    type HaltReason = HaltReason;
-
-    /// Transfers transaction fees to the block beneficiary's account, also transfers the base fee
-    /// income to the network treasury and then share the base fee income with the coinbase
-    /// based on the configuration.
-    fn reward_beneficiary(
-        &self,
-        _evm: &mut Self::Evm,
-        _exec_result: &mut FrameResult,
-    ) -> Result<(), Self::Error> {
-        reward_beneficiary(_evm.ctx(), _exec_result.gas_mut(), self.extra_execution_ctx.clone())
-            .map_err(From::from)
-    }
-
-    /// Returns unused gas to fee-paying callers, including any EIP-8037 reservoir.
-    #[inline]
-    fn reimburse_caller(
-        &self,
-        evm: &mut Self::Evm,
-        exec_result: &mut <<Self::Evm as EvmTr>::Frame as FrameTr>::FrameResult,
-    ) -> Result<(), Self::Error> {
-        reimburse_caller(evm.ctx(), exec_result.gas(), U256::ZERO, self.extra_execution_ctx.clone())
-            .map_err(From::from)
-    }
-
-    /// Prepares the EVM state for execution.
-    ///
-    /// Loads the beneficiary account (EIP-3651: Warm COINBASE) and all accounts/storage from the
-    /// access list (EIP-2929).
-    ///
-    /// Deducts the maximum possible fee from the caller's balance.
-    ///
-    /// For EIP-7702 transactions, applies the authorization list and delegates successful
-    /// authorizations. Returns the gas refund amount from EIP-7702. Authorizations are applied
-    /// before execution begins. NOTE: for Anchor transaction, the balance check is disabled, so
-    /// the caller's balance is not deducted.
-    fn validate_against_state_and_deduct_caller(
-        &self,
-        evm: &mut Self::Evm,
-        _init_and_floor_gas: &mut InitialAndFloorGas,
-    ) -> Result<(), Self::Error> {
-        validate_against_state_and_deduct_caller(evm.ctx(), self.extra_execution_ctx.clone())
-    }
-}
-
-/// Trait that extends [`Handler`] with inspection functionality, here we just use the default
-/// implementation.
-impl<EVM, ERROR> InspectorHandler for TaikoEvmHandler<EVM, ERROR, EthFrame<EthInterpreter>>
-where
-    EVM: InspectorEvmTr<
-            Inspector: Inspector<<<Self as Handler>::Evm as EvmTr>::Context, EthInterpreter>,
-            Context: ContextTr<Journal: JournalTr<State = EvmState>>,
-            Precompiles: PrecompileProvider<EVM::Context, Output = InterpreterResult>,
-            Instructions: InstructionProvider<
-                Context = EVM::Context,
-                InterpreterTypes = EthInterpreter,
-            >,
-            Frame = EthFrame<EthInterpreter>,
-        >,
-    ERROR: EvmTrError<EVM>,
-{
-    type IT = EthInterpreter;
-}
-
-/// Transfers transaction fees to the block beneficiary's account, also transfers the base fee
-/// income to the network treasury and then share the base fee income with the coinbase based on the
-/// configuration.
-/// NOTE: if the current transaction is an Anchor transaction, we do not reward the beneficiary.
-#[inline]
-fn reward_beneficiary<CTX: ContextTr>(
-    context: &mut CTX,
-    gas: &mut Gas,
-    extra_execution_ctx: Option<TaikoEvmExtraExecutionCtx>,
-) -> Result<(), <CTX::Db as Database>::Error> {
-    let block_number = context.block().number();
-    let beneficiary = context.block().beneficiary();
-    let basefee = context.block().basefee() as u128;
-    let effective_gas_price = context.tx().effective_gas_price(basefee);
-    let coinbase_gas_price = effective_gas_price.saturating_sub(basefee);
-    // Get the caller address and nonce from the transaction, to check if it is an anchor
-    // transaction.
-    let tx_caller: Address = context.tx().caller();
-    let tx_nonce = context.tx().nonce();
-    // The EIP-8037 reservoir is unused gas. Exclude it from both tip and base fee.
-    let charged_gas = u128::from(gas.used().saturating_sub(gas.reservoir()));
-    context
-        .journal_mut()
-        .balance_incr(beneficiary, U256::from(coinbase_gas_price * charged_gas))?;
-
-    // If the extra execution context is provided, which means we are building an L2 block,
-    // we share the base fee income with the coinbase and treasury.
-    if let Some(ctx) = extra_execution_ctx {
-        debug!(
-            target: "taiko_evm", "Rewarding beneficiary, sender account: {:?} nonce: {:?} at block: {:?}",
-            tx_caller, tx_nonce, block_number
-        );
-
-        // If the transaction is not an anchor transaction, we share the base fee income with the
-        // coinbase and treasury. Sharing requires the authoritative context installed by the
-        // anchor system call: a context derived for replay-style execution carries no
-        // basefee-share percentage (it comes from block extra data), so redistribution stays
-        // disabled there, matching pre-existing replay behavior. At Etna the EVM factory installs
-        // the authoritative context instead.
-        if !ctx.matches_legacy_anchor(
-            tx_caller,
-            tx_nonce,
-            context.tx().kind().to().copied(),
-            get_treasury_address(context.cfg().chain_id()),
-        ) {
-            if ctx.has_authoritative_fee_context() {
-                let total_fee = U256::from(basefee.saturating_mul(charged_gas));
-
-                // Share the base fee income with the coinbase and treasury.
-                let fee_coinbase = total_fee.saturating_mul(U256::from(ctx.base_fee_share_pctg())) /
-                    U256::from(100u64);
-                let fee_treasury = total_fee.saturating_sub(fee_coinbase);
-
-                context.journal_mut().balance_incr(beneficiary, fee_coinbase)?;
-
-                // A zero credit would add the treasury to Etna's block access list.
-                let spec: SpecId = context.cfg().spec().into();
-                if !fee_treasury.is_zero() || spec < SpecId::AMSTERDAM {
-                    let treasury = get_treasury_address(context.cfg().chain_id());
-                    context.journal_mut().balance_incr(treasury, fee_treasury)?;
-                }
-
-                debug!(
-                    target: "taiko_evm",
-                    "Share basefee with coinbase: {} and treasury: {}, share percentage: {} at block: {:?}",
-                    fee_coinbase, fee_treasury, ctx.base_fee_share_pctg(), block_number
-                );
-            }
-        } else {
-            // If the transaction is an anchor transaction, we do not share the base fee income.
-            debug!(
-                target: "taiko_evm", "Anchor transaction detected, no rewrad, sender account: {:?} nonce: {:?} at block: {:?}",
-                tx_caller, tx_nonce, block_number
-            );
-        }
-    }
-
-    Ok(())
-}
-
-/// Prepares the EVM state for execution.
-/// NOTE: for Anchor transaction, the balance check is disabled, so the caller's balance is not
-/// deducted.
-#[inline]
-pub fn validate_against_state_and_deduct_caller<
-    CTX: ContextTr,
-    ERROR: From<InvalidTransaction> + From<<CTX::Db as Database>::Error>,
->(
-    context: &mut CTX,
-    extra_execution_ctx: Option<TaikoEvmExtraExecutionCtx>,
-) -> Result<(), ERROR> {
-    let (block, tx, cfg, journal, _, _) = context.all_mut();
-
-    // If the extra execution context is provided, which means we are building an L2 block,
-    // we skip the balance check for the anchor transaction.
-    debug!(target: "taiko_evm", "Validating state, sender account: {:?} nonce: {:?} at block: {:?}", tx.caller(), tx.nonce(), block.number());
-
-    let is_anchor_transaction = extra_execution_ctx.as_ref().is_some_and(|ctx| {
-        ctx.matches_legacy_anchor(
-            tx.caller(),
-            tx.nonce(),
-            tx.kind().to().copied(),
-            get_treasury_address(cfg.chain_id()),
-        )
-    });
-
-    // Load caller's account.
-    let mut caller_account = journal.load_account_with_code_mut(tx.caller())?.data;
-
-    validate_account_nonce_and_code_with_components(&caller_account.account().info, tx, cfg)?;
-
-    // If the transaction is an anchor transaction, we disable the balance check.
-    if is_anchor_transaction {
-        debug!(target: "taiko_evm", "Anchor transaction detected, disabling balance check, sender account: {:?} nonce: {:?} at block: {:?}", tx.caller(), tx.nonce(), block.number());
-    } else {
-        debug!(target: "taiko_evm", "Anchor transaction not detected, balance check enabled, sender account: {:?} nonce: {:?} at block: {:?}", tx.caller(), tx.nonce(), block.number());
-    }
-
-    // Bump the nonce for calls. Nonce for CREATE will be bumped in `make_create_frame`.
-    if tx.kind().is_call() {
-        caller_account.bump_nonce();
-    }
-
-    let max_balance_spending =
-        if is_anchor_transaction { U256::ZERO } else { tx.max_balance_spending()? };
-
-    // Check if account has enough balance for `gas_limit * max_fee`` and value transfer.
-    // Transfer will be done inside `*_inner` functions.
-    if max_balance_spending > *caller_account.balance() && !cfg.is_balance_check_disabled() {
-        return Err(InvalidTransaction::LackOfFundForMaxFee {
-            fee: Box::new(max_balance_spending),
-            balance: Box::new(*caller_account.balance()),
-        }
-        .into());
-    }
-
-    let effective_balance_spending = tx.effective_balance_spending(
-        block.basefee() as u128,
-        block.blob_gasprice().unwrap_or_default(),
-    )?;
-
-    // subtracting max balance spending with value that is going to be deducted later in the call.
-    let gas_balance_spending =
-        if is_anchor_transaction { U256::ZERO } else { effective_balance_spending - tx.value() };
-
-    let mut new_balance = caller_account.balance().saturating_sub(gas_balance_spending);
-
-    if cfg.is_balance_check_disabled() {
-        // Make sure the caller's balance is at least the value of the transaction.
-        new_balance = new_balance.max(tx.value());
-    }
-
-    caller_account.set_balance(new_balance);
-    Ok(())
-}
-
-/// Reimburses the caller for unused gas.
-/// NOTE: if the current transaction is an Anchor transaction, we do not reimburse the caller.
-#[inline]
-pub fn reimburse_caller<CTX: ContextTr>(
-    context: &mut CTX,
-    gas: &Gas,
-    additional_refund: U256,
-    extra_execution_ctx: Option<TaikoEvmExtraExecutionCtx>,
-) -> Result<(), <CTX::Db as Database>::Error> {
-    let basefee = context.block().basefee() as u128;
-    let caller = context.tx().caller();
-    let effective_gas_price = context.tx().effective_gas_price(basefee);
-    let chain_id = context.cfg().chain_id();
-    let (tx, _journal) = context.tx_journal_mut();
-
-    if let Some(ctx) = extra_execution_ctx &&
-        ctx.matches_legacy_anchor(
-            tx.caller(),
-            tx.nonce(),
-            tx.kind().to().copied(),
-            get_treasury_address(chain_id),
-        )
-    {
-        debug!(
-            target: "taiko_evm",
-            "Anchor transaction detected, no reimbursement, sender account: {:?} nonce: {:?}",
-            caller,
-            tx.nonce()
-        );
-        return Ok(());
-    }
-
-    debug!(
-        target: "taiko_evm",
-        "Reimbursing caller, sender account: {:?} nonce: {:?}, gas remaining: {}, gas refunded: {}, additional refund: {}",
-        caller,
-        tx.nonce(),
-        gas.remaining(),
-        gas.refunded(),
-        additional_refund
-    );
-
-    let reimbursable = gas.remaining() + gas.reservoir() + gas.refunded() as u64;
-    context.journal_mut().balance_incr(
-        caller,
-        U256::from(effective_gas_price.saturating_mul(u128::from(reimbursable))) +
-            additional_refund,
-    )?;
-
-    Ok(())
-}
-
-// Re-export from primitives so downstream consumers can use the lighter crate.
+use crate::{
+    alloy::TAIKO_GOLDEN_TOUCH_ADDRESS,
+    evm::{TaikoEvmExtraExecutionCtx, TaikoEvmTypes},
+    spec::TaikoSpecId,
+};
 pub use alethia_reth_primitives::addresses::get_treasury_address;
+
+/// Native host used by the typed transaction handlers.
+type Host<'a> = Evm<'a, TaikoEvmTypes>;
+
+/// Register only the transaction types enabled by the selected Ethereum ruleset.
+pub(crate) fn taiko_tx_registry(
+    spec: TaikoSpecId,
+) -> TxRegistry<TaikoEvmTypes, TxResult<TaikoEvmTypes>> {
+    let mut registry = TxRegistry::<TaikoEvmTypes, TxResult<TaikoEvmTypes>>::new();
+    registry.register(
+        0,
+        TxEnvelope::as_legacy,
+        handler(
+            |req: &mut TxRequest<'_, '_, TaikoEvmTypes, TxLegacy>| {
+                if core::mem::take(&mut req.host.ext_mut().unmetered_system_call) {
+                    return Ok(None);
+                }
+                prepare(req, legacy::prepare_with_hooks::<_, TaikoEvmHandler>).map(Some)
+            },
+            |req, prepared| match prepared {
+                Some(tx) => legacy::execute_prepared::<_, TaikoEvmHandler>(req, tx),
+                None => execute_unmetered_call(req),
+            },
+        ),
+    );
+    /// Give each typed Ethereum handler the same anchor preparation and settlement hooks.
+    macro_rules! register {
+        ($id:literal, $extract:ident, $module:ident) => {
+            registry.register(
+                $id,
+                TxEnvelope::$extract,
+                handler(
+                    |req| prepare(req, $module::prepare_with_hooks::<_, TaikoEvmHandler>),
+                    $module::execute_prepared::<_, TaikoEvmHandler>,
+                ),
+            );
+        };
+    }
+    register!(1, as_eip2930, eip2930);
+    register!(2, as_eip1559, eip1559);
+    if spec.is_enabled_in(TaikoSpecId::UNZEN) {
+        register!(3, as_eip4844, eip4844);
+        register!(4, as_eip7702, eip7702);
+    }
+    registry
+}
+
+/// Returns whether the snapshotted identity is eligible for fee exemption on this transaction.
+fn is_anchor(host: &Host<'_>, caller: Address, tx: &TxEnvelope) -> bool {
+    host.ext().context.as_ref().is_some_and(|ctx| {
+        ctx.matches_legacy_anchor(
+            caller,
+            tx.nonce(),
+            tx.to(),
+            get_treasury_address(host.version().chain_id),
+        )
+    })
+}
+
+/// Runs Ethereum transaction preparation with Taiko's anchor fee exemption.
+///
+/// Replay has no marker. Snapshot the golden-touch nonce once on the first matching call,
+/// without guessing the fee percentage recorded in the block's extra data.
+fn prepare<Tx>(
+    req: &mut TxRequest<'_, '_, TaikoEvmTypes, Tx>,
+    prepare_eth: impl FnOnce(&mut TxRequest<'_, '_, TaikoEvmTypes, Tx>) -> HandlerResult<PreparedTx>,
+) -> HandlerResult<PreparedTx> {
+    let caller = req.tx.signer();
+    let host = &mut *req.host;
+    if host.ext().reset_zk_gas_per_transact &&
+        let Some(meter) = host.ext_mut().meter.as_mut()
+    {
+        meter.reset_transaction();
+    }
+    if host.ext().derive_anchor_ctx &&
+        host.ext().context.is_none() &&
+        caller == Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS) &&
+        req.envelope.to() == Some(get_treasury_address(host.version().chain_id))
+    {
+        let nonce = host.read_account_info(&caller)?.map_or(0, |account| account.nonce);
+        tracing::debug!(target: "taiko_evm", %caller, nonce, "Derived replay anchor identity");
+        host.ext_mut().context = Some(TaikoEvmExtraExecutionCtx::derived(caller, nonce));
+    }
+    if !is_anchor(host, caller, req.envelope) {
+        return prepare_eth(req);
+    }
+
+    // evm2 checks the maximum fee plus value before the charge hook. The anchor bypasses
+    // that balance check only during preparation. Value transfers see the real balance.
+    let balance = {
+        let mut account = host.state_mut().account(&caller)?;
+        let balance = account.balance();
+        account.set_balance(U256::MAX);
+        balance
+    };
+    let prepared = prepare_eth(req);
+    req.host.state_mut().account(&caller)?.set_balance(balance);
+    prepared
+}
+
+/// Hook shared by all Ethereum envelope variants. Only legacy anchors avoid gas deductions.
+pub struct TaikoEvmHandler;
+
+impl TxHandlerHooks<TaikoEvmTypes> for TaikoEvmHandler {
+    /// Deduct the effective gas cost unless the sender matches the legacy anchor snapshot.
+    fn before_execution(
+        host: &mut Host<'_>,
+        tx: &TxEnvelope,
+        caller: Address,
+        upfront_fee: U256,
+    ) -> HandlerResult<()> {
+        if !is_anchor(host, caller, tx) {
+            ethereum::charge_upfront(host, caller, upfront_fee)?;
+        }
+        Ok(())
+    }
+
+    /// Reimburse unused gas and split the base fee on the final charged gas. evm2 excludes the
+    /// unused Amsterdam reservoir and accounts for the calldata floor in `tx_gas_used`.
+    fn settle_transaction(
+        host: &mut Host<'_>,
+        tx: &TxEnvelope,
+        gas: GasSettlement<TaikoEvmTypes>,
+    ) -> HandlerResult<TxResult<TaikoEvmTypes>> {
+        if is_anchor(host, gas.caller, tx) {
+            // An anchor was never debited and must not be reimbursed. The beneficiary still
+            // receives the effective tip, which is zero for the canonical anchor.
+            let tip = gas.gas_price.saturating_sub(host.block().basefee);
+            let result = ethereum::finalize_gas(host, gas)?;
+            if host.feature(EvmFeatures::FEE_CHARGE) {
+                let beneficiary = host.block().beneficiary;
+                host.state_mut()
+                    .account(&beneficiary)?
+                    .add_balance(tip * U256::from(result.tx_gas_used()));
+            }
+            return Ok(result);
+        }
+
+        let result = ethereum::default_settle_gas(host, gas)?;
+        if host.feature(EvmFeatures::FEE_CHARGE) &&
+            let Some(context) = &host.ext().context &&
+            context.has_authoritative_fee_context()
+        {
+            let fee = host.block().basefee * U256::from(result.tx_gas_used());
+            let share =
+                fee.saturating_mul(U256::from(context.base_fee_share_pctg())) / U256::from(100);
+            let remainder = fee.saturating_sub(share);
+            tracing::debug!(target: "taiko_evm", block = %host.block().number, coinbase = %share, treasury = %remainder, "Sharing base fee");
+            let beneficiary = host.block().beneficiary;
+            host.state_mut().account(&beneficiary)?.add_balance(share);
+            // A zero credit would introduce an extra read into Etna's block access list.
+            if !remainder.is_zero() || !host.config_spec_id().is_enabled_in(TaikoSpecId::ETNA) {
+                let treasury = get_treasury_address(host.version().chain_id);
+                host.state_mut().account(&treasury)?.add_balance(remainder);
+            }
+        }
+        Ok(result)
+    }
+}
+
+/// Executes the Etna block-start message inside evm2's transaction lifecycle so that finalization
+/// and rollback include all reads. Taiko supplies exactly the requested execution gas and no
+/// additional state-gas reservoir. Ethereum's ordinary system call adds a reservoir on Amsterdam.
+fn execute_unmetered_call(
+    req: TxRequest<'_, '_, TaikoEvmTypes, TxLegacy>,
+) -> HandlerResult<TxResult<TaikoEvmTypes>> {
+    let host = req.host;
+    let caller = req.tx.signer();
+    let tx = req.tx.inner();
+    debug_assert!(matches!(tx.to, TxKind::Call(_)));
+    ethereum::warm_base_accounts(host, tx.to);
+    host.state_mut().prewarm(&caller);
+    *host.tx_env_mut() = TxEnvExt {
+        origin: caller,
+        chain_id: U256::from(host.version().chain_id),
+        ..Default::default()
+    };
+    let mut gas = GasTracker::new_with_execution_gas_and_reservoir(tx.gas_limit, 0);
+    let frame =
+        ethereum::prepare_initial_frame(host, caller, 0, tx.to, &tx.input, U256::ZERO, &mut gas)?;
+    let result = ethereum::execute_initial_frame(host, frame, &mut gas, tx.gas_limit, 0)?;
+    ethereum::finalize_gas(
+        host,
+        GasSettlement {
+            caller,
+            gas_price: U256::ZERO,
+            gas_limit: tx.gas_limit,
+            floor_gas: 0,
+            initial_state_gas: 0,
+            result,
+        },
+    )
+}

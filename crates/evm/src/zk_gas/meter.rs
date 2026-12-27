@@ -19,8 +19,9 @@ pub struct ZkGasMeter<'a> {
     schedule: &'a ZkGasSchedule,
     /// Finalized zk gas accumulated from fully committed transactions.
     block_zk_gas_used: u64,
-    /// In-flight zk gas accumulated for the currently executing transaction.
-    tx_zk_gas_used: u64,
+    /// Block budget at transaction start, less any subsequent reservations. Always at
+    /// least the remaining budget, so their difference gives the in-flight charge.
+    tx_budget: u64,
     /// Remaining block zk gas budget after finalized and in-flight transaction charges.
     remaining_zk_gas: u64,
     /// Test-only receiver of every zk gas event; see [`super::trace`].
@@ -34,7 +35,7 @@ impl<'a> ZkGasMeter<'a> {
         Self {
             schedule,
             block_zk_gas_used: 0,
-            tx_zk_gas_used: 0,
+            tx_budget: schedule.block_limit,
             remaining_zk_gas: schedule.block_limit,
             #[cfg(any(test, feature = "zk-gas-trace"))]
             trace: None,
@@ -53,22 +54,20 @@ impl<'a> ZkGasMeter<'a> {
         block_zk_gas_used: u64,
         tx_zk_gas_used: u64,
     ) -> Self {
+        let remaining_zk_gas =
+            schedule.block_limit.saturating_sub(block_zk_gas_used).saturating_sub(tx_zk_gas_used);
         Self {
             schedule,
             block_zk_gas_used,
-            tx_zk_gas_used,
-            remaining_zk_gas: schedule
-                .block_limit
-                .saturating_sub(block_zk_gas_used)
-                .saturating_sub(tx_zk_gas_used),
+            tx_budget: remaining_zk_gas + tx_zk_gas_used,
+            remaining_zk_gas,
             trace: None,
         }
     }
 
     /// Resets the in-flight zk gas for the current transaction.
     pub fn reset_transaction(&mut self) {
-        self.tx_zk_gas_used = 0;
-        self.remaining_zk_gas = self.schedule.block_limit.saturating_sub(self.block_zk_gas_used);
+        self.remaining_zk_gas = self.tx_budget;
         #[cfg(any(test, feature = "zk-gas-trace"))]
         self.trace_event(ZkGasTraceEvent::TxReset);
     }
@@ -77,15 +76,15 @@ impl<'a> ZkGasMeter<'a> {
     pub fn commit_transaction(&mut self) -> Result<(), ZkGasOutcome> {
         let next_block = self
             .block_zk_gas_used
-            .checked_add(self.tx_zk_gas_used)
+            .checked_add(self.tx_zk_gas_used())
             .ok_or(ZkGasOutcome::LimitExceeded)?;
         if next_block > self.schedule.block_limit {
             return Err(ZkGasOutcome::LimitExceeded);
         }
         #[cfg(any(test, feature = "zk-gas-trace"))]
-        self.trace_event(ZkGasTraceEvent::TxCommit { tx_zk: self.tx_zk_gas_used });
+        self.trace_event(ZkGasTraceEvent::TxCommit { tx_zk: self.tx_zk_gas_used() });
         self.block_zk_gas_used = next_block;
-        self.tx_zk_gas_used = 0;
+        self.tx_budget = self.remaining_zk_gas;
         Ok(())
     }
 
@@ -101,6 +100,7 @@ impl<'a> ZkGasMeter<'a> {
             return Err(ZkGasOutcome::LimitExceeded);
         }
         self.block_zk_gas_used = next_block;
+        self.tx_budget -= amount;
         self.remaining_zk_gas -= amount;
         Ok(())
     }
@@ -108,7 +108,7 @@ impl<'a> ZkGasMeter<'a> {
     /// Returns `true` when [`Self::commit_transaction`] would fail: committing the in-flight
     /// transaction zk gas would exceed the block budget or overflow `u64` arithmetic.
     pub const fn commit_would_exceed_block_limit(&self) -> bool {
-        match self.block_zk_gas_used.checked_add(self.tx_zk_gas_used) {
+        match self.block_zk_gas_used.checked_add(self.tx_zk_gas_used()) {
             Some(next_block) => next_block > self.schedule.block_limit,
             None => true,
         }
@@ -136,7 +136,33 @@ impl<'a> ZkGasMeter<'a> {
 
     /// Returns the in-flight zk gas accumulated for the current transaction.
     pub const fn tx_zk_gas_used(&self) -> u64 {
-        self.tx_zk_gas_used
+        self.tx_budget - self.remaining_zk_gas
+    }
+
+    /// Charge a measured step. When gas and the remaining budget fit in one guest word,
+    /// a product overflowing that word necessarily exceeds the budget.
+    #[inline(always)]
+    pub(super) fn charge_step(
+        &mut self,
+        opcode: u8,
+        before: u64,
+        after: u64,
+    ) -> Result<(), ZkGasOutcome> {
+        if cfg!(any(test, target_pointer_width = "32")) &&
+            let (Ok(before), Ok(after), Ok(left)) = (
+                u32::try_from(before),
+                u32::try_from(after),
+                u32::try_from(self.remaining_zk_gas),
+            )
+        {
+            let Some(raw) = before.checked_sub(after) else { return Ok(()) };
+            let multiplier = u32::from(self.schedule.opcode_multipliers[usize::from(opcode)]);
+            let charge = raw.checked_mul(multiplier).ok_or(ZkGasOutcome::LimitExceeded)?;
+            self.remaining_zk_gas =
+                u64::from(left.checked_sub(charge).ok_or(ZkGasOutcome::LimitExceeded)?);
+            return Ok(());
+        }
+        self.charge_opcode(opcode, before.saturating_sub(after))
     }
 
     /// Charges zk gas for a single opcode execution.
@@ -172,7 +198,7 @@ impl<'a> ZkGasMeter<'a> {
     /// commits. A schedule value of `0` makes this a no-op.
     pub fn charge_tx_intrinsic(&mut self) -> Result<(), ZkGasOutcome> {
         #[cfg(any(test, feature = "zk-gas-trace"))]
-        let zk_before = self.tx_zk_gas_used;
+        let zk_before = self.tx_zk_gas_used();
         let charge = self.charge_amount(self.schedule.tx_intrinsic_zk_gas);
         #[cfg(any(test, feature = "zk-gas-trace"))]
         {
@@ -186,12 +212,8 @@ impl<'a> ZkGasMeter<'a> {
     /// Applies a checked zk gas charge against the current transaction and block budget.
     #[inline(always)]
     fn charge_amount(&mut self, charge: u64) -> Result<(), ZkGasOutcome> {
-        if charge > self.remaining_zk_gas {
-            return Err(ZkGasOutcome::LimitExceeded);
-        }
-        self.tx_zk_gas_used =
-            self.tx_zk_gas_used.checked_add(charge).ok_or(ZkGasOutcome::LimitExceeded)?;
-        self.remaining_zk_gas -= charge;
+        self.remaining_zk_gas =
+            self.remaining_zk_gas.checked_sub(charge).ok_or(ZkGasOutcome::LimitExceeded)?;
         Ok(())
     }
 }
@@ -227,12 +249,12 @@ impl ZkGasMeter<'_> {
         attempted: u64,
     ) -> u64 {
         match charge {
-            Ok(()) => self.tx_zk_gas_used - zk_before,
+            Ok(()) => self.tx_zk_gas_used() - zk_before,
             Err(ZkGasOutcome::LimitExceeded) => attempted,
         }
     }
 
-    /// Reports an opcode step charged by [`Self::charge_opcode`] or, when `spawned`,
+    /// Reports an opcode step charged by [`Self::charge_step`] or, when `spawned`,
     /// [`Self::charge_spawn_opcode`]; `zk_before` is the in-flight total before the charge.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn trace_step(

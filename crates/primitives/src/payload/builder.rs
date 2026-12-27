@@ -557,6 +557,45 @@ mod test {
     }
 
     #[test]
+    fn tx_list_rejects_mismatched_typed_transaction_string_lengths() {
+        use alloy_consensus::{Signed, TxEip1559};
+        use alloy_primitives::Signature;
+
+        let tx: TransactionSigned = Signed::new_unhashed(
+            TxEip1559::default(),
+            Signature::new(U256::from(1), U256::from(2), false),
+        )
+        .into();
+        let frame_len = tx.length();
+        let valid = alloy_rlp::encode(vec![tx; 3]);
+        assert_eq!(decode_recovered_transactions(&valid).unwrap().len(), 3);
+
+        // Change only the middle typed transaction's short-string prefix. The outer
+        // list and both neighbors remain valid, but no partial list may survive.
+        let middle = valid.len() - 2 * frame_len;
+        let prefix = valid[middle];
+        assert!((0x81..0xb7).contains(&prefix));
+        for length in [prefix - 1, prefix + 1] {
+            let mut malformed = valid.clone();
+            malformed[middle] = length;
+            assert_eq!(
+                decode_recovered_transactions(&malformed).unwrap_err(),
+                alloy_rlp::Error::UnexpectedLength
+            );
+
+            let legacy = create_payload_attrs(1000, Some(malformed.clone().into()), 1);
+            let attrs = TaikoPayloadBuilderAttributes::try_new(B256::ZERO, legacy).unwrap();
+            assert_eq!(attrs.transactions.as_deref(), Some([].as_slice()));
+
+            let mut etna = etna_attrs();
+            etna.block_metadata.tx_list = Some(malformed.into());
+            let err = TaikoPayloadBuilderAttributes::try_new_for_fork(B256::ZERO, etna, true)
+                .expect_err("Etna must reject malformed transaction framing");
+            assert!(err.to_string().contains("txList"), "{err}");
+        }
+    }
+
+    #[test]
     fn test_decode_transactions() {
         let empty_decoded = decode_transactions(&Bytes::from_static(&hex!("0xc0")));
         assert_eq!(empty_decoded.unwrap().len(), 0);

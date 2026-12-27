@@ -76,7 +76,10 @@ where
     T: reth_node_api::FullNodeTypes<Types = TaikoNode>,
     CB: NodeComponentsBuilder<T>,
     AO: NodeAddOns<NodeAdapter<T, CB::Components>> + RethRpcAddOns<NodeAdapter<T, CB::Components>>,
-    AO::EthApi: FullEthApi<Primitives = EthPrimitives> + Send + Sync + 'static,
+    AO::EthApi: FullEthApi<Primitives = EthPrimitives, Evm = alethia_reth_block::config::TaikoEvmConfig>
+        + Send
+        + Sync
+        + 'static,
     T::Provider: BlockHashReader
         + BlockNumReader
         + BlockReader
@@ -148,7 +151,10 @@ pub fn install_proof_history_rpc<Node, EthApi>(
 ) -> eyre::Result<()>
 where
     Node: FullNodeComponents,
-    EthApi: FullEthApi<Primitives = EthPrimitives> + Send + Sync + 'static,
+    EthApi: FullEthApi<Primitives = EthPrimitives, Evm = alethia_reth_block::config::TaikoEvmConfig>
+        + Send
+        + Sync
+        + 'static,
     Node::Provider:
         HeaderProvider<Header = reth::primitives::Header> + Clone + Send + Sync + 'static,
 {

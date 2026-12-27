@@ -1,6 +1,6 @@
 mod support;
 use alethia_reth_primitives::payload::attributes::TaikoPayloadAttributes;
-use alloy_primitives::B256;
+use alloy_primitives::{B256, b256};
 use reth_chainspec::EthChainSpec;
 use support::*;
 
@@ -32,7 +32,6 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         use alethia_reth_primitives::engine::TaikoEngineTypes;
         use alloy_primitives::{Address, Bytes, U256};
         use alloy_rpc_types_engine::PayloadStatus;
-        use jsonrpsee::{core::client::ClientT, rpc_params};
         use reth_node_api::PayloadTypes;
         use reth_storage_api::{ReceiptProvider, StateProvider, StateProviderFactory};
         let spec = fixture_chain_spec();
@@ -57,6 +56,13 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
             with_txs(fixture_attributes(99), &[anchor]),
         )
         .await?;
+        // The pre-migration node at 284fcd72 produced these hashes for this signed fixture.
+        // Pin both sides of the fork independently of the local builder and validator.
+        assert_eq!(legacy.block.difficulty, U256::from(243_111));
+        assert_eq!(
+            legacy.block.hash(),
+            b256!("ab953cb6078c5727246f5ce74d60f6db3a203d09ddee9720551ab32860454e98")
+        );
         canonicalize(&ca, genesis, &legacy).await?;
         // B first sees `legacy` on the direct route: a rejected legacy Osaka sidecar must not
         // poison the honest hash while reth converts and executes concurrently.
@@ -65,10 +71,10 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         tampered.taiko_sidecar.osaka.as_mut().unwrap().parent_beacon_block_root =
             B256::with_last_byte(7);
         let rejected: PayloadStatus =
-            cb.request("reth_newPayload", rpc_params![tampered, false, false]).await?;
+            cb.request("reth_newPayload", serde_json::json!([tampered, false, false])).await?;
         assert!(rejected.status.is_invalid(), "{rejected:?}");
         let recovered: PayloadStatus =
-            cb.request("reth_newPayload", rpc_params![&data, false, false]).await?;
+            cb.request("reth_newPayload", serde_json::json!([&data, false, false])).await?;
         assert!(recovered.status.is_valid(), "honest hash was poisoned: {recovered:?}");
         canonicalize(&cb, genesis, &legacy).await?;
         let http = a.rpc_server_handle().http_client().unwrap();
@@ -85,9 +91,9 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         assert!(err.to_string().contains("intrinsic gas too low"), "{err}");
         // A pending Etna child of the seven-byte legacy parent has no L1 root: null, not an error.
         assert_eq!(
-            http.request::<serde_json::Value, _>(
+            http.request::<_, serde_json::Value>(
                 "eth_getBlockByNumber",
-                rpc_params!["pending", true]
+                serde_json::json!(["pending", true])
             )
             .await?,
             serde_json::Value::Null
@@ -115,9 +121,14 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         assert_eq!(activation.block.gas_used, 183_600);
         // Submit forged payloads to A before it sees the valid activation block.
         let v5 = |payload: serde_json::Value| {
-            ca.request::<PayloadStatus, _>(
+            ca.request::<_, PayloadStatus>(
                 "engine_newPayloadV5",
-                rpc_params![payload, Vec::<B256>::new(), activation.root, Vec::<Bytes>::new()],
+                serde_json::json!([
+                    payload,
+                    Vec::<B256>::new(),
+                    activation.root,
+                    Vec::<Bytes>::new()
+                ]),
             )
         };
         assert!(
@@ -180,15 +191,19 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         for client in [&ca, &cb] {
             canonicalize(client, genesis, &activation).await?;
         }
+        assert_eq!(
+            activation.block.hash(),
+            b256!("1dc8f99c67559aef916c937360646135d2570c4e12880117faaa04bc39db6afe")
+        );
         assert_execution_parity(&b, &activation).await?;
         // Replay tracing charges the index-0 golden-touch transaction ordinary fees.
         let traces: serde_json::Value = http
             .request(
                 "debug_traceBlockByHash",
-                rpc_params![
+                serde_json::json!([
                     activation.block.hash(),
                     serde_json::json!({"tracer":"prestateTracer", "tracerConfig":{"diffMode":true}})
-                ],
+                ]),
             )
             .await?;
         let receipts = a.provider.receipts_by_block(activation.block.hash().into())?.unwrap();
@@ -249,6 +264,18 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
             state
                 .storage(alloy_eips::eip4788::BEACON_ROOTS_ADDRESS, B256::from(U256::from(8292)))?,
             Some(U256::from(1))
+        );
+        assert_eq!(
+            forward.block.hash(),
+            b256!("83b8bad776e309247da145da4da4907facc389ea143ac9e6fce88ea85a0c5188")
+        );
+        let empty_witness = execution_witness(&b, forward.block.hash()).await?;
+        assert!(empty_witness.codes.iter().all(|code| !code.is_empty()));
+        assert!(
+            !empty_witness
+                .keys
+                .iter()
+                .any(|key| key.as_ref() == forward.block.beneficiary.as_slice())
         );
         assert_execution_parity(&b, &forward).await?;
         wait_for_pool_fork(&b, true).await?;
@@ -340,9 +367,9 @@ fn etna_access_list_item_bound_fails_pool_builds_and_given_list_imports() -> eyr
             .await
             .err()
             .expect("a pool build past the bound fails");
-        let error = error.downcast_ref::<jsonrpsee::core::ClientError>();
+        let error = error.downcast_ref::<alloy_transport::TransportError>();
         assert!(
-            matches!(error, Some(jsonrpsee::core::ClientError::Call(call)) if call.code() == -32603),
+            matches!(error, Some(alloy_transport::TransportError::ErrorResp(call)) if call.code == -32603),
             "{error:?}"
         );
         Ok(())
@@ -353,7 +380,6 @@ fn etna_access_list_item_bound_fails_pool_builds_and_given_list_imports() -> eyr
 fn devnet_etna_genesis_serves_preselection_and_pending_simulation() -> eyre::Result<()> {
     run_live_test(async {
         use alethia_reth_chainspec::{TAIKO_DEVNET, spec::TaikoDevnetConfigExt};
-        use jsonrpsee::{core::client::ClientT, rpc_params};
         use serde_json::{Value, json};
         let spec = std::sync::Arc::new(TAIKO_DEVNET.clone_with_devnet_etna_timestamp(0).unwrap());
         let node = launch_test_node(spec.clone()).await?;
@@ -364,30 +390,32 @@ fn devnet_etna_genesis_serves_preselection_and_pending_simulation() -> eyre::Res
         let lists: Value = client
             .request(
                 "taikoAuth_txPoolContent",
-                rpc_params![
+                serde_json::json!([
                     alloy_primitives::Address::with_last_byte(0x42),
                     1u64,
                     30_000_000u64,
                     120_000u64,
                     Option::<Vec<alloy_primitives::Address>>::None,
                     1u64
-                ],
+                ]),
             )
             .await?;
         assert!(lists.is_array(), "{lists}");
         let http = node.rpc_server_handle().http_client().unwrap();
         let tx = json!({"to": "0x0000000000000000000000000000000000000021"});
         assert_eq!(
-            http.request::<Value, _>("eth_call", rpc_params![&tx, "pending"]).await?,
+            http.request::<_, Value>("eth_call", serde_json::json!([&tx, "pending"])).await?,
             json!("0x")
         );
         assert_eq!(
-            http.request::<Value, _>("eth_estimateGas", rpc_params![&tx, "pending"]).await?,
+            http.request::<_, Value>("eth_estimateGas", serde_json::json!([&tx, "pending"]))
+                .await?,
             json!("0x3a98")
         );
         // No authoritative L1 root exists for a local pending block, so it stays null.
         assert_eq!(
-            http.request::<Value, _>("eth_getBlockByNumber", rpc_params!["pending", true]).await?,
+            http.request::<_, Value>("eth_getBlockByNumber", serde_json::json!(["pending", true]))
+                .await?,
             Value::Null
         );
         Ok(())
@@ -399,7 +427,6 @@ fn devnet_etna_genesis_serves_preselection_and_pending_simulation() -> eyre::Res
 #[test]
 fn simulated_blocks_inherit_the_beacon_root_from_etna_on() -> eyre::Result<()> {
     run_live_test(async {
-        use jsonrpsee::{core::client::ClientT, rpc_params};
         use serde_json::{Value, json};
         let spec = fixture_chain_spec();
         let node = launch_test_node(spec.clone()).await?;
@@ -410,7 +437,7 @@ fn simulated_blocks_inherit_the_beacon_root_from_etna_on() -> eyre::Result<()> {
         let root = B256::with_last_byte(0x2a);
         let calls = json!({"blockStateCalls": [{"blockOverrides": {"beaconRoot": root}}, {}]});
         let blocks: Vec<Value> =
-            http.request("eth_simulateV1", rpc_params![calls, "latest"]).await?;
+            http.request("eth_simulateV1", serde_json::json!([calls, "latest"])).await?;
         assert_eq!(blocks[0]["parentBeaconBlockRoot"], json!(root));
         assert_eq!(blocks[1]["parentBeaconBlockRoot"], json!(B256::ZERO));
 
@@ -420,7 +447,7 @@ fn simulated_blocks_inherit_the_beacon_root_from_etna_on() -> eyre::Result<()> {
         // The gap between the head and block 4 makes reth fill in blocks 2 and 3.
         let calls = json!({"blockStateCalls": [{"blockOverrides": {"number": "0x4"}}]});
         let blocks: Vec<Value> =
-            http.request("eth_simulateV1", rpc_params![calls, "latest"]).await?;
+            http.request("eth_simulateV1", serde_json::json!([calls, "latest"])).await?;
         assert_eq!(blocks.len(), 3);
         for block in blocks {
             assert_eq!(block["parentBeaconBlockRoot"], json!(head.root));
@@ -539,11 +566,284 @@ fn first_staking_block_attributes() -> TaikoPayloadAttributes {
 }
 
 #[test]
+fn unzen_traces_preserve_anchor_exemption_and_fee_sharing() -> eyre::Result<()> {
+    use alethia_reth_primitives::addresses::{TAIKO_GOLDEN_TOUCH_ADDRESS, get_treasury_address};
+    use alloy_primitives::{Address, Bytes, U256};
+    use serde_json::{Value, json};
+
+    run_live_test(async {
+        let golden = Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS);
+        let spec = fixture_chain_spec_with(|genesis| {
+            let account = genesis.alloc.get_mut(&golden).unwrap();
+            account.balance = U256::ZERO;
+            account.nonce = Some(7);
+        });
+        let genesis = spec.genesis_hash();
+        let treasury = get_treasury_address(spec.chain().id());
+        let node = launch_test_node(spec.clone()).await?;
+        let auth = node.auth_server_handle().http_client();
+        fcu(&auth, genesis, genesis, None).await?;
+        let anchor = signed_tx(
+            7,
+            true,
+            treasury,
+            Bytes::copy_from_slice(alethia_reth_consensus::validation::ANCHOR_V4_SELECTOR),
+        );
+        let user =
+            signed_tx_with_key(POOL_SENDER_KEY, 0, Address::with_last_byte(0x99), Bytes::new());
+        let mut attrs = with_txs(fixture_attributes(99), &[anchor, user]);
+        attrs.block_metadata.extra_data = Bytes::from_static(&[25, 0, 0, 0, 0, 0, 0]);
+        let built = build(&auth, spec.clone(), spec.genesis_header(), attrs).await?;
+        canonicalize(&auth, genesis, &built).await?;
+        let http = node.rpc_server_handle().http_client().unwrap();
+        let opts = json!({"tracer": "prestateTracer", "tracerConfig": {"diffMode": true}});
+        let traces: Vec<Value> =
+            http.request("debug_traceBlockByHash", json!([built.block.hash(), opts])).await?;
+        assert_eq!(traces.len(), 2);
+        assert_eq!(traces[0]["result"]["post"][format!("{golden:#x}")]["nonce"], 8);
+        let fee = u128::from(built.block.base_fee_per_gas.unwrap()) * 21_000;
+        assert_eq!(
+            traces[1]["result"]["post"][format!("{treasury:#x}")]["balance"],
+            json!(U256::from(fee * 75 / 100))
+        );
+        for (tx, trace) in built.block.body().transactions.iter().zip(traces) {
+            let single: Value =
+                http.request("debug_traceTransaction", json!([tx.tx_hash(), opts])).await?;
+            assert_eq!(single, trace["result"]);
+        }
+        Ok(())
+    })
+}
+
+async fn check_witnesses(
+    spec: std::sync::Arc<alethia_reth_chainspec::spec::TaikoChainSpec>,
+    timestamp: u64,
+    mut txs: Vec<reth_ethereum_primitives::TransactionSigned>,
+    check: impl Fn(&str, &alloy_rpc_types_debug::ExecutionWitness),
+) -> eyre::Result<()> {
+    use alethia_reth_chainspec::hardfork::TaikoHardforks;
+    use alethia_reth_primitives::addresses::get_treasury_address;
+    use alloy_primitives::Bytes;
+    use alloy_rpc_types_debug::ExecutionWitness;
+    use serde_json::json;
+
+    let genesis = spec.genesis_hash();
+    let node = launch_test_node(spec.clone()).await?;
+    let auth = node.auth_server_handle().http_client();
+    fcu(&auth, genesis, genesis, None).await?;
+    if !spec.is_etna_active(timestamp) {
+        txs.insert(
+            0,
+            signed_tx(
+                0,
+                true,
+                get_treasury_address(spec.chain().id()),
+                Bytes::copy_from_slice(alethia_reth_consensus::validation::ANCHOR_V4_SELECTOR),
+            ),
+        );
+    }
+    let attrs = with_txs(fixture_attributes(timestamp), &txs);
+    let built = build(&auth, spec.clone(), spec.genesis_header(), attrs).await?;
+    assert_eq!(built.block.body().transactions, txs);
+    canonicalize(&auth, genesis, &built).await?;
+    let hash = built.block.hash();
+    let http = node.rpc_server_handle().http_client().unwrap();
+    let legacy = execution_witness(&node, hash).await?;
+    let canonical: ExecutionWitness =
+        http.request("debug_executionWitnessByBlockHash", json!([hash, "canonical"])).await?;
+    let block = alloy_eips::BlockId::hash(hash);
+    let tx_list = built.attrs.block_metadata.tx_list.unwrap();
+    for (mode, witness) in [("legacy", legacy), ("canonical", canonical)] {
+        let replay: ExecutionWitness =
+            http.request("debug_executionWitnessForTxList", json!([block, tx_list, mode])).await?;
+        check(mode, &witness);
+        check(mode, &replay);
+    }
+    Ok(())
+}
+
+#[test]
+fn unzen_witness_tracks_delegations_and_same_block_storage_reads() -> eyre::Result<()> {
+    use alloy_genesis::GenesisAccount;
+    use alloy_primitives::{Address, Bytes, TxKind, U256};
+
+    let existing = Address::with_last_byte(0x77);
+    let delegate = Address::with_last_byte(0x88);
+    let marker = evm2::bytecode::Bytecode::new_eip7702(delegate).original_bytes();
+    let spec = fixture_chain_spec_with(|genesis| {
+        genesis.alloc.insert(
+            existing,
+            GenesisAccount { nonce: Some(1), code: Some(marker.clone()), ..Default::default() },
+        );
+        // BALANCE loads the existing authority without reading its delegation.
+        genesis.alloc.insert(
+            delegate,
+            GenesisAccount {
+                nonce: Some(1),
+                code: Some(Bytes::from_static(&[0x60, 0x77, 0x31, 0x00])),
+                ..Default::default()
+            },
+        );
+    });
+    // Deploy PUSH1 0x2a SLOAD STOP, then call it from a self-authorizing sender.
+    let create = sign_eip1559(
+        POOL_SENDER_KEY,
+        0,
+        7,
+        1_000_000,
+        0,
+        TxKind::Create,
+        Bytes::from_static(&[
+            0x63, 0x60, 0x2a, 0x54, 0x00, 0x5f, 0x52, 0x60, 0x04, 0x60, 0x1c, 0xf3,
+        ]),
+    );
+    let signer: alloy_signer_local::PrivateKeySigner = POOL_SENDER_KEY.parse()?;
+    // Reuse the sender's delegation across a nonce change, then load the identical
+    // marker from the existing authority. Only the last call needs its parent code.
+    let txs = [
+        create,
+        sign_delegation(&signer, 1, delegate, signer.address().create(0)),
+        signed_tx_with_key(POOL_SENDER_KEY, 3, signer.address(), Bytes::new()),
+        signed_tx_with_key(POOL_SENDER_KEY, 4, signer.address(), Bytes::new()),
+        signed_tx_with_key(POOL_SENDER_KEY, 5, existing, Bytes::new()),
+    ];
+    for (calls, parent_codes) in [(&txs[..4], 0), (&txs[..], 1)] {
+        run_live_test(check_witnesses(spec.clone(), 99, calls.to_vec(), |mode, w| {
+            let copies = |code: &[u8]| w.codes.iter().filter(|c| c.as_ref() == code).count();
+            let legacy = usize::from(mode == "legacy");
+            assert_eq!(copies(&marker), legacy + parent_codes, "{mode}");
+            assert_eq!(copies(&[0x60, 0x2a, 0x54, 0x00]), legacy + 1, "{mode}");
+            assert!(
+                w.keys.iter().any(|k| k.as_ref() == existing.as_slice()),
+                "{mode} missing authority"
+            );
+            assert!(
+                w.keys.iter().any(|k| k.as_ref() == U256::from(0x2a).to_be_bytes::<32>()),
+                "{mode} missing slot 0x2a"
+            );
+        }))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn unzen_witness_omits_replaced_and_cleared_delegations() -> eyre::Result<()> {
+    use alloy_primitives::Address;
+    use evm2::bytecode::Bytecode;
+
+    let signer = POOL_SENDER_KEY.parse()?;
+    let [replaced, cleared, kept] = [0x81, 0x82, 0x83].map(Address::with_last_byte);
+    let set =
+        |nonce, target| sign_delegation(&signer, nonce, target, Address::with_last_byte(0x99));
+    let txs = vec![set(0, replaced), set(2, cleared), set(4, Address::ZERO), set(6, kept)];
+    run_live_test(check_witnesses(fixture_chain_spec(), 99, txs, |mode, w| {
+        let has_marker = |target| w.codes.contains(&Bytecode::new_eip7702(target).original_bytes());
+        assert!(!has_marker(replaced), "{mode} retained a replaced delegation");
+        assert!(!has_marker(cleared), "{mode} retained a cleared delegation");
+        assert_eq!(has_marker(kept), mode == "legacy");
+    }))
+}
+
+#[test]
+fn shasta_witness_drops_slots_of_destroyed_same_block_contracts() -> eyre::Result<()> {
+    use alethia_reth_chainspec::hardfork::TaikoHardfork;
+    use alloy_hardforks::{EthereumHardfork, ForkCondition};
+    use alloy_primitives::{Bytes, TxKind, U256};
+
+    let mut spec = fixture_chain_spec();
+    let forks = &mut std::sync::Arc::make_mut(&mut spec).inner.hardforks;
+    forks.insert(TaikoHardfork::Unzen, ForkCondition::Timestamp(100));
+    for fork in [EthereumHardfork::Cancun, EthereumHardfork::Prague, EthereumHardfork::Osaka] {
+        forks.insert(fork, ForkCondition::Timestamp(100));
+    }
+    let signer: alloy_signer_local::PrivateKeySigner = POOL_SENDER_KEY.parse()?;
+    // Shasta still deletes a contract when a later transaction calls SELFDESTRUCT.
+    let create = sign_eip1559(
+        POOL_SENDER_KEY,
+        0,
+        7,
+        1_000_000,
+        0,
+        TxKind::Create,
+        Bytes::from_static(&[
+            0x64, 0x60, 0x2a, 0x54, 0x33, 0xff, // PUSH1 0x2a SLOAD CALLER SELFDESTRUCT
+            0x5f, 0x52, 0x60, 0x05, 0x60, 0x1b, 0xf3,
+        ]),
+    );
+    let call = signed_tx_with_key(POOL_SENDER_KEY, 1, signer.address().create(0), Bytes::new());
+    run_live_test(check_witnesses(spec, 99, vec![create, call], |mode, w| {
+        assert!(
+            w.codes.iter().any(|c| c.as_ref() == [0x60, 0x2a, 0x54, 0x33, 0xff]),
+            "{mode} missing runtime"
+        );
+        assert!(
+            !w.keys.iter().any(|k| k.as_ref() == U256::from(0x2a).to_be_bytes::<32>()),
+            "{mode} retained slot 0x2a"
+        );
+    }))
+}
+
+#[test]
+fn etna_witness_drops_destroyed_storage_even_when_a_balance_survives() -> eyre::Result<()> {
+    use alloy_genesis::GenesisAccount;
+    use alloy_primitives::{Address, Bytes, bytes};
+
+    let factory = Address::with_last_byte(0xbb);
+    let code = bytes!(
+        "365f5f375f365f5ff5" // CREATE2 with calldata as initcode and salt zero.
+        "3d602c015450"       // Read slot 44 + RETURNDATASIZE to distinguish a one-byte revert.
+        "34601457005b"       // Stop unless funded.
+        "5f5f5f5f5f855af150" // Call the child to selfdestruct.
+        "5f5f5f5f34855af1"   // Send it the transaction value after destruction.
+    );
+    let spec = fixture_chain_spec_with(|genesis| {
+        genesis.alloc.insert(
+            factory,
+            GenesisAccount { nonce: Some(1), code: Some(code), ..Default::default() },
+        );
+    });
+    let init = bytes!(
+        "4715600c57602a5460015ffd5b" // A funded address reads slot 42 and reverts one byte.
+        "6934600957602b5433ff5b"     // Runtime accepts funds. A zero-value call reads slot 43
+        "5f52600a6016f3"             // and selfdestructs to the caller.
+    );
+    let child = factory.create2_from_code(B256::ZERO, &init);
+    for destroy in [false, true] {
+        let create = sign_eip1559(
+            POOL_SENDER_KEY,
+            0,
+            7,
+            1_000_000,
+            u64::from(destroy),
+            factory,
+            init.clone(),
+        );
+        let next = if destroy {
+            // EIP-8246 keeps the wei sent after SELFDESTRUCT. Retry CREATE2 at that address.
+            signed_tx_with_key(POOL_SENDER_KEY, 1, factory, init.clone())
+        } else {
+            // EIP-6780 preserves the contract when SELFDESTRUCT runs in a later transaction.
+            signed_tx_with_key(POOL_SENDER_KEY, 1, child, Bytes::new())
+        };
+        run_live_test(check_witnesses(spec.clone(), 100, vec![create, next], |mode, w| {
+            let has_slot = |slot| w.keys.contains(&Bytes::from(B256::with_last_byte(slot)));
+            assert!(
+                w.keys.iter().any(|key| key.as_ref() == child.as_slice()),
+                "{mode} missing child"
+            );
+            assert_eq!(has_slot(45), destroy, "{mode} unexpected CREATE2 revert data");
+            assert!(!has_slot(42), "{mode} retained the reverted CREATE2 read");
+            assert_eq!(has_slot(43), !destroy, "{mode} wrong surviving storage");
+        }))?;
+    }
+    Ok(())
+}
+
+#[test]
 fn witness_pages_reconstruct_the_canonical_debug_witness() -> eyre::Result<()> {
     use alloy_primitives::{Bytes, keccak256};
     use alloy_rpc_types_debug::ExecutionWitness;
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use jsonrpsee::{core::client::ClientT, rpc_params};
 
     // Decode the public wire format independently of the server's encoder.
     #[derive(alloy_rlp::RlpDecodable)]
@@ -581,11 +881,14 @@ fn witness_pages_reconstruct_the_canonical_debug_witness() -> eyre::Result<()> {
         assert!(legacy.codes.contains(&runtime));
         let http = node.rpc_server_handle().http_client().unwrap();
         let mut expected: ExecutionWitness = http
-            .request("debug_executionWitnessByBlockHash", rpc_params![hash, "canonical"])
+            .request("debug_executionWitnessByBlockHash", serde_json::json!([hash, "canonical"]))
             .await?;
+        // Legacy exposes both the cached deployment and the bundle entry.
+        assert_eq!(legacy.codes.iter().filter(|code| **code == runtime).count(), 2);
+        assert!(expected.codes.contains(&runtime));
         assert_eq!(legacy.headers, expected.headers);
         let raw: String =
-            http.request("debug_executionWitnessManifestV1", rpc_params![hash]).await?;
+            http.request("debug_executionWitnessManifestV1", serde_json::json!([hash])).await?;
         let mut manifest: Manifest = alloy_rlp::decode_exact(STANDARD.decode(raw)?)?;
         assert_eq!((manifest.block, manifest.parent), (hash, genesis));
         assert_eq!(manifest.headers, expected.headers);
@@ -602,7 +905,10 @@ fn witness_pages_reconstruct_the_canonical_debug_witness() -> eyre::Result<()> {
         let mut codes = Vec::new();
         for hashes in manifest.hashes.chunks(2) {
             let page: String = http
-                .request("debug_executionWitnessCodesV1", rpc_params![manifest.block, hashes])
+                .request(
+                    "debug_executionWitnessCodesV1",
+                    serde_json::json!([manifest.block, hashes]),
+                )
                 .await?;
             let decoded: Vec<Bytes> = alloy_rlp::decode_exact(STANDARD.decode(page)?)?;
             assert_eq!(decoded.iter().map(keccak256).collect::<Vec<_>>(), hashes);
@@ -610,7 +916,10 @@ fn witness_pages_reconstruct_the_canonical_debug_witness() -> eyre::Result<()> {
         }
         assert_eq!(codes, expected.codes);
         let created: String = http
-            .request("debug_executionWitnessCodesV1", rpc_params![hash, [keccak256(&runtime)]])
+            .request(
+                "debug_executionWitnessCodesV1",
+                serde_json::json!([hash, [keccak256(&runtime)]]),
+            )
             .await?;
         assert_eq!(alloy_rlp::decode_exact::<Vec<Bytes>>(STANDARD.decode(created)?)?, [runtime]);
 
@@ -618,13 +927,15 @@ fn witness_pages_reconstruct_the_canonical_debug_witness() -> eyre::Result<()> {
         let missing = [manifest.hashes[0], B256::ZERO];
         let unknown = B256::repeat_byte(0xee);
         for (method, params, code) in [
-            ("debug_executionWitnessCodesV1", rpc_params![hash, missing], -32002),
-            ("debug_executionWitnessCodesV1", rpc_params![unknown, [B256::ZERO]], -32001),
-            ("debug_executionWitnessManifestV1", rpc_params![unknown], -32001),
+            ("debug_executionWitnessCodesV1", serde_json::json!([hash, missing]), -32002),
+            ("debug_executionWitnessCodesV1", serde_json::json!([unknown, [B256::ZERO]]), -32001),
+            ("debug_executionWitnessManifestV1", serde_json::json!([unknown]), -32001),
         ] {
-            let error = http.request::<String, _>(method, params).await.unwrap_err();
-            let jsonrpsee::core::client::Error::Call(error) = error else { panic!("{error}") };
-            assert_eq!(error.code(), code, "{method}: {error}");
+            let error = http.request::<_, String>(method, params).await.unwrap_err();
+            let alloy_transport::TransportError::ErrorResp(error) = error else {
+                panic!("{error}")
+            };
+            assert_eq!(error.code, code, "{method}: {error}");
         }
         Ok(())
     })
@@ -638,7 +949,6 @@ fn etna_block_start_call_takes_its_arguments_from_each_block() -> eyre::Result<(
     run_live_test(async {
         use alethia_reth_primitives::etna::ETNA_SYSTEM_CALLER;
         use alloy_primitives::{Address, Bloom, U256, address};
-        use jsonrpsee::{core::client::ClientT, rpc_params};
         use reth_storage_api::{AccountReader, ReceiptProvider, StateProviderFactory};
         let spec = fixture_chain_spec();
         let genesis = spec.genesis_hash();
@@ -650,14 +960,14 @@ fn etna_block_start_call_takes_its_arguments_from_each_block() -> eyre::Result<(
             fcu(client, genesis, genesis, None).await?;
         }
         let served: Option<Address> =
-            ca.request("taikoAuth_etnaStakingAddress", rpc_params![]).await?;
+            ca.request("taikoAuth_etnaStakingAddress", serde_json::json!([])).await?;
         assert_eq!(served, Some(address!("0x1670010000000000000000000000000000010003")));
         // A chain without a built-in address serves JSON null.
         let hoodi = launch_test_node(alethia_reth_chainspec::TAIKO_HOODI.clone()).await?;
         let served: serde_json::Value = hoodi
             .auth_server_handle()
             .http_client()
-            .request("taikoAuth_etnaStakingAddress", rpc_params![])
+            .request("taikoAuth_etnaStakingAddress", serde_json::json!([]))
             .await?;
         assert_eq!(served, serde_json::Value::Null);
 
@@ -687,7 +997,10 @@ fn etna_block_start_call_takes_its_arguments_from_each_block() -> eyre::Result<(
         let traces: serde_json::Value = http
             .request(
                 "debug_traceBlockByHash",
-                rpc_params![block1.block.hash(), serde_json::json!({"tracer":"callTracer"})],
+                serde_json::json!([
+                    block1.block.hash(),
+                    serde_json::json!({"tracer":"callTracer"})
+                ]),
             )
             .await?;
         assert_eq!(traces.as_array().map(Vec::len), Some(1), "{traces}");

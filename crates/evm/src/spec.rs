@@ -1,6 +1,6 @@
 //! Taiko hardfork spec identifiers for EVM feature gating.
 use core::str::FromStr;
-use reth_revm::revm::primitives::hardfork::{SpecId, UnknownHardfork};
+use evm2::{ParseSpecIdError, SpecId};
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -33,7 +33,7 @@ impl TaikoSpecId {
         }
     }
 
-    /// Return whether `self` is enabled when running under `other`.
+    /// Returns whether the current fork (`self`) is at least as recent as `other`.
     pub const fn is_enabled_in(self, other: TaikoSpecId) -> bool {
         other as u8 <= self as u8
     }
@@ -47,8 +47,10 @@ impl From<TaikoSpecId> for SpecId {
 }
 
 impl FromStr for TaikoSpecId {
-    type Err = UnknownHardfork;
+    /// Unrecognized fork name.
+    type Err = ParseSpecIdError;
 
+    /// Resolves the canonical, case-sensitive Taiko fork names.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             name::GENESIS => Ok(TaikoSpecId::GENESIS),
@@ -57,7 +59,7 @@ impl FromStr for TaikoSpecId {
             name::SHASTA => Ok(TaikoSpecId::SHASTA),
             name::UNZEN => Ok(TaikoSpecId::UNZEN),
             name::ETNA => Ok(TaikoSpecId::ETNA),
-            _ => Err(UnknownHardfork),
+            _ => Err(ParseSpecIdError),
         }
     }
 }
@@ -121,7 +123,7 @@ mod tests {
             // Test ETH spec compatibility
             for (eth_spec, expected) in eth_tests {
                 assert_eq!(
-                    taiko_spec.into_eth_spec().is_enabled_in(eth_spec),
+                    taiko_spec.into_eth_spec().enables(eth_spec),
                     expected,
                     "{:?} should {} be enabled in ETH {:?}",
                     taiko_spec,

@@ -1,38 +1,42 @@
 //! Taiko block executor integrating anchor pre-execution and tx filtering.
-use alloy_consensus::{Transaction, TransactionEnvelope, TxReceipt};
+use alethia_reth_chainspec::spec::TaikoChainSpec;
+use alethia_reth_evm::evm::{TaikoEvm, TaikoEvmTypes};
 #[cfg(feature = "prover")]
-use alloy_consensus::{Typed2718, transaction::Recovered};
-use alloy_eips::{Encodable2718, eip7685::Requests, eip7825::MAX_TX_GAS_LIMIT_OSAKA};
-#[cfg(feature = "prover")]
-use alloy_evm::block::BalIndexedDatabase;
-use alloy_evm::{
-    FromRecoveredTx, FromTxWithEncoded, RecoveredTx,
-    block::GasOutput,
-    eth::{EthTxResult, receipt_builder::ReceiptBuilder},
+use alloy_consensus::transaction::Recovered;
+use alloy_consensus::{Transaction, TxReceipt};
+use alloy_eips::{
+    Encodable2718,
+    eip2935::HISTORY_STORAGE_ADDRESS,
+    eip4788::{BEACON_ROOTS_ADDRESS, SYSTEM_ADDRESS},
+    eip7685::Requests,
+    eip7825::MAX_TX_GAS_LIMIT_OSAKA,
+    eip7928::{BlockAccessIndex, BlockAccessList},
 };
-use alloy_primitives::{Address, Bytes, Log, U256, Uint};
-use reth_chainspec::EthChainSpec;
-use reth_evm::{
-    Evm,
-    block::{
-        BlockExecutionError, BlockExecutor, BlockValidationError, CommitChanges, ExecutableTx,
-        InternalBlockExecutionError, StateDB, SystemCaller,
+use alloy_primitives::{Address, Bytes, U256, Uint, map::B256Set};
+use evm2::{
+    EvmFeatures, TxResult, TxResultWithState, TxStateChanges,
+    block::ethereum::{
+        EthTransactionResultWithState,
+        execution::{commit_detached_transaction, map_transaction_error},
     },
-    eth::receipt_builder::ReceiptBuilderCtx,
+    evm::Bal,
 };
-use reth_execution_types::BlockExecutionResult;
-use reth_revm::context::{
-    Block as _,
-    result::{ExecutionResult, ResultAndState, ResultGas},
+use reth_chainspec::EthChainSpec;
+use reth_ethereum_primitives::{Receipt, TransactionSigned};
+use reth_evm::{
+    BlockExecutionError, BlockExecutionOutput, BlockExecutor, BlockValidationError, BundleState,
+    CommitChanges, ExecutorTx, GasOutput, ReceiptBuilder, ReceiptBuilderCtx, RecoveredTx,
 };
-use revm_database_interface::{Database, DatabaseCommit};
+use reth_evm_ethereum::RethReceiptBuilder;
+use reth_execution_types::{BlockExecutionResult, BlockState, StateUpdate};
+use std::sync::Arc;
 
 use crate::factory::TaikoBlockExecutionCtx;
 use alethia_reth_chainspec::spec::{MissingEtnaStakingAddress, TaikoExecutorSpec};
+pub use alethia_reth_evm::zk_gas::adapter::ZkGasLimitExceeded;
 use alethia_reth_evm::{
     alloy::{TAIKO_GOLDEN_TOUCH_ADDRESS, TaikoAnchorEvm, TaikoSystemCallEvm, TaikoZkGasEvm},
-    handler::get_treasury_address,
-    zk_gas::{adapter::ZK_GAS_LIMIT_ERR, meter::ZkGasOutcome},
+    zk_gas::meter::ZkGasOutcome,
 };
 use alethia_reth_primitives::{
     decode_shasta_basefee_sharing_pctg,
@@ -48,22 +52,13 @@ use alethia_reth_primitives::{
 pub struct CommittedBlockExecutionOutcome<T, R> {
     /// Execution result after applying all committed transactions.
     pub execution_result: BlockExecutionResult<R>,
+    /// State changes accumulated from system calls and committed transactions.
+    pub state: BundleState,
+    /// Accesses from the same system calls and committed transactions when enabled.
+    pub block_access_list: Option<BlockAccessList>,
     /// Transactions that were accepted by the executor and included in execution.
     pub committed_transactions: Vec<Recovered<T>>,
 }
-
-/// Dedicated block-execution error raised when a block hits the zk gas limit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ZkGasLimitExceeded;
-
-impl std::fmt::Display for ZkGasLimitExceeded {
-    /// Formats the dedicated zk gas limit error message.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(ZK_GAS_LIMIT_ERR)
-    }
-}
-
-impl std::error::Error for ZkGasLimitExceeded {}
 
 /// Dedicated block-execution error raised when imported `header.difficulty` does not match
 /// the recomputed finalized block zk gas.
@@ -135,10 +130,10 @@ impl BlockGas {
     }
 
     /// Projects the header gas counters if this transaction is committed.
-    pub fn with_transaction(mut self, gas: &ResultGas) -> Self {
+    pub fn with_transaction<E>(mut self, gas: &evm2::TxResultExt<E>) -> Self {
         if let Some(state) = &mut self.state {
-            self.execution += gas.block_regular_gas_used();
-            *state += gas.block_state_gas_used();
+            self.execution += gas.execution_gas_spent();
+            *state += gas.state_gas_spent();
         } else {
             self.execution += gas.tx_gas_used();
         }
@@ -164,74 +159,71 @@ impl BlockGas {
     }
 }
 
+/// Whether the executor still needs its once-per-block initialization.
+#[derive(PartialEq, Eq)]
+enum BlockStart {
+    /// The caller must run pre-execution before any anchor can receive a fee exemption.
+    Pending,
+    /// Reth may replay transactions on top of pre-execution writes from a different executor.
+    LazyAnchor,
+    /// The legacy anchor context is installed or Etna's block-start step is complete.
+    Applied,
+}
+
 /// Block executor for Taiko network.
-pub struct TaikoBlockExecutor<'a, Evm, Spec, R: ReceiptBuilder> {
+pub struct TaikoBlockExecutor<'a, Spec = Arc<TaikoChainSpec>> {
     /// Reference to the specification object.
     spec: Spec,
 
     /// Context for block execution.
     pub ctx: TaikoBlockExecutionCtx<'a>,
     /// Inner EVM.
-    evm: Evm,
-    /// Utility to call system smart contracts.
-    system_caller: SystemCaller<Spec>,
-    /// Receipt builder.
-    receipt_builder: R,
+    evm: TaikoEvm<'a>,
+    /// Block-wide changes accumulated from accepted transactions and system calls.
+    state: BlockState,
+    /// Optional observer of committed writes, for incremental state root calculation.
+    state_hook: Option<Box<dyn FnMut(StateUpdate) + Send>>,
+    /// Encodes transaction results as typed Ethereum receipts.
+    receipt_builder: RethReceiptBuilder,
 
     /// Receipts of executed transactions.
-    receipts: Vec<R::Receipt>,
+    receipts: Vec<Receipt>,
     /// Committed block gas for admission and the header (CONS-3.1-16).
     gas: BlockGas,
     /// Flag indicating that zk gas exhausted the block and later transactions must not run.
     zk_gas_exhausted: bool,
-    /// Whether `apply_pre_execution_changes` already ran its once-per-block step: the Etna
-    /// block-start call or, before Etna, the anchor context.
-    block_start_applied: bool,
+    /// Keeps the anchor nonce fixed once execution starts and prevents duplicate staking calls.
+    block_start: BlockStart,
 }
 
-impl<'a, Evm, Spec, R> TaikoBlockExecutor<'a, Evm, Spec, R>
-where
-    Spec: Clone,
-    R: ReceiptBuilder,
-{
-    /// Creates a new [`TaikoBlockExecutor`]
+impl<'a, Spec> TaikoBlockExecutor<'a, Spec> {
+    /// Takes over anchor initialization and transaction-level zk gas accounting from replay mode.
     pub fn new(
-        mut evm: Evm,
+        mut evm: TaikoEvm<'a>,
         ctx: TaikoBlockExecutionCtx<'a>,
         spec: Spec,
-        receipt_builder: R,
-    ) -> Self
-    where
-        Evm: alloy_evm::Evm + TaikoAnchorEvm + TaikoZkGasEvm,
-    {
-        // The executor installs the authoritative anchor context through the anchor system
-        // call in `apply_pre_execution_changes`; replay-only derivation must stay off so a
-        // missing initialization keeps failing loudly.
+        receipt_builder: RethReceiptBuilder,
+    ) -> Self {
         evm.set_anchor_ctx_derivation_enabled(false);
-        // The executor owns the per-transaction zk gas bracket (reset, intrinsic charge,
-        // commit) in `execute_transaction_without_commit`; the wrapper's per-transact entry
-        // reset must stay off or it would wipe the intrinsic charged before `transact` runs.
         evm.set_per_transact_zk_gas_reset_enabled(false);
-        let state = evm.cfg_env().enable_amsterdam_eip8037.then_some(0);
+        let state = evm.version().feature(EvmFeatures::EIP8037).then_some(0);
         Self {
             evm,
             ctx,
             receipts: Vec::new(),
             gas: BlockGas { execution: 0, state },
             zk_gas_exhausted: false,
-            system_caller: SystemCaller::new(spec.clone()),
+            state: BlockState::new(),
+            state_hook: None,
             spec,
             receipt_builder,
-            block_start_applied: false,
+            block_start: BlockStart::Pending,
         }
     }
 
     /// Synchronizes the finalized zk gas total from the EVM meter into the execution
     /// context that the assembler later reads.
-    fn sync_finalized_block_zk_gas(&self)
-    where
-        Evm: TaikoZkGasEvm,
-    {
+    fn sync_finalized_block_zk_gas(&self) {
         if let Some(zk_gas) = self.evm.block_zk_gas_used() {
             self.ctx.set_finalized_block_zk_gas(zk_gas);
         }
@@ -242,10 +234,7 @@ where
     /// This supports simulations that need to preserve budget for a mandatory transaction they
     /// cannot execute. Only Unzen EVMs have a meter; elsewhere the reservation is a successful
     /// no-op.
-    pub fn reserve_block_zk_gas(&mut self, amount: u64) -> Result<(), BlockExecutionError>
-    where
-        Evm: TaikoZkGasEvm,
-    {
+    pub fn reserve_block_zk_gas(&mut self, amount: u64) -> Result<(), BlockExecutionError> {
         match self.evm.reserve_block_zk_gas(amount) {
             Ok(Some(zk_gas)) => self.ctx.set_finalized_block_zk_gas(zk_gas),
             Ok(None) => {}
@@ -258,34 +247,55 @@ where
 
     /// Discards any in-flight zk gas for the current transaction while preserving the committed
     /// block total.
-    fn reset_current_transaction_zk_gas(&mut self)
-    where
-        Evm: TaikoZkGasEvm,
-    {
+    fn reset_current_transaction_zk_gas(&mut self) {
         self.evm.reset_transaction_zk_gas();
         self.sync_finalized_block_zk_gas();
     }
 
-    /// Commits the current transaction's zk gas and publishes the updated block total.
-    ///
-    /// # Panics
-    ///
-    /// If committing would exceed the block zk gas budget. [`BlockExecutor::commit_transaction`]
-    /// is infallible in alloy-evm 0.39, so `execute_transaction_without_commit` pre-checks the
-    /// budget while the failure can still be reported; reaching the exceeded branch here means
-    /// the executor was driven with a result that skipped that check.
-    fn commit_current_transaction_zk_gas(&mut self)
-    where
-        Evm: TaikoZkGasEvm,
-    {
+    /// Commits the current transaction's zk gas before publishing any of its state.
+    fn commit_current_transaction_zk_gas(&mut self) -> Result<(), BlockExecutionError> {
         match self.evm.commit_transaction_zk_gas() {
             Ok(Some(zk_gas)) => self.ctx.set_finalized_block_zk_gas(zk_gas),
             Ok(None) => {}
-            Err(ZkGasOutcome::LimitExceeded) => unreachable!(
-                "zk gas commit exceeded the block budget; \
-                 execute_transaction_without_commit must pre-check the budget"
-            ),
+            Err(ZkGasOutcome::LimitExceeded) => return Err(self.exhaust_zk_gas()),
         }
+        Ok(())
+    }
+
+    /// Discards this transaction and prevents later execution until pool selection resets the flag.
+    fn exhaust_zk_gas(&mut self) -> BlockExecutionError {
+        self.zk_gas_exhausted = true;
+        self.reset_current_transaction_zk_gas();
+        BlockExecutionError::other(ZkGasLimitExceeded)
+    }
+
+    /// Positions the builder at the next committed transaction, skipping discarded candidates.
+    /// A parallel worker instead uses the index set by the engine to read the supplied BAL.
+    fn set_transaction_block_access_index(&mut self) {
+        if self.evm.state().bal_builder().is_some() {
+            self.evm
+                .state_mut()
+                .set_bal_index(BlockAccessIndex::from_tx_index(self.receipts.len() as u64));
+        }
+    }
+
+    /// Publishes accepted changes to the EVM overlay, the block bundle and the optional state hook.
+    fn commit_state(
+        &mut self,
+        output: TxResultWithState<TaikoEvmTypes>,
+    ) -> TxResult<TaikoEvmTypes> {
+        let hook = &mut self.state_hook;
+        commit_detached_transaction(
+            &mut self.evm,
+            &mut self.state,
+            hook.is_some(),
+            &mut |update| {
+                if let Some(hook) = hook {
+                    hook(update);
+                }
+            },
+            output,
+        )
     }
 
     /// Validates the imported header difficulty, when present, against the finalized block
@@ -321,9 +331,7 @@ pub trait TxSelectionExecutor {
     fn can_fit_another_transaction_zk_gas(&self) -> bool;
 }
 
-impl<Evm: TaikoZkGasEvm, Spec: Clone, R: ReceiptBuilder> TxSelectionExecutor
-    for TaikoBlockExecutor<'_, Evm, Spec, R>
-{
+impl<Spec> TxSelectionExecutor for TaikoBlockExecutor<'_, Spec> {
     /// Returns gas committed so far, excluding discarded candidates.
     fn block_gas(&self) -> BlockGas {
         self.gas
@@ -343,84 +351,61 @@ impl<Evm: TaikoZkGasEvm, Spec: Clone, R: ReceiptBuilder> TxSelectionExecutor
 }
 
 #[cfg(feature = "prover")]
-impl<E, Spec, R> TaikoBlockExecutor<'_, E, Spec, R>
-where
-    E: Evm<
-            DB: StateDB + DatabaseCommit,
-            Tx: FromRecoveredTx<R::Transaction> + FromTxWithEncoded<R::Transaction>,
-        > + TaikoZkGasEvm
-        + TaikoSystemCallEvm,
-    Spec: TaikoExecutorSpec + EthChainSpec + Clone,
-    R: ReceiptBuilder<
-            Transaction: Transaction + Encodable2718 + Clone,
-            Receipt: TxReceipt<Log = Log>,
-        >,
-    <R::Transaction as TransactionEnvelope>::TxType: Send + 'static,
-{
+impl<Spec: TaikoExecutorSpec + EthChainSpec> TaikoBlockExecutor<'_, Spec> {
     /// Executes a prover candidate block and returns the transactions that were actually committed.
     pub fn execute_block_with_committed_transactions<'tx>(
         mut self,
-        transactions: impl IntoIterator<Item = Recovered<&'tx R::Transaction>>,
-    ) -> Result<CommittedBlockExecutionOutcome<R::Transaction, R::Receipt>, BlockExecutionError>
-    where
-        R::Transaction: 'tx,
-        E::DB: core::ops::DerefMut<Target: BalIndexedDatabase>,
+        transactions: impl IntoIterator<Item = Recovered<&'tx TransactionSigned>>,
+    ) -> Result<CommittedBlockExecutionOutcome<TransactionSigned, Receipt>, BlockExecutionError>
     {
         self.apply_pre_execution_changes()?;
 
-        let requires_legacy_anchor = !self.spec.is_etna_active(self.evm.block().timestamp().to());
+        let requires_legacy_anchor = !self.spec.is_etna_active(self.evm.block().timestamp.to());
         let mut committed_transactions = Vec::new();
         for (idx, tx) in transactions.into_iter().enumerate() {
             let is_anchor_transaction = requires_legacy_anchor && idx == 0;
-            if !requires_legacy_anchor && tx.inner().is_eip4844() {
-                continue;
-            }
-            if !is_anchor_transaction && tx.signer() == Address::ZERO {
-                continue;
-            }
-
-            let committed_tx = Recovered::new_unchecked((*tx.inner()).clone(), tx.signer());
-            // Rejected candidates do not occupy a transaction index in the BAL.
-            self.evm.db_mut().set_bal_index(committed_transactions.len() as u64 + 1);
             if self.try_execute_filtered(tx, is_anchor_transaction)? {
-                committed_transactions.push(committed_tx);
+                committed_transactions.push(tx.cloned());
             }
             if self.zk_gas_exhausted {
                 break;
             }
         }
 
-        let execution_result = self.apply_post_execution_changes()?;
-        Ok(CommittedBlockExecutionOutcome { execution_result, committed_transactions })
+        let (output, block_access_list) = self.finish_with_block_access_list()?;
+        Ok(CommittedBlockExecutionOutcome {
+            execution_result: output.result,
+            state: output.state,
+            block_access_list,
+            committed_transactions,
+        })
     }
 }
 
-/// Shared prover-mode filter: executes a single transaction and classifies the failure.
-///
-/// Lives on the inherent impl so both [`Self::execute_block_with_committed_transactions`] and the
-/// trait-level [`BlockExecutor::execute_block`] route through one place — the filtering rules
-/// (zk gas truncation, invalid tx, gas-exceeds-block) cannot drift between the two prover entry
-/// points.
-#[cfg(feature = "prover")]
-impl<E, Spec, R> TaikoBlockExecutor<'_, E, Spec, R>
-where
-    E: Evm<
-            DB: StateDB + DatabaseCommit,
-            Tx: FromRecoveredTx<R::Transaction> + FromTxWithEncoded<R::Transaction>,
-        > + TaikoZkGasEvm
-        + TaikoSystemCallEvm,
-    Spec: TaikoExecutorSpec + EthChainSpec + Clone,
-    R: ReceiptBuilder<Transaction: Transaction + Encodable2718, Receipt: TxReceipt<Log = Log>>,
-    <R::Transaction as TransactionEnvelope>::TxType: Send + 'static,
-{
-    /// Executes `tx` and returns `Ok(true)` if it committed, `Ok(false)` if it was filtered as a
-    /// recoverable non-anchor failure, or `Err` for fatal / anchor errors.
+/// Shares the non-anchor failure policy between candidate derivation and legacy prover execution.
+#[cfg(any(feature = "prover", not(feature = "std")))]
+impl<Spec: TaikoExecutorSpec + EthChainSpec> TaikoBlockExecutor<'_, Spec> {
+    /// Returns whether the candidate committed. Skip disallowed types, missing signers and
+    /// recoverable errors for non-anchors. A disallowed anchor or execution failure is fatal.
     fn try_execute_filtered(
         &mut self,
-        tx: impl ExecutableTx<Self>,
+        tx: impl ExecutorTx<Self>,
         is_anchor_transaction: bool,
     ) -> Result<bool, BlockExecutionError> {
-        match self.execute_transaction(tx) {
+        let (tx_env, tx) = tx.into_parts();
+        if !alethia_reth_primitives::transaction::is_allowed_tx_type(tx.tx()) {
+            if is_anchor_transaction {
+                return Err(BlockExecutionError::Validation(BlockValidationError::msg(
+                    "anchor transaction type is not allowed",
+                )));
+            }
+            return Ok(false);
+        }
+        if !is_anchor_transaction && *tx.signer() == Address::ZERO {
+            return Ok(false);
+        }
+
+        match self.execute_transaction((tx_env, tx)) {
             Ok(_) => Ok(true),
             // We don't allow the anchor transaction to be discarded even if it would otherwise be a
             // recoverable failure; this should never happen in practice.
@@ -432,22 +417,42 @@ where
     }
 }
 
-impl<E, Spec, R> TaikoBlockExecutor<'_, E, Spec, R>
-where
-    E: Evm<
-            DB: StateDB + DatabaseCommit,
-            Tx: FromRecoveredTx<R::Transaction> + FromTxWithEncoded<R::Transaction>,
-        > + TaikoZkGasEvm
-        + TaikoSystemCallEvm,
-    Spec: TaikoExecutorSpec + EthChainSpec + Clone,
-    R: ReceiptBuilder<Transaction: Transaction + Encodable2718, Receipt: TxReceipt<Log = Log>>,
-    <R::Transaction as TransactionEnvelope>::TxType: Send + 'static,
-{
+impl<Spec: TaikoExecutorSpec + EthChainSpec> TaikoBlockExecutor<'_, Spec> {
+    /// Reth's RPC replay keeps the pre-execution writes but creates a fresh executor.
+    /// Rebuild only the EVM-local anchor context before its first transaction.
+    pub(crate) fn with_anchor_replay(mut self) -> Self {
+        if !self.spec.is_etna_active(self.evm.block().timestamp.to()) {
+            self.block_start = BlockStart::LazyAnchor;
+        }
+        self
+    }
+
+    /// Snapshot the Golden Touch nonce and the header's fee split before executing the anchor.
+    fn initialize_anchor_context(&mut self) -> Result<(), BlockExecutionError> {
+        let nonce = self
+            .evm
+            .read_account_info(&Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS))
+            .map_err(BlockExecutionError::other)?
+            .map_or(0, |account| account.nonce);
+        let base_fee_share_pctg = if self.spec.is_shasta_active(self.evm.block().timestamp.to()) {
+            u64::from(decode_shasta_basefee_sharing_pctg(self.ctx.extra_data.as_ref()))
+        } else if self.spec.is_ontake_active_at_block(self.evm.block().number.to()) {
+            decode_post_ontake_extra_data(self.ctx.extra_data.clone())
+        } else {
+            0
+        };
+        self.evm
+            .set_anchor_context(base_fee_share_pctg, nonce)
+            .map_err(BlockExecutionError::other)?;
+        self.block_start = BlockStart::Applied;
+        Ok(())
+    }
+
     /// Makes the Etna block-start call `onBlockStart(generation, missBitmap)` on the spec's
     /// `EtnaStaking` proxy. Reverts and halts retain reads in the BAL but no writes.
     /// A missing proxy address or database fault is an internal error.
     fn apply_etna_block_start_call(&mut self) -> Result<(), BlockExecutionError> {
-        let block_number: u64 = self.evm.block().number().to();
+        let block_number: u64 = self.evm.block().number.to();
         let Some(calldata) = etna_block_start_calldata(&self.ctx.extra_data) else {
             return Err(BlockExecutionError::msg(format!(
                 "Etna block {block_number} reached the block-start call with undecodable extraData"
@@ -460,7 +465,7 @@ where
             })
         })?;
 
-        let ResultAndState { result, state } = self
+        let output = self
             .evm
             .transact_unmetered_system_call(
                 ETNA_SYSTEM_CALLER,
@@ -468,143 +473,176 @@ where
                 Bytes::copy_from_slice(&calldata),
                 ETNA_BLOCK_START_CALL_GAS,
             )
-            .map_err(|e| {
-                BlockExecutionError::Internal(InternalBlockExecutionError::Other(e.into()))
-            })?;
+            .map_err(BlockExecutionError::other)?;
 
-        // REVM has already rolled back failed frames. Commit the remaining reads
-        // so the BAL also covers a reverted or halted staking call.
-        self.evm.db_mut().commit(state);
-        match &result {
-            ExecutionResult::Success { .. } => {}
-            ExecutionResult::Revert { gas, output, .. } => tracing::warn!(
+        let result = self.commit_state(output);
+        if result.is_revert() {
+            tracing::warn!(
                 target: "taiko::executor",
                 block_number,
                 %staking,
-                gas_used = gas.tx_gas_used(),
-                output_len = output.len(),
+                gas_used = result.tx_gas_used(),
+                output_len = result.output.len(),
                 "Etna block-start staking call reverted; its state is discarded and the block stays valid"
-            ),
-            ExecutionResult::Halt { reason, gas, .. } => tracing::warn!(
+            );
+        } else if result.is_halt() {
+            tracing::warn!(
                 target: "taiko::executor",
                 block_number,
                 %staking,
-                ?reason,
-                gas_used = gas.tx_gas_used(),
+                reason = ?result.stop,
+                gas_used = result.tx_gas_used(),
                 "Etna block-start staking call halted; its state is discarded and the block stays valid"
-            ),
+            );
+        }
+        Ok(())
+    }
+
+    /// Runs history storage before beacon roots using Taiko's system call gas and state rules.
+    fn apply_history_and_beacon_calls(&mut self) -> Result<(), BlockExecutionError> {
+        let timestamp = self.evm.block().timestamp.to();
+        let genesis = self.evm.block().number.is_zero();
+        if !genesis && self.spec.is_prague_active_at_timestamp(timestamp) {
+            let output = self
+                .evm
+                .transact_system_call(
+                    SYSTEM_ADDRESS,
+                    HISTORY_STORAGE_ADDRESS,
+                    self.ctx.parent_hash.0.into(),
+                )
+                .map_err(|err| BlockValidationError::BlockHashContractCall {
+                    message: err.to_string(),
+                })?;
+            let _ = self.commit_state(output);
+        }
+        if self.spec.is_cancun_active_at_timestamp(timestamp) {
+            let root = self
+                .ctx
+                .parent_beacon_block_root
+                .ok_or(BlockValidationError::MissingParentBeaconBlockRoot)?;
+            if genesis {
+                if !root.is_zero() {
+                    return Err(BlockValidationError::CancunGenesisParentBeaconBlockRootNotZero {
+                        parent_beacon_block_root: root,
+                    }
+                    .into());
+                }
+            } else {
+                let output = self
+                    .evm
+                    .transact_system_call(SYSTEM_ADDRESS, BEACON_ROOTS_ADDRESS, root.0.into())
+                    .map_err(|err| BlockValidationError::BeaconRootContractCall {
+                        parent_beacon_block_root: Box::new(root),
+                        message: err.to_string(),
+                    })?;
+                let _ = self.commit_state(output);
+            }
         }
         Ok(())
     }
 }
 
-impl<E, Spec, R> BlockExecutor for TaikoBlockExecutor<'_, E, Spec, R>
-where
-    E: Evm<
-            DB: StateDB + DatabaseCommit,
-            Tx: FromRecoveredTx<R::Transaction> + FromTxWithEncoded<R::Transaction>,
-        > + TaikoZkGasEvm
-        + TaikoSystemCallEvm,
-    Spec: TaikoExecutorSpec + EthChainSpec + Clone,
-    R: ReceiptBuilder<Transaction: Transaction + Encodable2718, Receipt: TxReceipt<Log = Log>>,
-    <R::Transaction as TransactionEnvelope>::TxType: Send + 'static,
-{
-    /// Input transaction type.
-    type Transaction = R::Transaction;
-    /// Receipt type this executor produces.
-    type Receipt = R::Receipt;
-    /// EVM used by the executor.
-    type Evm = E;
-    /// Result of transaction execution.
-    type Result = EthTxResult<E::HaltReason, <R::Transaction as TransactionEnvelope>::TxType>;
+impl<'a, Spec: TaikoExecutorSpec + EthChainSpec> BlockExecutor for TaikoBlockExecutor<'a, Spec> {
+    /// Signed transaction to execute.
+    type Transaction = TransactionSigned;
+    /// Receipt saved for each committed transaction.
+    type Receipt = Receipt;
+    /// EVM carrying the block's accepted state.
+    type Evm = TaikoEvm<'a>;
+    /// Detached transaction with the metadata needed for the receipt.
+    type TransactionResultWithState = EthTransactionResultWithState<TaikoEvmTypes>;
+    /// Native block access list for indexed reads.
+    type BlockAccessList = Bal;
 
-    /// Applies any necessary changes before executing the block's transactions.
-    /// NOTE: Here we use a system call to set the Anchor transact sender account information and
-    /// decode the base fee share percentage from the block's extra data.
-    ///
-    /// From Etna there is no anchor: this validates the root and `extraData` and, once per block,
-    /// makes the block-start call ([`Self::apply_etna_block_start_call`]).
+    /// Forwards committed account writes to the state root task.
+    fn set_state_hook(&mut self, hook: impl FnMut(StateUpdate) + Send + 'static) -> bool {
+        self.state_hook = Some(Box::new(hook));
+        true
+    }
+
+    /// Validates and prepares a canonical access list for indexed reads.
+    fn convert_block_access_list(list: &BlockAccessList) -> Result<Bal, BlockExecutionError> {
+        Bal::try_from(list.as_slice()).map_err(BlockExecutionError::other)
+    }
+
+    /// Attaches the prepared access list for this block.
+    fn set_block_access_list(&mut self, list: Arc<Bal>) {
+        self.evm.state_mut().set_bal(list);
+    }
+
+    /// Selects the block position for indexed reads and access recording.
+    fn set_block_access_index(&mut self, index: BlockAccessIndex) {
+        self.evm.state_mut().set_bal_index(index);
+    }
+
+    /// Records system calls at index zero and transactions from index one.
+    fn enable_block_access_list_builder(&mut self) {
+        self.evm.state_mut().enable_bal_builder();
+        self.evm.state_mut().reset_bal_index();
+    }
+
+    /// Stops recording and returns the canonical accesses so far, or `None` if disabled.
+    fn take_block_access_list(&mut self) -> Option<BlockAccessList> {
+        self.evm.state_mut().take_bal_builder().map(Into::into)
+    }
+
+    /// Returns accumulated state without validating the final header commitment.
+    fn into_state(self) -> BundleState {
+        block_bundle(self.state)
+    }
+
+    /// Validates Etna inputs and runs the active history and beacon root contracts.
+    /// Then initializes the anchor fee context or performs Etna's staking call once per block.
     fn apply_pre_execution_changes(&mut self) -> Result<(), BlockExecutionError> {
-        let is_etna_active = self.spec.is_etna_active(self.evm.block().timestamp().to());
-        let block_number = self.evm.block().number().to();
+        let is_etna_active = self.spec.is_etna_active(self.evm.block().timestamp.to());
+        let block_number = self.evm.block().number.to();
         validate_etna_root(is_etna_active, block_number, self.ctx.parent_beacon_block_root)
             .map_err(BlockExecutionError::other)?;
         validate_etna_extra_data(is_etna_active, block_number, &self.ctx.extra_data)
             .map_err(BlockExecutionError::other)?;
-        self.system_caller.apply_blockhashes_contract_call(self.ctx.parent_hash, &mut self.evm)?;
-        self.system_caller
-            .apply_beacon_root_contract_call(self.ctx.parent_beacon_block_root, &mut self.evm)?;
+        self.apply_history_and_beacon_calls()?;
 
-        // Never in the genesis, whose empty extraData carries no arguments.
-        if is_etna_active {
-            if !self.block_start_applied && block_number != 0 {
-                self.apply_etna_block_start_call()?;
-            }
-            self.block_start_applied = true;
+        if self.block_start == BlockStart::Applied {
             return Ok(());
         }
-
-        // Initialize the golden touch address nonce if it is not already set.
-        if !self.block_start_applied {
-            let account_info =
-                self.evm.db_mut().basic(Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS)).map_err(
-                    |e| BlockExecutionError::Internal(InternalBlockExecutionError::Other(e.into())),
-                )?;
-
-            // Decode the base fee share percentage from the block's extra data.
-            let base_fee_share_pgtg =
-                if self.spec.is_shasta_active(self.evm.block().timestamp().to()) {
-                    decode_shasta_basefee_sharing_pctg(self.ctx.extra_data.as_ref()) as u64
-                } else if self.spec.is_ontake_active_at_block(self.evm.block().number().to()) {
-                    decode_post_ontake_extra_data(self.ctx.extra_data.clone())
-                } else {
-                    0
-                };
-
-            self.evm
-                .transact_system_call(
-                    Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS),
-                    get_treasury_address(self.evm().chain_id()),
-                    encode_anchor_system_call_data(
-                        base_fee_share_pgtg,
-                        account_info.map_or(0, |account| account.nonce),
-                    ),
-                )
-                .map_err(|e| {
-                    BlockExecutionError::Internal(InternalBlockExecutionError::Other(e.into()))
-                })?;
-
-            self.block_start_applied = true;
+        if !is_etna_active {
+            return self.initialize_anchor_context();
         }
 
+        // Never in the genesis, whose empty extraData carries no arguments.
+        if block_number != 0 {
+            self.apply_etna_block_start_call()?;
+        }
+        self.block_start = BlockStart::Applied;
         Ok(())
     }
 
-    /// Executes a transaction and returns the resulting state diff without persisting it; the
-    /// caller decides whether to commit.
+    /// Lets selection discard the transaction's writes, receipt and in-flight zk gas together.
     fn execute_transaction_with_commit_condition(
         &mut self,
-        tx: impl ExecutableTx<Self>,
-        f: impl FnOnce(&Self::Result) -> CommitChanges,
+        tx: impl ExecutorTx<Self>,
+        f: impl FnOnce(&TxResult<TaikoEvmTypes>, TxStateChanges<'_>) -> CommitChanges,
     ) -> Result<Option<GasOutput>, BlockExecutionError> {
         let output = self.execute_transaction_without_commit(tx)?;
 
-        if !f(&output).should_commit() {
+        if !f(&output.result().result, output.result().pending_state.changes()).should_commit() {
             self.reset_current_transaction_zk_gas();
             return Ok(None);
         }
 
-        Ok(Some(self.commit_transaction(output)))
+        self.commit_transaction(output).map(Some)
     }
 
-    /// Executes a transaction and returns the resulting state diff without persisting it; the
-    /// caller decides whether to commit.
+    /// Checks gas admission and runs the transaction, leaving its writes and zk gas uncommitted.
     fn execute_transaction_without_commit(
         &mut self,
-        tx: impl ExecutableTx<Self>,
-    ) -> Result<Self::Result, BlockExecutionError> {
+        tx: impl ExecutorTx<Self>,
+    ) -> Result<Self::TransactionResultWithState, BlockExecutionError> {
         if self.zk_gas_exhausted {
             return Err(BlockExecutionError::other(ZkGasLimitExceeded));
+        }
+        if self.block_start == BlockStart::LazyAnchor {
+            self.initialize_anchor_context()?;
         }
 
         let (tx_env, tx) = tx.into_parts();
@@ -613,7 +651,7 @@ where
         // executes in full, so such a transaction, like a blob transaction, fails it;
         // candidate-list derivation filters both before execution.
         #[cfg(feature = "prover")]
-        if self.spec.is_etna_active(self.evm.block().timestamp().to()) {
+        if self.spec.is_etna_active(self.evm.block().timestamp.to()) {
             if *tx.signer() == Address::ZERO {
                 return Err(BlockExecutionError::Validation(BlockValidationError::msg(format!(
                     "Etna transaction {} has no recoverable signer",
@@ -628,108 +666,103 @@ where
             }
         }
 
-        let block_available_gas = self.gas.available(self.evm.block().gas_limit());
-        if tx.tx().gas_limit() > block_available_gas {
+        self.validate_transaction_gas_limit(tx.tx().gas_limit())?;
+        self.set_transaction_block_access_index();
+
+        self.reset_current_transaction_zk_gas();
+
+        // Unzen charges the intrinsic for every included transaction, even on REVERT or halt
+        // (taikoxyz/taiko-mono#21669). Discarded candidates pay nothing.
+        if let Err(ZkGasOutcome::LimitExceeded) = self.evm.charge_tx_intrinsic_zk_gas() {
+            return Err(self.exhaust_zk_gas());
+        }
+
+        let result = match self.evm.transact(&tx_env).map(|executed| executed.detach()) {
+            Ok(result) => result,
+            Err(err) if ZkGasLimitExceeded::matches(&err) => {
+                return Err(self.exhaust_zk_gas());
+            }
+            Err(err) => {
+                self.reset_current_transaction_zk_gas();
+                return Err(map_transaction_error(err, tx.tx().trie_hash()));
+            }
+        };
+
+        // Report overflow before any selection callback sees a result it cannot commit.
+        if self.evm.transaction_zk_gas_commit_would_exceed() {
+            return Err(self.exhaust_zk_gas());
+        }
+
+        Ok(EthTransactionResultWithState::new(
+            result,
+            tx.tx().tx_type(),
+            tx.tx().blob_gas_used().unwrap_or_default(),
+        ))
+    }
+
+    /// Checks the remaining block gas. Etna caps the execution reservation at 2²⁴ gas
+    /// and reserves the full transaction limit against the state gas budget.
+    fn validate_transaction_gas_limit(
+        &mut self,
+        transaction_gas_limit: u64,
+    ) -> Result<(), BlockExecutionError> {
+        let block_available_gas = self.gas.available(self.evm.block().gas_limit.to());
+        if transaction_gas_limit > block_available_gas {
             return Err(BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
-                transaction_gas_limit: tx.tx().gas_limit(),
+                transaction_gas_limit,
                 block_available_gas,
             }
             .into());
         }
-
-        self.reset_current_transaction_zk_gas();
-
-        // Charge the per-transaction intrinsic zk gas before EVM execution begins, as required
-        // by the Unzen zk gas spec (taikoxyz/taiko-mono#21669). The intrinsic sits in the
-        // in-flight tx total so it is committed alongside opcode/precompile usage on success
-        // and discarded on revert/failure. A schedule with a zero intrinsic makes this a no-op.
-        // If the intrinsic alone would exceed the remaining block budget, mirror the
-        // mid-tx exhaustion path used by the inspector.
-        if let Err(ZkGasOutcome::LimitExceeded) = self.evm.charge_tx_intrinsic_zk_gas() {
-            self.zk_gas_exhausted = true;
-            self.reset_current_transaction_zk_gas();
-            return Err(BlockExecutionError::other(ZkGasLimitExceeded));
-        }
-
-        let result = match self.evm.transact(tx_env) {
-            Ok(result) => result,
-            Err(err) if err.to_string() == ZK_GAS_LIMIT_ERR => {
-                self.zk_gas_exhausted = true;
-                self.reset_current_transaction_zk_gas();
-                return Err(BlockExecutionError::other(ZkGasLimitExceeded));
-            }
-            Err(err) => {
-                self.reset_current_transaction_zk_gas();
-                return Err(BlockExecutionError::evm(err, tx.tx().trie_hash()));
-            }
-        };
-
-        // The trait's `commit_transaction` is infallible in alloy-evm 0.39, so the block zk gas
-        // budget must be checked here, where truncation can still be reported. The in-flight
-        // total is final at this point — nothing meters between execution and commit.
-        if self.evm.transaction_zk_gas_commit_would_exceed() {
-            self.zk_gas_exhausted = true;
-            self.reset_current_transaction_zk_gas();
-            return Err(BlockExecutionError::other(ZkGasLimitExceeded));
-        }
-
-        Ok(EthTxResult {
-            result,
-            blob_gas_used: tx.tx().blob_gas_used().unwrap_or_default(),
-            tx_type: tx.tx().tx_type(),
-        })
+        Ok(())
     }
 
-    /// Commits a previously executed transaction: updates receipts, gas accounting, and writes the
-    /// buffered state changes to the database.
-    ///
-    /// `output` must be a result produced by `execute_transaction_without_commit` on this
-    /// executor: that is the only place the block zk gas budget is pre-checked while truncation
-    /// can still be reported (committing is infallible), and
-    /// `commit_current_transaction_zk_gas` panics on a result that skipped the check.
-    ///
-    /// State hooks fire from the `State` database on commit (reth v2.4.0 moved hook delivery off
-    /// the block executor), so no explicit hook call is needed here.
-    fn commit_transaction(&mut self, output: Self::Result) -> GasOutput {
-        let EthTxResult { result: ResultAndState { result, state }, tx_type, .. } = output;
-
-        let gas =
-            GasOutput::with_state_gas(result.tx_gas_used(), result.gas().block_state_gas_used());
-        self.commit_current_transaction_zk_gas();
-
-        self.gas = self.gas.with_transaction(result.gas());
+    /// Commits accepted writes and their receipt after settling zk gas.
+    fn commit_transaction(
+        &mut self,
+        output: Self::TransactionResultWithState,
+    ) -> Result<GasOutput, BlockExecutionError> {
+        self.commit_current_transaction_zk_gas()?;
+        let (output, tx_type, _) = output.into_parts();
+        // In parallel import a worker ran the transaction on a different executor.
+        self.set_transaction_block_access_index();
+        let result = self.commit_state(output);
+        let gas = GasOutput::new_with_regular(
+            result.tx_gas_used(),
+            result.execution_gas_spent(),
+            result.state_gas_spent(),
+        );
+        self.gas = self.gas.with_transaction(&result);
         let cumulative_gas_used =
             self.receipts.last().map_or(0, TxReceipt::cumulative_gas_used) + gas.tx_gas_used();
-
-        // Push transaction changeset and calculate header bloom filter for receipt.
-        self.receipts.push(self.receipt_builder.build_receipt(ReceiptBuilderCtx {
-            tx_type,
-            evm: &self.evm,
-            result,
-            state: &state,
-            cumulative_gas_used,
-        }));
-
-        // Commit the state changes.
-        self.evm.db_mut().commit(state);
-
-        gas
+        self.receipts.push(self.receipt_builder.build_receipt::<TaikoEvmTypes>(
+            ReceiptBuilderCtx { tx_type, result, cumulative_gas_used },
+        ));
+        Ok(gas)
     }
 
-    /// Applies any necessary changes after executing the block's transactions, completes execution
-    /// and returns the underlying EVM along with execution result.
-    fn finish(self) -> Result<(Self::Evm, BlockExecutionResult<R::Receipt>), BlockExecutionError> {
+    /// Finalizes Taiko state and receipts without Ethereum withdrawals or request system calls.
+    fn finish_with_prepared_block_access_list(
+        mut self,
+    ) -> Result<(BlockExecutionOutput<Receipt>, Option<Bal>), BlockExecutionError> {
         self.sync_finalized_block_zk_gas();
         self.validate_expected_zk_gas_difficulty()?;
-        Ok((
-            self.evm,
-            BlockExecutionResult {
-                receipts: self.receipts,
-                requests: Requests::default(),
-                gas_used: self.gas.used(),
-                blob_gas_used: 0,
-            },
-        ))
+        let bal = self.evm.state_mut().take_bal_builder();
+        let result = BlockExecutionResult {
+            receipts: self.receipts,
+            requests: Requests::default(),
+            gas_used: self.gas.used(),
+            blob_gas_used: 0,
+        };
+        Ok((BlockExecutionOutput::new(result, block_bundle(self.state)), bal))
+    }
+
+    /// Returns the execution output with a canonical access list when recording was enabled.
+    fn finish_with_block_access_list(
+        self,
+    ) -> Result<(BlockExecutionOutput<Receipt>, Option<BlockAccessList>), BlockExecutionError> {
+        let (output, bal) = self.finish_with_prepared_block_access_list()?;
+        Ok((output, bal.map(Into::into)))
     }
 
     /// Exposes mutable reference to EVM.
@@ -746,52 +779,71 @@ where
     fn receipts(&self) -> &[Self::Receipt] {
         &self.receipts
     }
+}
 
-    /// Executes all transactions in a block, applying pre and post execution changes.
-    /// NOTE: For proving system, we skip the invalid transactions directly inside this function.
+#[cfg(any(feature = "prover", not(feature = "std")))]
+impl<Spec: TaikoExecutorSpec + EthChainSpec> TaikoBlockExecutor<'_, Spec> {
+    /// Executes a committed Etna block in full or filters invalid legacy non-anchor transactions.
     #[cfg(feature = "prover")]
-    fn execute_block(
+    pub fn execute_block(
         mut self,
-        transactions: impl IntoIterator<Item = impl ExecutableTx<Self>>,
-    ) -> Result<BlockExecutionResult<Self::Receipt>, BlockExecutionError>
-    where
-        Self: Sized,
-    {
+        transactions: impl IntoIterator<Item = impl ExecutorTx<Self>>,
+    ) -> Result<BlockExecutionResult<Receipt>, BlockExecutionError> {
+        self.execute_block_transactions(transactions, true)?;
+        self.finish().map(|output| output.result)
+    }
+
+    /// Runs pre-execution and the transaction list, leaving state and access-list finalization
+    /// to the caller. Only legacy prover lists can skip invalid transactions or truncate.
+    pub(crate) fn execute_block_transactions(
+        &mut self,
+        transactions: impl IntoIterator<Item = impl ExecutorTx<Self>>,
+        filter_legacy: bool,
+    ) -> Result<(), BlockExecutionError> {
         self.apply_pre_execution_changes()?;
 
-        if self.spec.is_etna_active(self.evm.block().timestamp().to()) {
+        if !filter_legacy || self.spec.is_etna_active(self.evm.block().timestamp.to()) {
             for tx in transactions {
                 self.execute_transaction(tx)?;
             }
-            return self.apply_post_execution_changes();
+            return Ok(());
         }
 
         for (idx, tx) in transactions.into_iter().enumerate() {
-            let is_anchor_transaction = idx == 0;
-            let (tx_env, tx) = tx.into_parts();
-            // Check transaction signature at first, if invalid, skip it directly.
-            if !is_anchor_transaction && *tx.signer() == Address::ZERO {
-                continue;
-            }
-            self.try_execute_filtered((tx_env, tx), is_anchor_transaction)?;
+            self.try_execute_filtered(tx, idx == 0)?;
             if self.zk_gas_exhausted {
                 break;
             }
         }
 
-        self.apply_post_execution_changes()
+        Ok(())
     }
 }
 
-/// Encode anchor pre-execution context for the treasury system call.
-///
-/// The payload is a fixed 16-byte big-endian blob (`u64 base_fee_share_pctg || u64 caller_nonce`)
-/// that the EVM-side system-call hook decodes before transaction execution.
-fn encode_anchor_system_call_data(base_fee_share_pctg: u64, caller_nonce: u64) -> Bytes {
-    let mut buf = [0u8; 16];
-    buf[..8].copy_from_slice(&base_fee_share_pctg.to_be_bytes());
-    buf[8..].copy_from_slice(&caller_nonce.to_be_bytes());
-    Bytes::copy_from_slice(&buf)
+/// Keeps an EIP-7702 marker only if an authority ends the block with it and had
+/// different code in the parent. Filter before batching to preserve historical code.
+fn block_bundle(state: BlockState) -> BundleState {
+    let mut bundle = state.into_bundle();
+    let mut unused_markers: B256Set = bundle
+        .contracts
+        .iter()
+        .filter_map(|(&hash, code)| code.is_eip7702().then_some(hash))
+        .collect();
+    if unused_markers.is_empty() {
+        return bundle;
+    }
+
+    for account in bundle.state.values() {
+        if account.is_contract_changed() &&
+            let Some(info) = &account.info
+        {
+            unused_markers.remove(&info.code_hash);
+        }
+    }
+    for hash in unused_markers {
+        bundle.contracts.remove(&hash);
+    }
+    bundle
 }
 
 /// Decode post-Ontake `extra_data` into the configured base-fee sharing percentage.
@@ -808,21 +860,22 @@ mod test {
 
     use alloy_consensus::{Signed, TxLegacy, transaction::Recovered};
     use alloy_eips::{eip2935::HISTORY_STORAGE_ADDRESS, eip4788::BEACON_ROOTS_ADDRESS};
-    use alloy_evm::{EvmEnv, EvmFactory};
     use alloy_primitives::{Address, B256, Bytes, ChainId, Signature, TxKind, U64, U256, hex};
-    use reth_ethereum_primitives::{Receipt, TransactionSigned};
-    use reth_evm::{ConfigureEvm, block::BlockExecutor};
-    use reth_evm_ethereum::RethReceiptBuilder;
-    use reth_primitives_traits::SignedTransaction;
-    use reth_revm::{
-        State,
-        db::{CacheDB, EmptyDB, InMemoryDB, states::bundle_state::BundleRetention},
-        state::{AccountInfo, Bytecode, bytecode::opcode},
+    use evm2::{
+        AccountInfo,
+        block::BundleSource,
+        bytecode::Bytecode,
+        evm::{CacheDB, Database, Db, EmptyDB, InMemoryDB},
+        interpreter::op as opcode,
     };
+    use reth_ethereum_primitives::{Receipt, TransactionSigned};
+    use reth_evm::{BlockExecutor, ConfigureEvm};
+    use reth_evm_ethereum::{EthEvmEnv, RethReceiptBuilder};
+    use reth_primitives_traits::SignedTransaction;
 
     use alethia_reth_evm::{
-        alloy::decode_anchor_system_call_data,
         factory::TaikoEvmFactory,
+        handler::get_treasury_address,
         spec::TaikoSpecId,
         zk_gas::unzen::{BLOCK_ZK_GAS_LIMIT, TX_INTRINSIC_ZK_GAS},
     };
@@ -852,8 +905,8 @@ mod test {
         db: InMemoryDB,
         ctx: TaikoBlockExecutionCtx<'_>,
         txs: &[Recovered<TransactionSigned>],
-    ) -> (State<InMemoryDB>, BlockExecutionResult<Receipt>) {
-        let mut state = State::builder().with_database(db).with_bundle_update().build();
+    ) -> (InMemoryDB, BlockExecutionOutput<Receipt>) {
+        let mut state = db;
         let evm = TaikoEvmFactory.create_evm(&mut state, etna_evm_env());
         let mut executor = TaikoBlockExecutor::new(
             evm,
@@ -865,8 +918,8 @@ mod test {
         for tx in txs {
             executor.execute_transaction(tx.clone()).expect("the transaction must execute");
         }
-        let (evm, result) = executor.finish().expect("the block must finish");
-        drop(evm);
+        let result = executor.finish().expect("the block must finish");
+        state.commit_source(&BundleSource(&result.state));
         (state, result)
     }
 
@@ -997,7 +1050,7 @@ mod test {
         // reading back the beacon root and the parent hash, so both system writes ran before the
         // call.
         let recorded: Vec<U256> = (0..11u64)
-            .map(|slot| state.storage(staking, U256::from(slot)).expect("db read"))
+            .map(|slot| state.get_storage(&staking, &U256::from(slot)).expect("db read"))
             .collect();
         assert_eq!(
             recorded,
@@ -1015,7 +1068,57 @@ mod test {
                 U256::from_be_bytes(parent_hash.0),
             ]
         );
-        assert_eq!(state.basic(ETNA_SYSTEM_CALLER).expect("db read"), None);
+        assert_eq!(state.get_account(&ETNA_SYSTEM_CALLER).expect("db read"), None);
+    }
+
+    #[test]
+    fn etna_staking_reads_preserve_pre_execution_writes_in_the_access_list() {
+        let access_list = |read_both: bool, ending: &[u8]| {
+            let mut code = Vec::new();
+            if read_both {
+                code.extend(call_with_word(&[opcode::TIMESTAMP], BEACON_ROOTS_ADDRESS));
+                code.push(opcode::POP);
+                code.extend(call_with_word(
+                    &[opcode::PUSH1, 1, opcode::NUMBER, opcode::SUB],
+                    HISTORY_STORAGE_ADDRESS,
+                ));
+                code.push(opcode::POP);
+            }
+            code.extend_from_slice(ending);
+            let mut db = db_with_contracts(&[]);
+            insert_system_contracts(&mut db);
+            insert_contract(&mut db, etna_test_staking_address(), Bytecode::new_raw(code.into()));
+            let mut ctx = etna_execution_ctx(BLOCK_START_ROOT);
+            ctx.parent_hash = B256::repeat_byte(0x77);
+            let mut executor = TaikoBlockExecutor::new(
+                TaikoEvmFactory.create_evm(db, etna_evm_env()),
+                ctx,
+                Arc::new(etna_chain_spec()),
+                RethReceiptBuilder::default(),
+            );
+            executor.enable_block_access_list_builder();
+            executor.apply_pre_execution_changes().unwrap();
+            executor.finish_with_block_access_list().unwrap().1.unwrap()
+        };
+
+        let endings: [(&str, &[u8]); 3] = [
+            ("stop", &[opcode::STOP]),
+            ("revert", &[opcode::PUSH0, opcode::PUSH0, opcode::REVERT]),
+            ("halt", &[opcode::INVALID]),
+        ];
+        for (outcome, ending) in endings {
+            let control = access_list(false, ending);
+            for (address, count) in [(HISTORY_STORAGE_ADDRESS, 1), (BEACON_ROOTS_ADDRESS, 2)] {
+                let account = control.iter().find(|entry| entry.address == address).unwrap();
+                assert!(account.storage_reads.is_empty(), "{outcome}: {address}");
+                assert_eq!(account.storage_changes.len(), count, "{outcome}: {address}");
+                for slot in &account.storage_changes {
+                    assert_eq!(slot.changes.len(), 1);
+                    assert_eq!(slot.changes[0].block_access_index, BlockAccessIndex::PRE_EXECUTION);
+                }
+            }
+            assert_eq!(access_list(true, ending), control, "{outcome}");
+        }
     }
 
     #[test]
@@ -1031,7 +1134,7 @@ mod test {
         }
         insert_contract(&mut db, staking, Bytecode::new_raw(code.into()));
         let (mut state, block) = run_etna_block(db, etna_execution_ctx(BLOCK_START_ROOT), &[]);
-        assert_eq!(state.storage(staking, U256::from(299)).unwrap(), U256::ONE);
+        assert_eq!(state.get_storage(&staking, &U256::from(299)).unwrap(), U256::ONE);
         assert_eq!(block.gas_used, 0);
         assert!(block.receipts.is_empty());
     }
@@ -1090,8 +1193,8 @@ mod test {
         assert_eq!(a.receipts, b.receipts);
         assert_eq!(a.receipts.len(), 1);
         assert!(a.receipts.iter().all(|receipt| receipt.logs.is_empty()));
-        assert_eq!(state_a.storage(staking, U256::ZERO).expect("db read"), U256::from(1u64));
-        assert_eq!(state_a.storage(sink, U256::ZERO).expect("db read"), U256::from(1u64));
+        assert_eq!(state_a.get_storage(&staking, &U256::ZERO).expect("db read"), U256::from(1u64));
+        assert_eq!(state_a.get_storage(&sink, &U256::ZERO).expect("db read"), U256::from(1u64));
     }
 
     /// The one warning reports the failure kind, the gas used and the returned data's length, never
@@ -1134,7 +1237,11 @@ mod test {
             let (mut state, result) = tracing::subscriber::with_default(recorder.clone(), run);
 
             assert_eq!(result.receipts.len(), 1, "{name}");
-            assert_eq!(state.storage(staking, U256::ZERO).expect("db read"), U256::ZERO, "{name}");
+            assert_eq!(
+                state.get_storage(&staking, &U256::ZERO).expect("db read"),
+                U256::ZERO,
+                "{name}"
+            );
             let warnings = recorder.take_matching("block-start staking call");
             assert_eq!(warnings.len(), 1, "{name}: {warnings:?}");
             let warning = &warnings[0];
@@ -1153,7 +1260,7 @@ mod test {
             )
         });
         assert_eq!(result.receipts.len(), 1);
-        assert_eq!(state.basic(staking).expect("db read"), None);
+        assert_eq!(state.get_account(&staking).expect("db read"), None);
         assert!(recorder.take_matching("block-start staking call").is_empty());
     }
 
@@ -1166,9 +1273,12 @@ mod test {
         let slot = U256::from(7u64);
         let tx = recovered_tx(caller, BENCH_SUCCESS_TARGET, 0, 1);
         let mut with_account = db_with_contracts(&[(caller, 0)]);
-        with_account.insert_account_info(staking, AccountInfo::default());
-        with_account.insert_account_storage(staking, slot, U256::from(9u64)).expect("db write");
-        assert_eq!(with_account.basic(staking).expect("db read"), Some(AccountInfo::default()));
+        with_account.insert_account_info(&staking, AccountInfo::default());
+        with_account.insert_account_storage(&staking, &slot, &U256::from(9u64));
+        assert_eq!(
+            with_account.get_account(&staking).expect("db read"),
+            Some(AccountInfo::default())
+        );
 
         let (mut state, result) = run_etna_block(
             with_account,
@@ -1176,7 +1286,7 @@ mod test {
             std::slice::from_ref(&tx),
         );
         // The same block over the same state without the account.
-        let (mut baseline_state, baseline) = run_etna_block(
+        let (_, baseline) = run_etna_block(
             db_with_contracts(&[(caller, 0)]),
             etna_execution_ctx(BLOCK_START_ROOT),
             &[tx],
@@ -1184,22 +1294,20 @@ mod test {
 
         // 13.aa: the account and its storage are gone.
         assert_eq!(result.receipts.len(), 1);
-        assert_eq!(state.basic(staking).expect("db read"), None);
-        assert_eq!(state.storage(staking, slot).expect("db read"), U256::ZERO);
-        state.merge_transitions(BundleRetention::Reverts);
-        let mut bundle = state.take_bundle();
+        assert_eq!(state.get_account(&staking).expect("db read"), None);
+        assert_eq!(state.get_storage(&staking, &slot).expect("db read"), U256::ZERO);
+        let mut bundle = result.state;
         let removed = bundle.state.remove(&staking).expect("the call changes the staking address");
         assert!(removed.was_destroyed(), "{removed:?}");
         assert_eq!(removed.info, None);
         assert_eq!(removed.storage_slot(slot), Some(U256::ZERO));
 
         // 13.aa: everything else equals the same block without the account.
-        baseline_state.merge_transitions(BundleRetention::Reverts);
-        let baseline_bundle = baseline_state.take_bundle();
+        let baseline_bundle = baseline.state;
         assert_eq!(bundle.state, baseline_bundle.state);
         assert_eq!(bundle.contracts, baseline_bundle.contracts);
-        assert_eq!(result.gas_used, baseline.gas_used);
-        assert_eq!(result.receipts, baseline.receipts);
+        assert_eq!(result.result.gas_used, baseline.result.gas_used);
+        assert_eq!(result.result.receipts, baseline.result.receipts);
     }
 
     #[test]
@@ -1224,19 +1332,19 @@ mod test {
             db
         };
         let run = |spec: TaikoChainSpec,
-                   env: EvmEnv<TaikoSpecId>,
+                   env: EthEvmEnv<TaikoEvmTypes>,
                    ctx: TaikoBlockExecutionCtx<'_>,
                    times: usize| {
-            let mut state = State::builder().with_database(db()).build();
+            let mut state = db();
             let evm = TaikoEvmFactory.create_evm(&mut state, env);
             let mut executor =
                 TaikoBlockExecutor::new(evm, ctx, Arc::new(spec), RethReceiptBuilder::default());
             for _ in 0..times {
                 executor.apply_pre_execution_changes().expect("pre-execution must succeed");
             }
-            let (evm, _) = executor.finish().expect("the block must finish");
-            drop(evm);
-            state.storage(staking, U256::ZERO).expect("db read")
+            let result = executor.finish().expect("the block must finish");
+            state.commit_source(&BundleSource(&result.state));
+            state.get_storage(&staking, &U256::ZERO).expect("db read")
         };
 
         let twice = run(etna_chain_spec(), etna_evm_env(), etna_execution_ctx(BLOCK_START_ROOT), 2);
@@ -1246,7 +1354,7 @@ mod test {
         assert_eq!(pre_etna, U256::ZERO);
 
         let mut genesis_env = etna_evm_env();
-        genesis_env.block_env.number = U256::ZERO;
+        genesis_env.block.number = U256::ZERO;
         let mut genesis_ctx = etna_execution_ctx(B256::ZERO);
         genesis_ctx.extra_data = Bytes::new();
         let genesis = run(etna_chain_spec(), genesis_env, genesis_ctx, 1);
@@ -1259,7 +1367,7 @@ mod test {
         let caller = Address::with_last_byte(0x31);
         let mut db = db_with_contracts(&[(caller, 0)]);
         insert_contract(&mut db, staking, Bytecode::new_raw(SET_SLOT_ZERO.into()));
-        let mut state = State::builder().with_database(db).build();
+        let mut state = db;
         let evm = TaikoEvmFactory.create_evm(&mut state, etna_evm_env());
         let mut executor = TaikoBlockExecutor::new(
             evm,
@@ -1273,11 +1381,11 @@ mod test {
             .execute_transaction(recovered_tx(caller, BENCH_SUCCESS_TARGET, 1, 1))
             .expect_err("the first transaction has a nonce gap");
         assert!(is_recoverable_non_anchor_tx_error(&err), "{err:?}");
-        let (evm, result) = executor.finish().expect("the block must finish");
-        drop(evm);
+        let result = executor.finish().expect("the block must finish");
+        state.commit_source(&BundleSource(&result.state));
 
         assert!(result.receipts.is_empty());
-        assert_eq!(state.storage(staking, U256::ZERO).expect("db read"), U256::from(1u64));
+        assert_eq!(state.get_storage(&staking, &U256::ZERO).expect("db read"), U256::from(1u64));
     }
 
     #[test]
@@ -1306,8 +1414,8 @@ mod test {
             &[recovered_tx(caller, probe, 0, 1)],
         );
 
-        assert_eq!(state.storage(staking, U256::ZERO).expect("db read"), U256::from(1u64));
-        assert_eq!(state.storage(probe, U256::ZERO).expect("db read"), U256::from(3_007u64));
+        assert_eq!(state.get_storage(&staking, &U256::ZERO).expect("db read"), U256::from(1u64));
+        assert_eq!(state.get_storage(&probe, &U256::ZERO).expect("db read"), U256::from(3_007u64));
     }
 
     #[test]
@@ -1330,10 +1438,8 @@ mod test {
                 opcode::STOP,
             ])),
         );
-        let mut state = State::builder()
-            .with_database(FailingStorageDb { inner, failing: (staking, U256::ZERO) })
-            .build();
-        let evm = TaikoEvmFactory.create_evm(&mut state, etna_evm_env());
+        let mut state = FailingStorageDb { inner, failing: (staking, U256::ZERO) };
+        let evm = TaikoEvmFactory.create_evm(Db::new(&mut state), etna_evm_env());
         let mut executor = TaikoBlockExecutor::new(
             evm,
             etna_execution_ctx(BLOCK_START_ROOT),
@@ -1344,13 +1450,13 @@ mod test {
             .apply_pre_execution_changes()
             .expect_err("a database fault must fail pre-execution");
         assert!(matches!(err, BlockExecutionError::Internal(_)), "{err:?}");
-        drop(executor);
-        assert_eq!(state.storage(staking, U256::from(1u64)).expect("db read"), U256::ZERO);
+        assert!(executor.into_state().storage(&staking, U256::ONE).is_none());
+        assert_eq!(state.get_storage(&staking, &U256::from(1u64)).expect("db read"), U256::ZERO);
 
         // The error names the spec's chain (167000), not the EVM environment's chain id 167.
         let mut spec = etna_chain_spec();
         spec.inner.chain = 167_000.into();
-        let mut state = State::builder().with_database(db_with_contracts(&[])).build();
+        let mut state = db_with_contracts(&[]);
         let evm = TaikoEvmFactory.create_evm(&mut state, etna_evm_env());
         let mut executor = TaikoBlockExecutor::new(
             evm,
@@ -1378,7 +1484,7 @@ mod test {
             (Some(root), Some(Bytes::from(vec![25; 29])), "basefeeSharingPctg"),
         ];
         for (parent_beacon_block_root, extra_data, expected) in cases {
-            let mut state = State::builder().with_database(db_with_contracts(&[])).build();
+            let mut state = db_with_contracts(&[]);
             let evm = TaikoEvmFactory.create_evm(&mut state, etna_evm_env());
             let mut ctx = etna_execution_ctx(root);
             ctx.parent_beacon_block_root = parent_beacon_block_root;
@@ -1397,6 +1503,97 @@ mod test {
     }
 
     #[test]
+    fn etna_root_updates_and_access_list_exclude_a_discarded_transaction() {
+        let staking = etna_test_staking_address();
+        let discarded = Address::with_last_byte(0xa1);
+        let committed = Address::with_last_byte(0xa2);
+        let mut db = db_with_contracts(&[(BENCH_CALLER, 0)]);
+        for target in [staking, discarded, committed] {
+            insert_contract(&mut db, target, Bytecode::new_raw(SET_SLOT_ZERO.into()));
+        }
+        let evm = TaikoEvmFactory.create_evm(db, etna_evm_env());
+        let mut executor = TaikoBlockExecutor::new(
+            evm,
+            etna_execution_ctx(BLOCK_START_ROOT),
+            Arc::new(etna_chain_spec()),
+            RethReceiptBuilder::default(),
+        );
+        let (sender, updates) = std::sync::mpsc::channel();
+        assert!(executor.set_state_hook(move |update| sender.send(update).unwrap()));
+        executor.enable_block_access_list_builder();
+        executor.apply_pre_execution_changes().unwrap();
+        let candidate = |to| recovered_tx(BENCH_CALLER, to, 0, 1);
+        assert!(
+            executor
+                .execute_transaction_with_commit_condition(candidate(discarded), |result, _| {
+                    assert!(result.is_success());
+                    CommitChanges::No
+                },)
+                .unwrap()
+                .is_none()
+        );
+        executor.execute_transaction(candidate(committed)).unwrap();
+        let (output, access_list) = executor.finish_with_block_access_list().unwrap();
+
+        let updates = updates.into_iter().collect::<Vec<_>>();
+        let list = access_list.unwrap();
+        assert_eq!(output.receipts.len(), 1);
+        assert!(output.state.account(&discarded).is_none());
+        assert!(updates.iter().all(|update| update.account(&discarded).is_none()));
+        assert!(list.iter().all(|change| change.address != discarded));
+        for (target, index) in [(staking, 0), (committed, 1)] {
+            assert_eq!(output.state.storage(&target, U256::ZERO), Some(U256::ONE));
+            let update = updates.iter().find_map(|u| u.account(&target)).unwrap();
+            assert_eq!(update.storage[0].1.present_value(), U256::ONE);
+            let changes = list.iter().find(|change| change.address == target).unwrap();
+            assert_eq!(
+                changes.storage_changes[0].changes[0].block_access_index,
+                BlockAccessIndex::new(index)
+            );
+        }
+    }
+
+    #[test]
+    fn etna_parallel_import_rebuilds_the_serial_access_list() {
+        let make_executor = || {
+            let db = db_with_contracts(&[(BENCH_CALLER, 0)]);
+            TaikoBlockExecutor::new(
+                TaikoEvmFactory.create_evm(db, etna_evm_env()),
+                etna_execution_ctx(BLOCK_START_ROOT),
+                Arc::new(etna_chain_spec()),
+                RethReceiptBuilder::default(),
+            )
+        };
+        let tx = |nonce| recovered_tx(BENCH_CALLER, BENCH_SUCCESS_TARGET, nonce, 1);
+        let mut serial = make_executor();
+        serial.enable_block_access_list_builder();
+        serial.apply_pre_execution_changes().unwrap();
+        serial.execute_transaction(tx(0)).unwrap();
+        serial.execute_transaction(tx(1)).unwrap();
+        let (expected, list) = serial.finish_with_block_access_list().unwrap();
+
+        // A worker executes transactions out of order against the block access list.
+        let mut worker = make_executor();
+        let bal = <TaikoBlockExecutor>::convert_block_access_list(list.as_ref().unwrap()).unwrap();
+        worker.set_block_access_list(Arc::new(bal));
+        let [second, first] = [1, 0].map(|nonce| {
+            worker.set_block_access_index(BlockAccessIndex::from_tx_index(nonce));
+            worker.execute_transaction_without_commit(tx(nonce)).unwrap()
+        });
+
+        // Only the canonical executor runs system calls and commits the ordered results.
+        let mut canonical = make_executor();
+        canonical.enable_block_access_list_builder();
+        canonical.apply_pre_execution_changes().unwrap();
+        canonical.commit_transaction(first).unwrap();
+        canonical.commit_transaction(second).unwrap();
+        let (actual, rebuilt) = canonical.finish_with_block_access_list().unwrap();
+        assert_eq!(rebuilt, list);
+        assert_eq!(actual.result, expected.result);
+        assert_eq!(actual.state.account(&BENCH_CALLER), expected.state.account(&BENCH_CALLER));
+    }
+
+    #[test]
     fn etna_caps_only_the_execution_reservation() {
         let limit = 45_000_000;
         let cap = MAX_TX_GAS_LIMIT_OSAKA;
@@ -1410,10 +1607,10 @@ mod test {
         let probe = Address::with_last_byte(0xc0);
         let mut db = db_with_contracts(&[(BENCH_CALLER, 0)]);
         insert_contract(&mut db, probe, slot_recorder_bytecode(&[&[opcode::SLOTNUM]]));
-        let mut state = State::builder().with_database(db).build();
+        let mut state = db;
         let state_gas = 64 * 1_530;
         let mut env = etna_evm_env();
-        env.block_env.gas_limit = 5_000_000 + state_gas;
+        env.block.gas_limit = U256::from(5_000_000 + state_gas);
         let evm = TaikoEvmFactory.create_evm(&mut state, env);
         let mut executor = TaikoBlockExecutor::new(
             evm,
@@ -1436,7 +1633,7 @@ mod test {
             ))
         ));
         let next = executor.execute_transaction(second(5_000_000)).unwrap();
-        let (_, block) = executor.finish().unwrap();
+        let block = executor.finish().unwrap();
 
         let charged = 15_000 + 2 + 3 + 2_100 + 10_000 + state_gas;
         assert_eq!(gas.state_gas_used(), state_gas);
@@ -1451,10 +1648,10 @@ mod test {
     fn etna_pre_execution_shares_fees_without_anchor_exemption() {
         let golden = Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS);
         let treasury = get_treasury_address(167);
-        let mut state = State::builder().with_database(db_with_contracts(&[(golden, 0)])).build();
+        let mut state = db_with_contracts(&[(golden, 0)]);
         let mut env = etna_evm_env();
-        env.block_env.basefee = 10;
-        env.block_env.beneficiary = Address::with_last_byte(0xBB);
+        env.block.basefee = U256::from(10);
+        env.block.beneficiary = Address::with_last_byte(0xBB);
         let evm = TaikoEvmFactory.create_evm(&mut state, env);
         let ctx = etna_execution_ctx(B256::with_last_byte(7));
         let mut executor = TaikoBlockExecutor::new(
@@ -1467,31 +1664,23 @@ mod test {
         let result = executor
             .execute_transaction_without_commit(recovered_tx(golden, treasury, 0, 10))
             .unwrap();
-        assert_eq!(result.result.result.tx_gas_used(), 15_000);
+        assert_eq!(result.result().result.tx_gas_used(), 15_000);
         assert_eq!(
-            result.result.state[&golden].info.balance,
+            result.result().pending_state.account_info(&golden).unwrap().balance,
             U256::from(10_000_000_000u64 - 150_000)
         );
-        assert_eq!(result.result.state[&treasury].info.balance, U256::ZERO);
+        // EIP-161 removes a touched, empty treasury. Any credit would keep it alive.
+        let transfer = result.result().pending_state.account_changes_for(&treasury).unwrap();
+        assert_eq!(transfer.current, None);
         assert_eq!(
-            result.result.state[&Address::with_last_byte(0xBB)].info.balance,
+            result
+                .result()
+                .pending_state
+                .account_info(&Address::with_last_byte(0xBB))
+                .unwrap()
+                .balance,
             U256::from(150_000)
         );
-    }
-
-    #[test]
-    fn test_encode_anchor_system_call_data() {
-        let base_fee_share_pctg = U64::random().to::<u64>();
-        let caller_nonce = U64::random().to::<u64>();
-        let encoded_data = encode_anchor_system_call_data(base_fee_share_pctg, caller_nonce);
-        assert_eq!(encoded_data.len(), 16);
-        assert_eq!(&encoded_data[..8], &base_fee_share_pctg.to_be_bytes());
-        assert_eq!(&encoded_data[8..], &caller_nonce.to_be_bytes());
-
-        let (decoded_pctg, decoded_nonce) =
-            decode_anchor_system_call_data(&encoded_data).expect("decoding should succeed");
-        assert_eq!(decoded_pctg, base_fee_share_pctg);
-        assert_eq!(decoded_nonce, caller_nonce);
     }
 
     #[test]
@@ -1509,8 +1698,7 @@ mod test {
     #[test]
     fn executor_reserves_block_zk_gas_and_synchronizes_execution_context() {
         let chain_spec = Arc::new(unzen_chain_spec());
-        let mut state =
-            State::builder().with_database(db_with_contracts(&[])).with_bundle_update().build();
+        let mut state = db_with_contracts(&[]);
         let evm = TaikoEvmFactory.create_evm(&mut state, unzen_evm_env());
         let ctx = unzen_execution_ctx();
         let mut executor =
@@ -1524,10 +1712,9 @@ mod test {
     #[test]
     fn executor_reserves_block_zk_gas_as_noop_without_meter() {
         let chain_spec = Arc::new(unzen_chain_spec());
-        let mut state =
-            State::builder().with_database(db_with_contracts(&[])).with_bundle_update().build();
+        let mut state = db_with_contracts(&[]);
         let mut env = unzen_evm_env();
-        env.cfg_env.spec = TaikoSpecId::SHASTA;
+        env = TaikoEvmFactory.evm_env(TaikoSpecId::SHASTA, env.block, env.version.chain_id);
         let evm = TaikoEvmFactory.create_evm(&mut state, env);
         let ctx = unzen_execution_ctx();
         let mut executor =
@@ -1543,10 +1730,7 @@ mod test {
         let caller_a = Address::with_last_byte(0x31);
         let caller_b = Address::with_last_byte(0x32);
         let chain_spec = Arc::new(unzen_chain_spec());
-        let mut state = State::builder()
-            .with_database(db_with_contracts(&[(caller_a, 0), (caller_b, 0)]))
-            .with_bundle_update()
-            .build();
+        let mut state = db_with_contracts(&[(caller_a, 0), (caller_b, 0)]);
         let evm = TaikoEvmFactory.create_evm(&mut state, unzen_evm_env());
         let ctx = unzen_execution_ctx();
         let mut executor =
@@ -1604,9 +1788,9 @@ mod test {
             ])),
         );
         let funded_balance =
-            db.basic(caller_a).expect("db read").expect("caller a is funded").balance;
+            db.get_account(&caller_a).expect("db read").expect("caller a is funded").balance;
         let chain_spec = Arc::new(unzen_chain_spec());
-        let mut state = State::builder().with_database(db).with_bundle_update().build();
+        let mut state = db;
         let evm = TaikoEvmFactory.create_evm(&mut state, unzen_evm_env());
         let ctx = unzen_execution_ctx();
         let mut executor =
@@ -1622,22 +1806,24 @@ mod test {
         executor
             .execute_transaction(recovered_tx(caller_b, BENCH_SUCCESS_TARGET, 0, 1))
             .expect("the next transaction should run once exhaustion is cleared");
-        let (evm, _) = executor.finish().expect("executor should finish");
-        drop(evm);
+        let result = executor.finish().expect("executor should finish");
+        state.commit_source(&BundleSource(&result.state));
 
         // The overflowed transaction left nothing behind: no nonce bump, no fee charge and no
         // storage write. Only the next transaction's changes are in the state.
-        let a = state.basic(caller_a).expect("db read").expect("caller a exists");
+        let a = state.get_account(&caller_a).expect("db read").expect("caller a exists");
         assert_eq!(a.nonce, 0);
         assert_eq!(a.balance, funded_balance);
-        assert_eq!(state.storage(writer, U256::ZERO).expect("db read"), U256::ZERO);
-        assert_eq!(state.basic(caller_b).expect("db read").expect("caller b exists").nonce, 1);
+        assert_eq!(state.get_storage(&writer, &U256::ZERO).expect("db read"), U256::ZERO);
+        assert_eq!(
+            state.get_account(&caller_b).expect("db read").expect("caller b exists").nonce,
+            1
+        );
         let finalized = ctx.finalized_block_zk_gas();
         assert!(finalized >= TX_INTRINSIC_ZK_GAS);
         assert!(finalized < BLOCK_ZK_GAS_LIMIT);
 
-        state.merge_transitions(BundleRetention::Reverts);
-        let bundle = state.take_bundle();
+        let bundle = result.state;
         assert!(bundle.account(&caller_a).is_none());
         assert!(bundle.account(&writer).is_none());
         assert!(bundle.account(&caller_b).is_some());
@@ -1648,8 +1834,7 @@ mod test {
         let chain_spec = Arc::new(unzen_chain_spec());
 
         {
-            let mut state =
-                State::builder().with_database(db_with_contracts(&[])).with_bundle_update().build();
+            let mut state = db_with_contracts(&[]);
             let evm = TaikoEvmFactory.create_evm(&mut state, unzen_evm_env());
             let mut executor = TaikoBlockExecutor::new(
                 evm,
@@ -1664,8 +1849,7 @@ mod test {
         }
 
         {
-            let mut state =
-                State::builder().with_database(db_with_contracts(&[])).with_bundle_update().build();
+            let mut state = db_with_contracts(&[]);
             let evm = TaikoEvmFactory.create_evm(&mut state, unzen_evm_env());
             let mut executor = TaikoBlockExecutor::new(
                 evm,
@@ -1680,10 +1864,9 @@ mod test {
         }
 
         {
-            let mut state =
-                State::builder().with_database(db_with_contracts(&[])).with_bundle_update().build();
+            let mut state = db_with_contracts(&[]);
             let mut env = unzen_evm_env();
-            env.cfg_env.spec = TaikoSpecId::SHASTA;
+            env = TaikoEvmFactory.evm_env(TaikoSpecId::SHASTA, env.block, env.version.chain_id);
             let evm = TaikoEvmFactory.create_evm(&mut state, env);
             let mut executor = TaikoBlockExecutor::new(
                 evm,
@@ -1699,12 +1882,36 @@ mod test {
     }
 
     #[test]
+    fn inspector_error_with_the_same_message_does_not_exhaust_zk_gas() {
+        struct FailingInspector;
+
+        impl evm2::Inspector<TaikoEvmTypes> for FailingInspector {
+            fn step(&mut self, interp: &mut evm2::interpreter::Interpreter<'_, '_, TaikoEvmTypes>) {
+                let message = ZkGasLimitExceeded.to_string();
+                let stop = interp.fail(evm2::ExecutionError::Fatal(message.into()));
+                interp.set_stop(stop);
+            }
+        }
+
+        let db = db_with_contracts(&[(BENCH_CALLER, 0)]);
+        let evm = TaikoEvmFactory.create_evm_with_inspector(db, unzen_evm_env(), FailingInspector);
+        let mut executor = TaikoBlockExecutor::new(
+            evm,
+            unzen_execution_ctx(),
+            Arc::new(unzen_chain_spec()),
+            RethReceiptBuilder::default(),
+        );
+        let tx = recovered_tx(BENCH_CALLER, BENCH_SUCCESS_TARGET, 0, 1);
+        let err = executor.execute_transaction(tx.clone()).unwrap_err();
+        assert!(!is_zk_gas_limit_exceeded(&err), "{err:?}");
+        executor.evm_mut().set_inspector(evm2::NoopInspector::default());
+        executor.execute_transaction(tx).expect("the block must still accept transactions");
+    }
+
+    #[test]
     fn executor_discards_limit_exceeded_tx_and_stops_after_it() {
         let chain_spec = Arc::new(unzen_chain_spec());
-        let mut state = State::builder()
-            .with_database(db_with_contracts(&[(BENCH_CALLER, 0)]))
-            .with_bundle_update()
-            .build();
+        let mut state = db_with_contracts(&[(BENCH_CALLER, 0)]);
         let evm = TaikoEvmFactory.create_evm(&mut state, unzen_evm_env());
         assert_eq!(evm.block_zk_gas_used(), Some(0));
         let ctx = unzen_execution_ctx();
@@ -1732,7 +1939,7 @@ mod test {
             .expect_err("later transactions should not execute after zk gas exhaustion");
         assert!(is_zk_gas_limit_exceeded(&repeated_err));
 
-        let (_, result) = executor.finish().expect("executor should finish after truncation");
+        let result = executor.finish().expect("executor should finish after truncation");
         assert_eq!(result.receipts.len(), 1);
         assert_eq!(result.gas_used, gas_used.tx_gas_used());
     }
@@ -1740,10 +1947,7 @@ mod test {
     #[test]
     fn executor_includes_tx_intrinsic_in_committed_block_zk_gas() {
         let chain_spec = Arc::new(unzen_chain_spec());
-        let mut state = State::builder()
-            .with_database(db_with_contracts(&[(BENCH_CALLER, 0)]))
-            .with_bundle_update()
-            .build();
+        let mut state = db_with_contracts(&[(BENCH_CALLER, 0)]);
         let evm = TaikoEvmFactory.create_evm(&mut state, unzen_evm_env());
         let ctx = unzen_execution_ctx();
         let mut executor =
@@ -1764,10 +1968,7 @@ mod test {
     #[test]
     fn execute_block_stops_after_non_anchor_zk_gas_exhaustion() {
         let chain_spec = Arc::new(unzen_chain_spec());
-        let mut state = State::builder()
-            .with_database(db_with_contracts(&[(BENCH_CALLER, 0)]))
-            .with_bundle_update()
-            .build();
+        let mut state = db_with_contracts(&[(BENCH_CALLER, 0)]);
         let evm = TaikoEvmFactory.create_evm(&mut state, unzen_evm_env());
         let ctx = unzen_execution_ctx();
         let executor =
@@ -1788,10 +1989,7 @@ mod test {
     #[test]
     fn executor_rejects_imported_unzen_block_when_difficulty_mismatches_finalized_zk_gas() {
         let chain_spec = Arc::new(unzen_chain_spec());
-        let mut state = State::builder()
-            .with_database(db_with_contracts(&[(BENCH_CALLER, 0)]))
-            .with_bundle_update()
-            .build();
+        let mut state = db_with_contracts(&[(BENCH_CALLER, 0)]);
         let evm = TaikoEvmFactory.create_evm(&mut state, unzen_evm_env());
         let mut ctx = unzen_execution_ctx();
         ctx.expected_difficulty = Some(U256::ZERO);
@@ -1841,7 +2039,7 @@ mod test {
         let make_executor = || {
             let mut db = CacheDB::<EmptyDB>::default();
             db.insert_account_info(
-                golden_touch,
+                &golden_touch,
                 AccountInfo { nonce, balance: U256::ZERO, ..Default::default() },
             );
 

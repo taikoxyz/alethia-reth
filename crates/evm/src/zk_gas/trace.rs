@@ -18,20 +18,15 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256};
-use reth_revm::{
-    DatabaseRef, Inspector,
-    context::{ContextTr, JournalEntry, JournalInner, JournalTr},
-    interpreter::{
-        Interpreter,
-        interpreter::EthInterpreter,
-        interpreter_types::{InputsTr, Jumps, MemoryTr, ReturnData, RuntimeFlag},
-    },
-    state::{AccountInfo, Bytecode, bytecode::opcode},
+use alloy_primitives::{Address, U256};
+use evm2::{
+    Inspector, LoadError,
+    evm::State,
+    interpreter::{Interpreter, op as opcode, opcode::OpCode},
+    utils::WordExt,
 };
-use revm_database_interface::Database;
 
-use crate::alloy::TaikoEvmContext;
+use crate::evm::TaikoEvmTypes;
 
 /// One zk gas event of a metered execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,6 +197,7 @@ impl TraceLog {
 }
 
 impl ZkGasTraceSink for TraceLog {
+    /// Records the meter event alongside any pre-step facts.
     fn on_event(&mut self, event: ZkGasTraceEvent) {
         self.push(TraceRecord::Event(event));
     }
@@ -209,9 +205,7 @@ impl ZkGasTraceSink for TraceLog {
 
 /// Inner inspector that records the state each step starts from.
 ///
-/// It reads in `step`, which runs before the opcode, and only reads: the interpreter, the
-/// journal's state and warm sets, and [`DatabaseRef`] for what the journal has not loaded. It
-/// never calls a [`Database`] method, which would fill the database cache.
+/// Inspects the overlay without warming the accounts or slots the instruction will access.
 #[derive(Clone, Debug)]
 pub struct TraceFactsInspector {
     /// Where the facts go.
@@ -225,212 +219,112 @@ impl TraceFactsInspector {
     }
 }
 
-impl<DB> Inspector<TaikoEvmContext<DB>, EthInterpreter> for TraceFactsInspector
-where
-    DB: Database + DatabaseRef,
-{
-    fn step(
-        &mut self,
-        interp: &mut Interpreter<EthInterpreter>,
-        context: &mut TaikoEvmContext<DB>,
-    ) {
-        self.log.push(TraceRecord::Pre(read_pre(interp, context)));
+impl Inspector<TaikoEvmTypes> for TraceFactsInspector {
+    /// Records facts before execution can mutate the frame or touch the journal.
+    fn step(&mut self, interp: &mut Interpreter<'_, '_, TaikoEvmTypes>) {
+        self.log.push(TraceRecord::Pre(read_pre(interp)));
     }
 }
 
-/// Reads the state step `interp` starts from.
-fn read_pre<DB: Database + DatabaseRef>(
-    interp: &Interpreter<EthInterpreter>,
-    context: &TaikoEvmContext<DB>,
-) -> StepPre {
-    let opcode = interp.bytecode.opcode();
-    let data = interp.stack.data();
-    let inputs = opcode::OpCode::new(opcode).map_or(0, |op| usize::from(op.inputs()));
-    let stack: Vec<U256> = data.iter().rev().take(inputs).copied().collect();
-    let facts = if data.len() < inputs {
-        // The step halts on stack underflow before reading any state.
-        StepFacts::None
-    } else {
-        let state = StateView {
-            journal: &context.journaled_state.inner,
-            db: &context.journaled_state.database,
-        };
-        read_facts(opcode, &stack, interp, &state)
-    };
+/// Reads the frame and the inputs of its next instruction.
+fn read_pre(interp: &mut Interpreter<'_, '_, TaikoEvmTypes>) -> StepPre {
+    let opcode = interp.opcode();
+    let stack_len = interp.stack().len();
+    let inputs = OpCode::new(opcode).map_or(0, |op| usize::from(op.inputs()));
+    let stack: Vec<_> = interp.stack().as_slice().iter().rev().take(inputs).copied().collect();
+    let facts =
+        if stack_len < inputs { StepFacts::None } else { read_facts(opcode, &stack, interp) };
     StepPre {
-        depth: context.journal_ref().depth(),
-        pc: interp.bytecode.pc(),
+        depth: usize::from(interp.message().depth) + 1,
+        pc: interp.pc(),
         opcode,
-        gas: interp.gas.remaining(),
-        is_static: interp.runtime_flag.is_static(),
-        stack_len: data.len(),
+        gas: interp.gas().remaining(),
+        is_static: interp.is_static(),
+        stack_len,
         stack,
-        memory_size: interp.memory.size(),
+        memory_size: interp.memory().len(),
         facts,
     }
 }
 
-/// Reads the facts of `opcode`, whose stack inputs (top first) are `stack`.
-fn read_facts<DB: DatabaseRef>(
+/// Reads the facts of `opcode`, whose stack inputs are listed top first.
+fn read_facts(
     opcode: u8,
     stack: &[U256],
-    interp: &Interpreter<EthInterpreter>,
-    state: &StateView<'_, DB>,
+    interp: &mut Interpreter<'_, '_, TaikoEvmTypes>,
 ) -> StepFacts {
-    let word_address = |word: U256| Address::from_word(B256::from(word.to_be_bytes::<32>()));
+    let contract = interp.message().destination;
     match opcode {
         opcode::JUMP | opcode::JUMPI => {
-            // revm saturates the target to `usize` and looks it up in the jump table.
-            let target = stack[0].saturating_to::<usize>();
             let jumpdest_valid =
-                interp.bytecode.legacy_jump_table().is_some_and(|table| table.is_valid(target));
+                interp.bytecode().is_valid_jumpdest(stack[0].saturating_to::<usize>());
             StepFacts::Jump { jumpdest_valid }
         }
         opcode::RETURNDATACOPY => {
-            StepFacts::ReturnDataCopy { returndata_size: interp.return_data.buffer().len() }
+            StepFacts::ReturnDataCopy { returndata_size: interp.return_data().len() }
         }
-        opcode::SLOAD => {
-            let (slot_warm, _, _) = state.slot(interp.input.target_address(), stack[0]);
-            StepFacts::Sload { slot_warm }
-        }
-        opcode::SSTORE => {
-            let (slot_warm, original, current) =
-                state.slot(interp.input.target_address(), stack[0]);
+        opcode::SLOAD | opcode::SSTORE => {
+            let state = interp.host().state_mut();
+            let key = stack[0];
+            let slot_warm = state.storage(&contract).expect("executing account").is_warm(&key);
+            if opcode == opcode::SLOAD {
+                return StepFacts::Sload { slot_warm };
+            }
+            let (original, current) = if state.get_storage(&contract, &key).is_some() {
+                let slot = state.storage_slot(&contract, key).expect("loaded slot");
+                (slot.original(), slot.current())
+            } else {
+                let value = state.storage_slot_untracked(&contract, &key).expect("read slot");
+                (value, value)
+            };
             StepFacts::Sstore { slot_warm, original, current }
         }
         opcode::BALANCE | opcode::EXTCODESIZE | opcode::EXTCODEHASH | opcode::EXTCODECOPY => {
-            StepFacts::Account { account_warm: state.account_warm(word_address(stack[0])) }
+            StepFacts::Account {
+                account_warm: account_warm(interp.host().state_mut(), &stack[0].to_address()),
+            }
         }
         opcode::CALL | opcode::CALLCODE | opcode::DELEGATECALL | opcode::STATICCALL => {
-            let target = word_address(stack[1]);
-            let (info, account_empty) = state.account(target);
-            let delegate = state.code(&info).eip7702_address();
-            let delegate_warm = delegate.map(|delegate| state.account_warm(delegate));
+            let state = interp.host().state_mut();
+            let target = stack[1].to_address();
+            let delegate =
+                state.code_untracked(&target).expect("read call target").eip7702_address();
             StepFacts::Call {
-                account_warm: state.account_warm(target),
-                account_empty,
-                delegate_warm,
+                account_warm: account_warm(state, &target),
+                account_empty: account_empty(state, &target),
+                delegate_warm: delegate.map(|address| account_warm(state, &address)),
                 delegate_is_target: delegate == Some(target),
             }
         }
         opcode::SELFDESTRUCT => {
-            let beneficiary = word_address(stack[0]);
-            let (_, account_empty) = state.account(beneficiary);
-            let (contract, _) = state.account(interp.input.target_address());
+            let state = interp.host().state_mut();
+            let beneficiary = stack[0].to_address();
+            let info = state.account_info_untracked(&contract).expect("read executing account");
             StepFacts::SelfDestruct {
-                account_warm: state.account_warm(beneficiary),
-                account_empty,
-                self_balance: contract.balance,
+                account_warm: account_warm(state, &beneficiary),
+                account_empty: account_empty(state, &beneficiary),
+                self_balance: info.unwrap_or_default().balance,
             }
         }
         _ => StepFacts::None,
     }
 }
 
-/// Read-only view of the journal and the database behind it, mirroring how revm-context 43's
-/// journal decides warmth and loads values (`JournalInner::load_account_mut_optional` and
-/// `JournaledAccount::sload_concrete_error`) without changing either.
-struct StateView<'a, DB> {
-    /// The journal of the current tx.
-    journal: &'a JournalInner<JournalEntry>,
-    /// The database the journal loads from.
-    db: &'a DB,
+/// Checks EIP-2929 warmth without loading a cold account into the transaction overlay.
+fn account_warm(state: &mut State<'_>, address: &Address) -> bool {
+    if state.prewarm_set().is_warm(address) {
+        return true;
+    }
+    match state.account_with_skip(address, true) {
+        Ok(account) => account.is_warm(),
+        Err(LoadError::ColdLoadSkipped) => false,
+        Err(err) => panic!("read account {address}: {err}"),
+    }
 }
 
-impl<DB: DatabaseRef> StateView<'_, DB> {
-    /// Whether loading `address` now would be a warm access.
-    fn account_warm(&self, address: Address) -> bool {
-        match self.journal.state.get(&address) {
-            Some(account) => {
-                !(account.is_cold_transaction_id(self.journal.transaction_id) &&
-                    self.journal.warm_addresses.is_cold(&address))
-            }
-            None => self.journal.warm_addresses.is_warm(&address),
-        }
-    }
-
-    /// The account info `address` would load with now, and whether it is empty (EIP-161 aware).
-    fn account(&self, address: Address) -> (AccountInfo, bool) {
-        match self.journal.state.get(&address) {
-            // A cold load of an account self-destructed in an earlier tx clears it first.
-            Some(account)
-                if account.is_cold_transaction_id(self.journal.transaction_id) &&
-                    account.is_selfdestructed_locally() =>
-            {
-                (AccountInfo::default(), true)
-            }
-            Some(account) => {
-                (account.info.clone(), account.state_clear_aware_is_empty(self.journal.cfg.spec))
-            }
-            None => match self.db.basic_ref(address) {
-                Ok(Some(info)) => {
-                    assert!(
-                        info.account_id.is_none(),
-                        "trace facts: account ids (block access lists) are not supported"
-                    );
-                    let empty = info.is_empty();
-                    (info, empty)
-                }
-                Ok(None) => (AccountInfo::default(), true),
-                Err(_) => panic!("trace facts: database read of account {address} failed"),
-            },
-        }
-    }
-
-    /// The code of `info`.
-    fn code(&self, info: &AccountInfo) -> Bytecode {
-        if let Some(code) = &info.code {
-            return code.clone();
-        }
-        if info.code_hash == KECCAK256_EMPTY {
-            return Bytecode::default();
-        }
-        self.db.code_by_hash_ref(info.code_hash).unwrap_or_else(|_| {
-            panic!("trace facts: database read of code {} failed", info.code_hash)
-        })
-    }
-
-    /// Whether loading slot `key` of the executing contract `address` now would be a warm access,
-    /// with the slot's original (tx start) and current values.
-    fn slot(&self, address: Address, key: U256) -> (bool, U256, U256) {
-        let journal = self.journal;
-        let tid = journal.transaction_id;
-        let account = journal
-            .state
-            .get(&address)
-            .expect("trace facts: the executing contract is loaded in the journal");
-        assert!(
-            !account.is_cold_transaction_id(tid),
-            "trace facts: the executing contract {address} is not warm in the current tx"
-        );
-        let in_access_list = journal.warm_addresses.is_storage_warm(&address, &key);
-        match account.storage.get(&key) {
-            Some(slot) => {
-                let warm = !slot.is_cold_transaction_id(tid) || in_access_list;
-                // A slot last touched in an earlier tx is re-baselined when it is loaded.
-                let original = if slot.transaction_id == tid {
-                    slot.original_value
-                } else {
-                    slot.present_value
-                };
-                (warm, original, slot.present_value)
-            }
-            None => {
-                let value = if account.is_created() {
-                    U256::ZERO
-                } else {
-                    assert!(
-                        account.info.account_id.is_none(),
-                        "trace facts: account ids (block access lists) are not supported"
-                    );
-                    self.db.storage_ref(address, key).unwrap_or_else(|_| {
-                        panic!("trace facts: database read of slot {key} of {address} failed")
-                    })
-                };
-                (in_access_list, value, value)
-            }
-        }
-    }
+/// Reads EIP-161 emptiness without registering an access.
+fn account_empty(state: &mut State<'_>, address: &Address) -> bool {
+    state.account_info_untracked(address).expect("read account").is_none_or(|info| info.is_empty())
 }
 
 /// How a block tx ended.

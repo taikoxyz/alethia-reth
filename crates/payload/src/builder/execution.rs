@@ -2,23 +2,19 @@
 
 use alloy_consensus::Transaction;
 use alloy_eips::eip4844::BYTES_PER_BLOB;
-use alloy_primitives::B256;
+use alloy_primitives::{B256, U256};
 use alloy_rlp::Encodable;
 use reth::{
     providers::{ChainSpecProvider, StateProviderFactory},
-    revm::primitives::U256,
     tasks::CancelOnDrop,
 };
 use reth_errors::RethError;
 use reth_ethereum::{EthPrimitives, TransactionSigned as EthTransactionSigned};
 use reth_evm::{
-    Evm,
-    block::{BlockExecutionError, BlockValidationError, CommitChanges, TxResult},
-    execute::BlockBuilder,
+    BlockExecutionError, BlockValidationError, CommitChanges, EvmEnv, execute::BlockBuilder,
 };
 use reth_payload_builder_primitives::PayloadBuilderError;
 use reth_primitives_traits::{Header as RethHeader, NodePrimitives, Recovered};
-use reth_revm::context::Block as _;
 use tracing::{debug, trace, warn};
 
 use alethia_reth_block::{
@@ -87,8 +83,8 @@ pub(super) fn execute_provided_transactions(
     let mut total_fees = U256::ZERO;
     // Only gasUsed can change the header length. At 124,000 bytes the RLP list prefixes
     // stay the same width, so gasUsed and the transaction items can share one budget.
-    let mut remaining =
-        tx_bytes_budget.map(|bytes| bytes + builder.evm_mut().block().gas_limit().length() as u64);
+    let mut remaining = tx_bytes_budget
+        .map(|bytes| bytes + builder.evm_env().block_env().gas_limit.to::<u64>().length() as u64);
 
     for tx in transactions {
         if cancel.is_cancelled() {
@@ -107,15 +103,16 @@ pub(super) fn execute_provided_transactions(
         }
 
         let recovered_tx: Recovered<<EthPrimitives as NodePrimitives>::SignedTx> = tx.clone();
-        let executed = builder.execute_transaction_with_commit_condition(recovered_tx, |output| {
-            if let Some(left) = remaining {
-                let used = gas.with_transaction(output.result().result.gas()).used();
-                if tx_bytes + used.length() as u64 > left {
-                    return CommitChanges::No;
+        let executed =
+            builder.execute_transaction_with_commit_condition(recovered_tx, |output, _| {
+                if let Some(left) = remaining {
+                    let used = gas.with_transaction(output).used();
+                    if tx_bytes + used.length() as u64 > left {
+                        return CommitChanges::No;
+                    }
                 }
-            }
-            CommitChanges::Yes
-        });
+                CommitChanges::Yes
+            });
         let gas_used = match executed {
             Ok(Some(gas_output)) => gas_output.tx_gas_used(),
             Ok(None) => continue,
@@ -268,16 +265,15 @@ pub(super) mod tests {
     use alloy_primitives::{Address, B256, Bytes};
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
-    use reth::revm::State;
+    use evm2::bytecode::Bytecode;
     use reth_evm::{
-        Evm, EvmFactory,
-        block::{BlockExecutionError, BlockExecutor, CommitChanges},
+        BlockExecutionError, BlockExecutionOutput, BlockExecutor, CommitChanges, Evm,
+        FromTxWithEncoded, GasOutput,
         execute::{BlockBuilder, BlockBuilderOutcome, ExecutorTx},
     };
     use reth_evm_ethereum::RethReceiptBuilder;
     use reth_primitives_traits::Recovered;
     use reth_provider::test_utils::MockEthProvider;
-    use reth_revm::{Database, state::Bytecode};
     use reth_storage_api::StateProvider;
     use reth_transaction_pool::{
         TransactionOrigin, TransactionPool,
@@ -343,10 +339,15 @@ pub(super) mod tests {
         E: BlockExecutor<
                 Transaction = reth_ethereum::TransactionSigned,
                 Receipt = reth_ethereum::Receipt,
+                Evm: Evm<Transaction: FromTxWithEncoded<EthTransactionSigned>>,
             >,
     {
         type Primitives = EthPrimitives;
         type Executor = E;
+        type EvmEnv = <ExecutorBackedBuilder<E> as BlockBuilder>::EvmEnv;
+        fn evm_env(&self) -> &Self::EvmEnv {
+            self.inner.evm_env()
+        }
 
         fn apply_pre_execution_changes(&mut self) -> Result<(), BlockExecutionError> {
             self.inner.apply_pre_execution_changes()
@@ -355,8 +356,11 @@ pub(super) mod tests {
         fn execute_transaction_with_commit_condition(
             &mut self,
             tx: impl ExecutorTx<Self::Executor>,
-            f: impl FnOnce(&<Self::Executor as BlockExecutor>::Result) -> CommitChanges,
-        ) -> Result<Option<reth_evm::block::GasOutput>, BlockExecutionError> {
+            f: impl FnOnce(
+                &evm2::TxResult<<E::Evm as Evm>::EvmTypes>,
+                evm2::TxStateChanges<'_>,
+            ) -> CommitChanges,
+        ) -> Result<Option<GasOutput>, BlockExecutionError> {
             if let Some(err) = self.next_error.take() {
                 return Err(err);
             }
@@ -364,12 +368,28 @@ pub(super) mod tests {
             self.inner.execute_transaction_with_commit_condition(tx, f)
         }
 
-        fn finish(
+        fn execute_transaction_with_result_closure(
+            &mut self,
+            tx: impl ExecutorTx<Self::Executor>,
+            f: impl FnOnce(&E::TransactionResultWithState),
+        ) -> Result<GasOutput, BlockExecutionError> {
+            if let Some(err) = self.next_error.take() {
+                return Err(err);
+            }
+            self.inner.execute_transaction_with_result_closure(tx, f)
+        }
+
+        fn finish_with_state_root(
             self,
             state_provider: impl StateProvider,
-            state_root_precomputed: Option<(B256, reth_trie_common::updates::TrieUpdates)>,
+            state_root: impl FnOnce(
+                &BlockExecutionOutput<reth_ethereum::Receipt>,
+            ) -> Result<
+                Option<(B256, reth_trie_common::updates::TrieUpdates)>,
+                BlockExecutionError,
+            >,
         ) -> Result<BlockBuilderOutcome<Self::Primitives>, BlockExecutionError> {
-            self.inner.finish(state_provider, state_root_precomputed)
+            self.inner.finish_with_state_root(state_provider, state_root)
         }
 
         fn executor_mut(&mut self) -> &mut Self::Executor {
@@ -404,14 +424,11 @@ pub(super) mod tests {
     #[test]
     fn execute_provided_transactions_stops_on_zk_gas_error_only_before_etna() {
         let chain_spec = Arc::new(unzen_chain_spec());
-        let mut state = State::builder()
-            .with_database(db_with_contracts(&[
-                (BENCH_SUCCESS_CALLER, 0),
-                (BENCH_LIMIT_CALLER, 0),
-                (BENCH_LATE_CALLER, 0),
-            ]))
-            .with_bundle_update()
-            .build();
+        let mut state = db_with_contracts(&[
+            (BENCH_SUCCESS_CALLER, 0),
+            (BENCH_LIMIT_CALLER, 0),
+            (BENCH_LATE_CALLER, 0),
+        ]);
         let evm = TaikoEvmFactory.create_evm(&mut state, unzen_evm_env());
         let executor = TaikoBlockExecutor::new(
             evm,
@@ -419,7 +436,7 @@ pub(super) mod tests {
             chain_spec,
             RethReceiptBuilder::default(),
         );
-        let mut builder = ExecutorBackedBuilder { executor };
+        let mut builder = ExecutorBackedBuilder::new(executor);
         let cancel = CancelOnDrop::default();
         let transactions = vec![
             recovered_tx(BENCH_SUCCESS_CALLER, BENCH_SUCCESS_TARGET, 0, 1),
@@ -452,10 +469,7 @@ pub(super) mod tests {
     #[test]
     fn execute_pool_transactions_errors_when_legacy_anchor_hits_zk_gas_limit() {
         let chain_spec = Arc::new(unzen_chain_spec());
-        let mut state = State::builder()
-            .with_database(db_with_contracts(&[(Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS), 0)]))
-            .with_bundle_update()
-            .build();
+        let mut state = db_with_contracts(&[(Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS), 0)]);
         let evm = TaikoEvmFactory.create_evm(&mut state, unzen_evm_env());
         let executor = TaikoBlockExecutor::new(
             evm,
@@ -464,7 +478,7 @@ pub(super) mod tests {
             RethReceiptBuilder::default(),
         );
         let mut builder = FirstTxErrorBuilder {
-            inner: ExecutorBackedBuilder { executor },
+            inner: ExecutorBackedBuilder::new(executor),
             next_error: Some(BlockExecutionError::other(ZkGasLimitExceeded)),
         };
         let anchor_tx = test_anchor_transaction(BENCH_LIMIT_TARGET);
@@ -512,17 +526,14 @@ pub(super) mod tests {
     #[test]
     fn new_mode_keeps_selecting_after_a_pool_zk_gas_overflow() {
         let chain_spec = Arc::new(unzen_chain_spec());
-        let mut state = State::builder()
-            .with_database(db_with_contracts(&[
-                (Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS), 0),
-                (BENCH_LIMIT_CALLER, 0),
-                (BENCH_SUCCESS_CALLER, 0),
-            ]))
-            .with_bundle_update()
-            .build();
+        let mut state = db_with_contracts(&[
+            (Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS), 0),
+            (BENCH_LIMIT_CALLER, 0),
+            (BENCH_SUCCESS_CALLER, 0),
+        ]);
         let mut evm_env = unzen_evm_env();
-        evm_env.block_env.beneficiary = Address::with_last_byte(0x77);
-        let beneficiary = evm_env.block_env.beneficiary;
+        evm_env.block.beneficiary = Address::with_last_byte(0x77);
+        let beneficiary = evm_env.block.beneficiary;
         let evm = TaikoEvmFactory.create_evm(&mut state, evm_env);
         let executor = TaikoBlockExecutor::new(
             evm,
@@ -530,7 +541,7 @@ pub(super) mod tests {
             chain_spec.clone(),
             RethReceiptBuilder::default(),
         );
-        let mut builder = ExecutorBackedBuilder { executor };
+        let mut builder = ExecutorBackedBuilder::new(executor);
         let anchor_tx = test_anchor_transaction(BENCH_SUCCESS_TARGET);
         let limit = recovered_tx(BENCH_LIMIT_CALLER, BENCH_LIMIT_TARGET, 0, 20);
         let success = recovered_tx(BENCH_SUCCESS_CALLER, BENCH_SUCCESS_TARGET, 0, 10);
@@ -625,9 +636,9 @@ pub(super) mod tests {
                 "42600114600857005b6201000060002050600856"
             ))),
         );
-        let mut state = State::builder().with_database(db).with_bundle_update().build();
+        let mut state = db;
         let mut evm_env = unzen_evm_env();
-        evm_env.block_env.timestamp = U256::from(timestamp);
+        evm_env.block.timestamp = U256::from(timestamp);
         let evm = TaikoEvmFactory.create_evm(&mut state, evm_env);
         let executor = TaikoBlockExecutor::new(
             evm,
@@ -635,7 +646,7 @@ pub(super) mod tests {
             chain_spec.clone(),
             RethReceiptBuilder::default(),
         );
-        let mut builder = ExecutorBackedBuilder { executor };
+        let mut builder = ExecutorBackedBuilder::new(executor);
         let parent_header = RethHeader { timestamp: 0, number: 0, ..Default::default() };
         let env = test_env_attributes(timestamp, Address::ZERO);
 
@@ -690,14 +701,14 @@ pub(super) mod tests {
     fn etna_builder(
         accounts: &[(Address, u64)],
     ) -> ExecutorBackedBuilder<
-        impl BlockExecutor<Transaction = EthTransactionSigned, Receipt = reth_ethereum::Receipt>
-        + TxSelectionExecutor
+        impl BlockExecutor<
+            Transaction = EthTransactionSigned,
+            Receipt = reth_ethereum::Receipt,
+            Evm: Evm<Transaction: FromTxWithEncoded<EthTransactionSigned>>,
+        > + TxSelectionExecutor
         + use<>,
     > {
-        let state = State::builder()
-            .with_database(db_with_contracts(accounts))
-            .with_bundle_update()
-            .build();
+        let state = db_with_contracts(accounts);
         let evm = TaikoEvmFactory.create_evm(state, etna_evm_env());
         let executor = TaikoBlockExecutor::new(
             evm,
@@ -705,7 +716,7 @@ pub(super) mod tests {
             Arc::new(etna_chain_spec()),
             RethReceiptBuilder::default(),
         );
-        let mut builder = ExecutorBackedBuilder { executor };
+        let mut builder = ExecutorBackedBuilder::new(executor);
         builder.apply_pre_execution_changes().expect("Etna pre-execution changes should apply");
         builder
     }
@@ -714,8 +725,8 @@ pub(super) mod tests {
         builder
             .executor
             .evm_mut()
-            .db_mut()
-            .basic(address)
+            .state_db_mut()
+            .get_account(&address)
             .expect("test state reads should not fail")
             .map_or(0, |account| account.nonce)
     }

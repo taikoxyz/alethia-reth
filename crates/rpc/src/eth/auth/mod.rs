@@ -5,26 +5,21 @@ use std::sync::Arc;
 use alloy_consensus::BlockHeader as _;
 use alloy_eips::{BlockId, BlockNumberOrTag};
 use alloy_json_rpc::RpcObject;
-use alloy_primitives::{Bytes, U256};
-use async_trait::async_trait;
-use jsonrpsee::{core::RpcResult, proc_macros::rpc};
-use reth::{
-    revm::primitives::Address,
-    transaction_pool::{PoolConsensusTx, PoolTransaction, TransactionPool},
-};
+use alloy_primitives::{Address, Bytes, U256};
+use jsonrpsee::core::RpcResult;
+use reth::transaction_pool::{PoolConsensusTx, PoolTransaction, TransactionPool};
 use reth_db_api::transaction::{DbTx, DbTxMut};
 use reth_ethereum::{EthPrimitives, TransactionSigned};
 use reth_evm::{
-    ConfigureEngineEvm, block::BlockExecutionError, eth::receipt_builder::ReceiptBuilder,
-    execute::BlockBuilder,
+    ConfigureEngineEvm,
+    database::StateProviderDatabase,
+    execute::{BlockBuilder, BlockExecutionError},
 };
-use reth_evm_ethereum::RethReceiptBuilder;
 use reth_node_api::{Block, NodePrimitives};
 use reth_provider::{
     BlockReaderIdExt, ChainSpecProvider, DBProvider, DatabaseProviderFactory, StateProvider,
     StateProviderFactory,
 };
-use reth_revm::{State, database::StateProviderDatabase};
 use reth_rpc_eth_api::{RpcConvert, RpcTransaction};
 use reth_rpc_eth_types::EthApiError;
 use tracing::info;
@@ -44,7 +39,6 @@ use alethia_reth_chainspec::spec::TaikoChainSpec;
 use alethia_reth_db::model::{
     BatchToLastBlock, STORED_L1_HEAD_ORIGIN_KEY, StoredL1HeadOriginTable, StoredL1OriginTable,
 };
-use alethia_reth_evm::{alloy::TaikoZkGasEvm, factory::TaikoEvmFactory};
 use alethia_reth_primitives::{
     engine::types::TaikoExecutionData, payload::attributes::RpcL1Origin,
 };
@@ -64,14 +58,9 @@ pub use types::{PreBuiltTxList, TxPoolContentParams, TxPoolContentWithMinTipPara
 const TX_POOL_ANCHOR_ZK_GAS_RESERVE: u64 = 2_000_000;
 
 /// Applies the anchor zk gas safety margin before tx-pool transaction simulation.
-fn reserve_anchor_zk_gas_for_tx_pool_selection<Evm, Spec, R>(
-    executor: &mut TaikoBlockExecutor<'_, Evm, Spec, R>,
-) -> Result<(), BlockExecutionError>
-where
-    Evm: TaikoZkGasEvm,
-    Spec: Clone,
-    R: ReceiptBuilder,
-{
+fn reserve_anchor_zk_gas_for_tx_pool_selection(
+    executor: &mut TaikoBlockExecutor<'_>,
+) -> Result<(), BlockExecutionError> {
     executor.reserve_block_zk_gas(TX_POOL_ANCHOR_ZK_GAS_RESERVE)
 }
 
@@ -91,69 +80,68 @@ fn combined_tx_lists_gas_limit(
     })
 }
 
-/// trait interface for a custom auth rpc namespace: `taikoAuth`
-///
-/// This defines the Taiko namespace where all methods are configured as trait functions.
-#[cfg_attr(not(feature = "client"), rpc(server, namespace = "taikoAuth"))]
-#[cfg_attr(feature = "client", rpc(server, client, namespace = "taikoAuth"))]
-pub trait TaikoAuthExtApi<T: RpcObject> {
-    /// Stores the current L1 head origin block id.
-    #[method(name = "setHeadL1Origin")]
-    async fn set_head_l1_origin(&self, id: U256) -> RpcResult<U256>;
-    /// Upserts the given L1 origin entry.
-    #[method(name = "updateL1Origin")]
-    async fn update_l1_origin(&self, l1_origin: RpcL1Origin) -> RpcResult<Option<RpcL1Origin>>;
-    /// Stores a signature for an existing L1 origin entry.
-    #[method(name = "setL1OriginSignature")]
-    async fn set_l1_origin_signature(&self, id: U256, signature: Bytes) -> RpcResult<RpcL1Origin>;
-    /// Stores an explicit batch-to-last-block mapping.
-    #[method(name = "setBatchToLastBlock")]
-    async fn set_batch_to_last_block(&self, batch_id: U256, block_number: U256) -> RpcResult<U256>;
-    /// Returns the last L1 origin for a given batch ID.
-    #[method(name = "lastL1OriginByBatchID")]
-    async fn last_l1_origin_by_batch_id(&self, batch_id: U256) -> RpcResult<Option<RpcL1Origin>>;
-    /// Returns the last block ID for a given batch ID.
-    #[method(name = "lastBlockIDByBatchID")]
-    async fn last_block_id_by_batch_id(&self, batch_id: U256) -> RpcResult<Option<U256>>;
-    /// Returns the cached last block ID for a given batch ID without scanning the chain.
-    #[method(name = "lastCertainBlockIDByBatchID")]
-    async fn last_certain_block_id_by_batch_id(&self, batch_id: U256) -> RpcResult<Option<U256>>;
-    /// Returns the cached L1 origin for a given batch ID without scanning the chain.
-    #[method(name = "lastCertainL1OriginByBatchID")]
-    async fn last_certain_l1_origin_by_batch_id(
-        &self,
-        batch_id: U256,
-    ) -> RpcResult<Option<RpcL1Origin>>;
-    /// Returns candidate transaction lists using a minimum tip threshold.
-    #[method(name = "txPoolContentWithMinTip")]
-    async fn tx_pool_content_with_min_tip(
-        &self,
-        beneficiary: Address,
-        base_fee: u64,
-        block_max_gas_limit: u64,
-        max_bytes_per_tx_list: u64,
-        locals: Option<Vec<Address>>,
-        max_transactions_lists: u64,
-        min_tip: u64,
-    ) -> RpcResult<Vec<PreBuiltTxList<T>>>;
+taiko_rpc! {
+    "taikoAuth", TaikoAuthExtApiClient;
+    /// Authenticated `taikoAuth` methods for origin storage, batch lookups and pool selection.
+    pub trait TaikoAuthExtApi<T: RpcObject> {
+        /// Stores the current L1 head origin block id.
+        #[method(name = "setHeadL1Origin")]
+        async fn set_head_l1_origin(&self, id: U256) -> RpcResult<U256>;
+        /// Upserts the given L1 origin entry.
+        #[method(name = "updateL1Origin")]
+        async fn update_l1_origin(&self, l1_origin: RpcL1Origin) -> RpcResult<Option<RpcL1Origin>>;
+        /// Stores a signature for an existing L1 origin entry.
+        #[method(name = "setL1OriginSignature")]
+        async fn set_l1_origin_signature(&self, id: U256, signature: Bytes) -> RpcResult<RpcL1Origin>;
+        /// Stores an explicit batch-to-last-block mapping.
+        #[method(name = "setBatchToLastBlock")]
+        async fn set_batch_to_last_block(&self, batch_id: U256, block_number: U256) -> RpcResult<U256>;
+        /// Returns the last L1 origin for a given batch ID.
+        #[method(name = "lastL1OriginByBatchID")]
+        async fn last_l1_origin_by_batch_id(&self, batch_id: U256) -> RpcResult<Option<RpcL1Origin>>;
+        /// Returns the last block ID for a given batch ID.
+        #[method(name = "lastBlockIDByBatchID")]
+        async fn last_block_id_by_batch_id(&self, batch_id: U256) -> RpcResult<Option<U256>>;
+        /// Returns the cached last block ID for a given batch ID without scanning the chain.
+        #[method(name = "lastCertainBlockIDByBatchID")]
+        async fn last_certain_block_id_by_batch_id(&self, batch_id: U256) -> RpcResult<Option<U256>>;
+        /// Returns the cached L1 origin for a given batch ID without scanning the chain.
+        #[method(name = "lastCertainL1OriginByBatchID")]
+        async fn last_certain_l1_origin_by_batch_id(
+            &self,
+            batch_id: U256,
+        ) -> RpcResult<Option<RpcL1Origin>>;
+        /// Returns candidate transaction lists using a minimum tip threshold.
+        #[method(name = "txPoolContentWithMinTip")]
+        async fn tx_pool_content_with_min_tip(
+            &self,
+            beneficiary: Address,
+            base_fee: u64,
+            block_max_gas_limit: u64,
+            max_bytes_per_tx_list: u64,
+            locals: Option<Vec<Address>>,
+            max_transactions_lists: u64,
+            min_tip: u64,
+        ) -> RpcResult<Vec<PreBuiltTxList<T>>>;
 
-    /// Returns candidate transaction lists without enforcing a tip threshold.
-    #[method(name = "txPoolContent")]
-    async fn tx_pool_content(
-        &self,
-        beneficiary: Address,
-        base_fee: u64,
-        block_max_gas_limit: u64,
-        max_bytes_per_tx_list: u64,
-        locals: Option<Vec<Address>>,
-        max_transactions_lists: u64,
-    ) -> RpcResult<Vec<PreBuiltTxList<T>>>;
+        /// Returns candidate transaction lists without enforcing a tip threshold.
+        #[method(name = "txPoolContent")]
+        async fn tx_pool_content(
+            &self,
+            beneficiary: Address,
+            base_fee: u64,
+            block_max_gas_limit: u64,
+            max_bytes_per_tx_list: u64,
+            locals: Option<Vec<Address>>,
+            max_transactions_lists: u64,
+        ) -> RpcResult<Vec<PreBuiltTxList<T>>>;
 
-    /// Returns the built-in `EtnaStaking` proxy address every Etna block-start call targets, or
-    /// `null` on a chain without one. Drivers compare it with the address their config hash
-    /// commits.
-    #[method(name = "etnaStakingAddress")]
-    async fn etna_staking_address(&self) -> RpcResult<Option<Address>>;
+        /// Returns the built-in `EtnaStaking` proxy address every Etna block-start call targets, or
+        /// `null` on a chain without one. Drivers compare it with the address their config hash
+        /// commits.
+        #[method(name = "etnaStakingAddress")]
+        async fn etna_staking_address(&self) -> RpcResult<Option<Address>>;
+    }
 }
 
 /// A concrete implementation of the `TaikoAuthExtApi` trait.
@@ -202,13 +190,7 @@ impl<Pool, Eth, Evm, Provider: DatabaseProviderFactory> TaikoAuthExt<Pool, Eth, 
 
 impl<Pool, Eth, Evm, Provider: DatabaseProviderFactory> TaikoAuthExt<Pool, Eth, Evm, Provider>
 where
-    Evm: reth_evm::ConfigureEvm<
-            BlockExecutorFactory = TaikoBlockExecutorFactory<
-                RethReceiptBuilder,
-                Arc<TaikoChainSpec>,
-                TaikoEvmFactory,
-            >,
-        >,
+    Evm: reth_evm::ConfigureEvm<BlockExecutorFactory = TaikoBlockExecutorFactory>,
 {
     /// Returns the `EtnaStaking` proxy address from the block executor's spec, the source the
     /// block-start call reads, or `None` when that chain has none.
@@ -218,7 +200,6 @@ where
     }
 }
 
-#[async_trait]
 impl<Pool, Eth, Evm, Provider> TaikoAuthExtApiServer<RpcTransaction<Eth::Network>>
     for TaikoAuthExt<Pool, Eth, Evm, Provider>
 where
@@ -233,11 +214,7 @@ where
             TaikoExecutionData,
             Primitives = EthPrimitives,
             NextBlockEnvCtx = TaikoNextBlockEnvAttributes,
-            BlockExecutorFactory = TaikoBlockExecutorFactory<
-                RethReceiptBuilder,
-                Arc<TaikoChainSpec>,
-                TaikoEvmFactory,
-            >,
+            BlockExecutorFactory = TaikoBlockExecutorFactory,
             BlockAssembler = TaikoBlockAssembler,
         > + 'static,
     Evm::Error: core::fmt::Debug,
@@ -378,10 +355,7 @@ where
         let state_provider = self.provider.state_by_block_hash(parent.hash()).map_err(|_| {
             EthApiError::EvmCustom("Failed to initialize EVM state provider".to_string())
         })?;
-        let mut db = State::builder()
-            .with_database(StateProviderDatabase::new((&state_provider).into_evm_state_provider()))
-            .with_bundle_update()
-            .build();
+        let mut db = StateProviderDatabase::new((&state_provider).into_evm_state_provider());
 
         info!(target: "taiko_rpc_payload_builder", ?parent, "Building prebuilt transaction based on the parent block");
 

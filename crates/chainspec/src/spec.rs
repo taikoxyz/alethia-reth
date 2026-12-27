@@ -11,7 +11,6 @@ use reth_chainspec::{
     BaseFeeParams, ChainSpec, DepositContract, EthChainSpec, Hardforks, make_genesis_header,
 };
 use reth_ethereum_forks::EthereumHardforks;
-use reth_evm::eth::spec::EthExecutorSpec;
 use reth_network_peers::NodeRecord;
 use reth_primitives_traits::SealedHeader;
 
@@ -77,15 +76,6 @@ impl EthereumHardforks for TaikoChainSpec {
     /// [`ForkCondition::Never`].
     fn ethereum_fork_activation(&self, fork: EthereumHardfork) -> ForkCondition {
         self.inner.fork(fork)
-    }
-}
-
-impl EthExecutorSpec for TaikoChainSpec {
-    /// Address of deposit contract emitting deposit events.
-    ///
-    /// In Taiko network, the deposit contract is not used, so this method returns `None`.
-    fn deposit_contract_address(&self) -> Option<Address> {
-        None
     }
 }
 
@@ -305,7 +295,7 @@ impl TaikoDevnetConfigExt for TaikoChainSpec {
 
 /// Helper methods for Ethereum forks.
 #[auto_impl::auto_impl(&, Arc)]
-pub trait TaikoExecutorSpec: EthExecutorSpec {
+pub trait TaikoExecutorSpec: EthereumHardforks {
     /// Retrieves [`ForkCondition`] by an [`TaikoHardfork`]. If `fork` is not present, returns
     /// [`ForkCondition::Never`].
     fn taiko_fork_activation(&self, fork: TaikoHardfork) -> ForkCondition;

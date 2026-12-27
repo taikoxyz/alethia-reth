@@ -1,428 +1,377 @@
-//! Inspector-side zk gas metering for opcode execution.
+//! Unzen zk gas metering shared by production execution and user inspectors.
 //!
-//! High-level flow:
-//! 1. Capture the opcode and pre-step gas in `step`.
-//! 2. Resolve the step into a `FinishedStep` in `step_end`.
-//! 3. Read the interpreter action in `step_end`: `NewFrame` uses the spawn estimate, while every
-//!    other result uses the measured interpreter delta, matching the production plain loop.
+//! evm2 dispatches a child inside its parent's CALL or CREATE instruction. Charge the wrapper
+//! when dispatch starts, before the child runs. All other steps, including CALL and CREATE
+//! failures before dispatch, pay the measured gas delta at the end of the instruction.
 
-use alloy_primitives::{Address, Log, U256};
-use reth_revm::{
-    Inspector,
-    context::{ContextTr, JournalTr},
-    handler::FrameResult,
-    interpreter::{
-        CallInputs, CallOutcome, CreateInputs, CreateOutcome, FrameInput, Interpreter,
-        InterpreterAction,
-        interpreter::EthInterpreter,
-        interpreter_types::{Jumps, LoopControl},
-    },
+use alloy_primitives::{Address, Bytes, Log, U256};
+use evm2::{
+    AnyError, Evm, ExecutionError, Inspector,
+    bytecode::Bytecode,
+    interpreter::{InstrStop, Interpreter, Message, MessageResult, op},
+    registry::HandlerError,
 };
-
-use crate::alloy::TaikoEvmContext;
 
 use super::{
     meter::{ZkGasMeter, ZkGasOutcome, is_spawn_opcode},
-    runtime::{halt_for_zk_gas_limit, set_custom_error},
-    schedule::ZkGasSchedule,
+    operands::StepOperands,
 };
+use crate::evm::TaikoEvmTypes;
 
-/// Dedicated custom error string emitted when zk gas accounting exceeds the block limit.
+/// Display text shared by the EVM and block executor for zk gas exhaustion.
 pub const ZK_GAS_LIMIT_ERR: &str = "zk gas limit exceeded";
 
-/// Upper bound on the EVM call-frame depth recorded by the inspector.
-///
-/// revm's `CALL_STACK_LIMIT` is 1024 and is enforced as `depth > CALL_STACK_LIMIT`
-/// against the child's depth in `make_call_frame`, so the deepest legal frame has
-/// `journal().depth() == 1024`. Direct indexing of `0..=1024` needs 1025 slots; we
-/// size the per-depth arrays at 1026 to keep one safety slot and preserve the
-/// per-opcode bounds-check-free hot path.
-const MAX_CALL_DEPTH: usize = 1026;
+/// Signals that the current transaction cannot fit in the block's remaining zk gas budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZkGasLimitExceeded;
 
-/// Composite inspector that meters zk gas before delegating to an inner inspector.
+impl ZkGasLimitExceeded {
+    /// Only a meter abort permits block truncation. Inspectors can report unrelated fatal errors.
+    pub fn matches(error: &HandlerError) -> bool {
+        matches!(error, HandlerError::Fatal(err) if err.downcast_ref::<Self>().is_some())
+    }
+}
+
+impl std::fmt::Display for ZkGasLimitExceeded {
+    /// Preserves the error text exposed to callers.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(ZK_GAS_LIMIT_ERR)
+    }
+}
+
+impl std::error::Error for ZkGasLimitExceeded {}
+
+/// Meters execution against the host's block meter and forwards inspection hooks to the caller.
 pub struct ZkGasInspector<I> {
-    /// User-provided or factory-provided inner inspector.
+    /// Caller-supplied inspector, or evm2's no-op inspector during plain execution.
     inner: I,
-    /// Optional metering state. `None` keeps all non-metered execution on the pass-through path.
-    metering: Option<ZkGasMeteringState>,
+    /// A dispatch consumes its parent's pending step before any child starts a step.
+    pending: Option<PendingStep>,
+    /// A call overridden by the inner inspector returns immediately without running a precompile.
+    call_overridden: bool,
 }
 
 impl<I> ZkGasInspector<I> {
-    /// Creates a new composite inspector around `inner` and the optional zk gas schedule.
-    pub fn new(inner: I, schedule: Option<&'static ZkGasSchedule>) -> Self {
-        let metering = schedule.map(ZkGasMeteringState::new);
-        Self { inner, metering }
+    /// Starts a fresh transaction's step bookkeeping without resetting the host's meter.
+    pub const fn new(inner: I) -> Self {
+        Self { inner, pending: None, call_overridden: false }
     }
 
-    /// Returns a shared reference to the wrapped inner inspector.
+    /// Exposes the inspector's observations after execution.
     pub const fn inner(&self) -> &I {
         &self.inner
     }
 
-    /// Returns a mutable reference to the wrapped inner inspector.
+    /// Lets a caller update its inspector between transactions.
     pub fn inner_mut(&mut self) -> &mut I {
         &mut self.inner
     }
 
-    /// Returns a reference to the active zk gas meter, if metering is enabled.
-    ///
-    /// Returns `None` when the active spec has no zk gas schedule (every fork but Unzen).
-    pub(crate) fn meter(&self) -> Option<&ZkGasMeter<'static>> {
-        self.metering.as_ref().map(|state| &state.meter)
+    /// Charges a dispatched wrapper before allowing the child to enter any inspector or host hook.
+    /// Top-level messages have no pending opcode.
+    fn charge_spawn(&mut self, interp: &mut Interpreter<'_, '_, TaikoEvmTypes>) -> bool {
+        let Some(step) = self.pending.take() else {
+            return true;
+        };
+        debug_assert!(is_spawn_opcode(step.opcode));
+        let gas_after = interp.gas().remaining();
+        if let Some(meter) = interp.host().ext_mut().meter.as_mut() &&
+            step.charge(meter, gas_after, true).is_err()
+        {
+            abort(interp);
+            return false;
+        }
+        true
+    }
+}
+
+impl<I: Inspector<TaikoEvmTypes>> ZkGasInspector<I> {
+    /// Restores gas before the inspector sees the halt. Finishing the step here lets ordinary
+    /// steps avoid saving state across the recovery call.
+    #[cold]
+    fn finish_halted_step(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, TaikoEvmTypes>,
+        stop: InstrStop,
+    ) {
+        if stop.is_out_of_gas() &&
+            stop != InstrStop::OutOfGas &&
+            let Some(step) = &self.pending
+        {
+            step.operands.restore_halt_gas(interp, step.opcode, step.gas_before, stop);
+        }
+        self.finish_step(interp);
     }
 
-    /// Returns a mutable reference to the active zk gas meter, if metering is enabled.
-    ///
-    /// Returns `None` when the active spec has no zk gas schedule (every fork but Unzen).
-    pub(crate) fn meter_mut(&mut self) -> Option<&mut ZkGasMeter<'static>> {
-        self.metering.as_mut().map(|state| &mut state.meter)
-    }
-
-    /// Discards in-flight transaction metering state, if metering is enabled.
-    ///
-    /// Clears both the meter's per-transaction usage and the inspector's step bookkeeping so
-    /// nothing recorded by an aborted transaction can charge into the next one.
-    pub(crate) fn reset_transaction(&mut self) {
-        if let Some(metering) = &mut self.metering {
-            metering.reset_transaction();
+    /// Clears the pending step, forwards the callback, and charges the step if it was pending.
+    #[inline(always)]
+    fn finish_step(&mut self, interp: &mut Interpreter<'_, '_, TaikoEvmTypes>) {
+        let step = self.pending.take();
+        self.inner.step_end(interp);
+        let Some(step) = step else {
+            return;
+        };
+        let gas_after = interp.gas().remaining();
+        if let Some(meter) = interp.host().ext_mut().meter.as_mut() &&
+            step.charge(meter, gas_after, false).is_err()
+        {
+            abort(interp);
         }
     }
 }
 
-impl<DB, I> Inspector<TaikoEvmContext<DB>, EthInterpreter> for ZkGasInspector<I>
-where
-    DB: reth_revm::Database,
-    I: Inspector<TaikoEvmContext<DB>, EthInterpreter>,
-{
-    /// Initializes the wrapped inner inspector before execution enters a frame.
-    fn initialize_interp(
-        &mut self,
-        interp: &mut Interpreter<EthInterpreter>,
-        context: &mut TaikoEvmContext<DB>,
-    ) {
-        self.inner.initialize_interp(interp, context);
+/// Raises an execution error that cannot be caught by a parent CALL.
+#[cold]
+fn abort(interp: &mut Interpreter<'_, '_, TaikoEvmTypes>) {
+    let stop = interp.fail(ExecutionError::Fatal(AnyError::new(ZkGasLimitExceeded)));
+    interp.set_stop(stop);
+}
+
+impl<I: Inspector<TaikoEvmTypes>> Inspector<TaikoEvmTypes> for ZkGasInspector<I> {
+    /// Exposes the newly entered frame to the caller.
+    fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, TaikoEvmTypes>) {
+        self.inner.initialize_interp(interp);
     }
 
-    /// Captures the opcode and its pre-step EVM gas snapshot.
-    fn step(
-        &mut self,
-        interp: &mut Interpreter<EthInterpreter>,
-        context: &mut TaikoEvmContext<DB>,
-    ) {
-        if let Some(metering) = &mut self.metering {
-            // Snapshot the opcode and remaining gas before the interpreter mutates frame state.
-            metering.begin_step(
-                context.journal().depth(),
-                interp.bytecode.opcode(),
-                interp.gas.remaining(),
-            );
-            // Test-only trace hook: the step's program counter.
+    /// Saves the instruction and its available gas before any execution or inspector changes.
+    fn step(&mut self, interp: &mut Interpreter<'_, '_, TaikoEvmTypes>) {
+        let step = self.pending.insert(PendingStep {
+            opcode: interp.opcode(),
+            gas_before: interp.gas().remaining(),
+            operands: StepOperands::default(),
             #[cfg(any(test, feature = "zk-gas-trace"))]
-            {
-                metering.pending_steps[context.journal().depth()].pc = interp.bytecode.pc();
-            }
-        }
-        self.inner.step(interp, context);
-    }
-
-    /// Charges every completed opcode from the same post-step action used by the production loop.
-    fn step_end(
-        &mut self,
-        interp: &mut Interpreter<EthInterpreter>,
-        context: &mut TaikoEvmContext<DB>,
-    ) {
-        self.inner.step_end(interp, context);
-
-        let Some(metering) = &mut self.metering else {
-            return;
-        };
-        let depth = context.journal().depth();
-        // Pair the pre-step snapshot captured in `step` with the post-step gas remaining.
-        let mut step = metering.finish_step(depth, interp.gas.remaining());
-        step.spawned = is_spawn_opcode(step.opcode) &&
-            matches!(interp.bytecode.action(), Some(InterpreterAction::NewFrame(_)));
-
-        // Test-only trace hook: the pending step and the in-flight zk gas before its charge.
-        #[cfg(any(test, feature = "zk-gas-trace"))]
-        let trace_pre = metering
-            .meter
-            .is_tracing()
-            .then(|| (metering.pending_steps[depth], metering.meter.tx_zk_gas_used()));
-
-        // NewFrame has been selected but not dispatched yet, so a failed wrapper charge can still
-        // replace the action before any child contract or precompile executes.
-        let charge = metering.charge_finished_step(step);
-        #[cfg(any(test, feature = "zk-gas-trace"))]
-        if let Some((pending, zk_before)) = trace_pre {
-            metering.meter.trace_step(
-                depth,
-                pending.pc,
-                step.opcode,
-                pending.gas_remaining,
-                interp.gas.remaining(),
-                step.spawned,
-                zk_before,
-                charge,
-            );
-        }
-        if charge.is_err() {
-            halt_for_zk_gas_limit(context, interp);
+            depth: usize::from(interp.message().depth) + 1,
+            #[cfg(any(test, feature = "zk-gas-trace"))]
+            pc: interp.pc(),
+        });
+        step.operands.capture(interp);
+        self.inner.step(interp);
+        // evm2 skips step_end if the inspector stops before dispatch. The next callback may
+        // already belong to the parent frame or another top-level message.
+        if interp.result().is_err() {
+            self.pending = None;
         }
     }
 
-    /// Forwards emitted logs to the wrapped inner inspector.
-    fn log(&mut self, context: &mut TaikoEvmContext<DB>, log: Log) {
-        self.inner.log(context, log);
+    /// Charges the completed step unless a dispatch hook already charged it.
+    fn step_end(&mut self, interp: &mut Interpreter<'_, '_, TaikoEvmTypes>) {
+        if let Err(stop) = interp.result() {
+            self.finish_halted_step(interp, stop);
+        } else {
+            self.finish_step(interp);
+        }
     }
 
-    /// Forwards emitted logs (with interpreter access) to the wrapped inner inspector.
-    fn log_full(
-        &mut self,
-        interp: &mut Interpreter<EthInterpreter>,
-        context: &mut TaikoEvmContext<DB>,
-        log: Log,
-    ) {
-        self.inner.log_full(interp, context, log);
+    /// Forwards the log while its emitting frame is still active.
+    fn log(&mut self, log: &Log, host: &mut Evm<'_, TaikoEvmTypes>) {
+        self.inner.log(log, host);
     }
 
-    /// Forwards the generic frame-start hook to the wrapped inner inspector.
-    fn frame_start(
-        &mut self,
-        context: &mut TaikoEvmContext<DB>,
-        frame_input: &mut FrameInput,
-    ) -> Option<FrameResult> {
-        self.inner.frame_start(context, frame_input)
-    }
-
-    /// Forwards CALL-family frame initialization to the wrapped inspector.
+    /// Applies the wrapper estimate before the inner inspector can override a call.
     fn call(
         &mut self,
-        context: &mut TaikoEvmContext<DB>,
-        inputs: &mut CallInputs,
-    ) -> Option<CallOutcome> {
-        self.inner.call(context, inputs)
+        interp: &mut Interpreter<'_, '_, TaikoEvmTypes>,
+        message: &mut Message<TaikoEvmTypes>,
+    ) -> Option<MessageResult<TaikoEvmTypes>> {
+        if !self.charge_spawn(interp) {
+            return None;
+        }
+        let result = self.inner.call(interp, message);
+        self.call_overridden = result.is_some();
+        result
     }
 
-    /// Charges completed precompile work separately from its already-metered CALL wrapper.
+    /// Accounts for native work before the caller can rewrite the result of a precompile.
     fn call_end(
         &mut self,
-        context: &mut TaikoEvmContext<DB>,
-        inputs: &CallInputs,
-        outcome: &mut CallOutcome,
+        interp: &mut Interpreter<'_, '_, TaikoEvmTypes>,
+        message: &Message<TaikoEvmTypes>,
+        result: &mut MessageResult<TaikoEvmTypes>,
     ) {
-        // Snapshot completed precompile work before the wrapped inspector can rewrite the outcome
-        // (for example, a tracer callback failure can replace it with a zero-gas revert).
-        let precompile_gas_used = outcome
-            .was_precompile_called
-            .then(|| inputs.gas_limit.saturating_sub(outcome.result.gas.remaining()));
-        // Test-only trace hook: the gas left and whether the precompile returned without halting.
-        #[cfg(any(test, feature = "zk-gas-trace"))]
-        let precompile_end = (outcome.result.gas.remaining(), !outcome.result.result.is_halt());
-        self.inner.call_end(context, inputs, outcome);
-
-        if let Some(metering) = &mut self.metering &&
-            let Some(gas_used) = precompile_gas_used
+        let target = message.call_target;
+        let mut exceeded = false;
+        if !std::mem::take(&mut self.call_overridden) &&
+            matches!(
+                result.stop,
+                InstrStop::Return |
+                    InstrStop::Revert |
+                    InstrStop::PrecompileOOG |
+                    InstrStop::PrecompileError
+            ) &&
+            interp.host().precompiles().contains(&target) &&
+            let Some(meter) = interp.host().ext_mut().meter.as_mut()
         {
+            let left = result.gas.remaining();
             #[cfg(any(test, feature = "zk-gas-trace"))]
-            let zk_before = metering.meter.tx_zk_gas_used();
-            // Precompile usage is charged separately from the CALL opcode itself, keyed by the
-            // full precompile address.
-            let charge = metering.meter.charge_precompile(&inputs.bytecode_address, gas_used);
+            let before = meter.tx_zk_gas_used();
+            let charge = meter.charge_precompile(&target, message.gas_limit.saturating_sub(left));
             #[cfg(any(test, feature = "zk-gas-trace"))]
-            if metering.meter.is_tracing() {
-                let (left, success) = precompile_end;
-                metering.meter.trace_precompile(
-                    inputs.bytecode_address,
-                    inputs.gas_limit,
+            if meter.is_tracing() {
+                meter.trace_precompile(
+                    target,
+                    message.gas_limit,
                     left,
-                    success,
-                    zk_before,
+                    !result.stop.is_halt(),
+                    before,
                     charge,
                 );
             }
-            if let Err(ZkGasOutcome::LimitExceeded) = charge {
-                set_custom_error(context);
-            }
+            exceeded = charge.is_err();
+        }
+        self.inner.call_end(interp, message, result);
+        if exceeded {
+            abort(interp);
         }
     }
 
-    /// Forwards CREATE-family frame initialization to the wrapped inspector.
+    /// Applies the wrapper estimate before initcode or a creation override runs.
     fn create(
         &mut self,
-        context: &mut TaikoEvmContext<DB>,
-        inputs: &mut CreateInputs,
-    ) -> Option<CreateOutcome> {
-        self.inner.create(context, inputs)
+        interp: &mut Interpreter<'_, '_, TaikoEvmTypes>,
+        message: &mut Message<TaikoEvmTypes>,
+    ) -> Option<MessageResult<TaikoEvmTypes>> {
+        if !self.charge_spawn(interp) {
+            return None;
+        }
+        let result = self.inner.create(interp, message);
+        // Unzen executes the padding STOP for empty initcode. evm2 would skip that frame.
+        // Keep the original input and the address already derived from it, including for CREATE2.
+        if result.is_none() && message.code.is_empty() {
+            message.code = Bytecode::new_legacy(Bytes::from_static(&[op::STOP]));
+        }
+        result
     }
 
-    /// Forwards CREATE-family completion to the wrapped inspector.
+    /// Forwards the result after initcode execution.
     fn create_end(
         &mut self,
-        context: &mut TaikoEvmContext<DB>,
-        inputs: &CreateInputs,
-        outcome: &mut CreateOutcome,
+        interp: &mut Interpreter<'_, '_, TaikoEvmTypes>,
+        message: &Message<TaikoEvmTypes>,
+        result: &mut MessageResult<TaikoEvmTypes>,
     ) {
-        self.inner.create_end(context, inputs, outcome);
+        self.inner.create_end(interp, message, result);
     }
 
-    /// Forwards the generic frame-end hook to the wrapped inner inspector.
-    fn frame_end(
+    /// Forwards balance transfers caused by SELFDESTRUCT.
+    fn selfdestruct(
         &mut self,
-        context: &mut TaikoEvmContext<DB>,
-        frame_input: &FrameInput,
-        frame_result: &mut FrameResult,
+        contract: &Address,
+        target: &Address,
+        value: &U256,
+        host: &mut Evm<'_, TaikoEvmTypes>,
     ) {
-        self.inner.frame_end(context, frame_input, frame_result);
-    }
-
-    /// Forwards selfdestruct notifications to the wrapped inner inspector.
-    fn selfdestruct(&mut self, contract: Address, target: Address, value: U256) {
-        self.inner.selfdestruct(contract, target, value);
+        self.inner.selfdestruct(contract, target, value, host);
     }
 }
 
-/// Per-inspector metering state carried across opcode callbacks.
-struct ZkGasMeteringState {
-    /// Owned checked meter that holds the schedule and accumulated usage.
-    meter: ZkGasMeter<'static>,
-    /// Per-frame in-flight opcode step state keyed by journal depth.
-    pending_steps: [PendingStep; MAX_CALL_DEPTH],
-    /// Highest journal depth ever observed in this state's lifetime.
-    /// Bounds transaction reset work to the actual call depth reached.
-    max_active_depth: usize,
-}
-
-impl ZkGasMeteringState {
-    /// Creates new per-inspector state for the provided schedule.
-    fn new(schedule: &'static ZkGasSchedule) -> Self {
-        Self {
-            meter: ZkGasMeter::new(schedule),
-            pending_steps: [PendingStep::EMPTY; MAX_CALL_DEPTH],
-            max_active_depth: 0,
-        }
-    }
-
-    /// Discards the in-flight transaction zk gas together with all per-frame step bookkeeping.
-    ///
-    /// Resetting the per-depth snapshots here keeps aborted execution from leaking into the next
-    /// transaction regardless of how REVM unwound its frames.
-    fn reset_transaction(&mut self) {
-        self.meter.reset_transaction();
-        for index in 0..=self.max_active_depth {
-            self.pending_steps[index] = PendingStep::EMPTY;
-        }
-        self.max_active_depth = 0;
-    }
-
-    /// Records the opcode and gas snapshot for the current frame depth.
-    #[inline(always)]
-    fn begin_step(&mut self, depth: usize, opcode: u8, gas_remaining: u64) {
-        // Any previous pending step at this depth must already have been consumed by `step_end`.
-        self.pending_steps[depth] = PendingStep {
-            opcode,
-            gas_remaining,
-            // Set by the trace hook in `step`.
-            #[cfg(any(test, feature = "zk-gas-trace"))]
-            pc: 0,
-        };
-        if depth > self.max_active_depth {
-            self.max_active_depth = depth;
-        }
-    }
-
-    /// Finalizes the current step state and returns the completed metering record.
-    #[inline(always)]
-    fn finish_step(&mut self, depth: usize, gas_remaining: u64) -> FinishedStep {
-        let pending = self.pending_steps[depth];
-        FinishedStep {
-            opcode: pending.opcode,
-            step_gas: pending.gas_remaining.saturating_sub(gas_remaining),
-            spawned: false,
-        }
-    }
-
-    /// Charges a completed opcode step against the active meter.
-    #[inline(always)]
-    fn charge_finished_step(&mut self, step: FinishedStep) -> Result<(), ZkGasOutcome> {
-        // Spawn opcodes use the fixed consensus estimate only when they selected a child frame.
-        // Otherwise we charge the measured interpreter gas delta from this opcode step.
-        if step.spawned {
-            self.meter.charge_spawn_opcode(step.opcode)
-        } else {
-            self.charge_opcode(step.opcode, step.step_gas)
-        }
-    }
-
-    /// Charges a measured opcode against the active meter.
-    #[inline(always)]
-    fn charge_opcode(&mut self, opcode: u8, raw_gas: u64) -> Result<(), ZkGasOutcome> {
-        self.meter.charge_opcode(opcode, raw_gas)
-    }
-}
-
-/// Per-frame state captured between `step` and `step_end`.
-#[derive(Clone, Copy)]
+/// Pre-instruction state consumed once by either a dispatch hook or the end of the step.
 struct PendingStep {
-    /// Opcode byte currently executing in the frame.
+    /// Opcode byte as seen before execution.
     opcode: u8,
-    /// Remaining EVM gas observed before the opcode executed.
-    gas_remaining: u64,
-    /// Test-only: program counter of the opcode, for the zk gas trace.
+    /// Remaining EVM gas before the static charge.
+    gas_before: u64,
+    /// Operands needed to recover gas paid before a non-basic out-of-gas halt.
+    operands: StepOperands,
+    /// One-based call depth in the shared trace format.
+    #[cfg(any(test, feature = "zk-gas-trace"))]
+    depth: usize,
+    /// Byte offset of the opcode in the executing contract.
     #[cfg(any(test, feature = "zk-gas-trace"))]
     pc: usize,
 }
 
 impl PendingStep {
-    /// Empty placeholder overwritten by `begin_step` before `finish_step` reads a depth.
-    const EMPTY: Self = Self {
-        opcode: 0,
-        gas_remaining: 0,
+    /// Charges the active schedule and reports accepted or rejected work to the trace sink.
+    fn charge(
+        self,
+        meter: &mut ZkGasMeter<'_>,
+        gas_after: u64,
+        spawned: bool,
+    ) -> Result<(), ZkGasOutcome> {
         #[cfg(any(test, feature = "zk-gas-trace"))]
-        pc: 0,
-    };
-}
-
-/// Completed metering record for a single opcode step.
-#[derive(Clone, Copy)]
-struct FinishedStep {
-    /// Opcode byte that was just executed.
-    opcode: u8,
-    /// Raw EVM gas spent by the opcode step on the interpreter path.
-    step_gas: u64,
-    /// Whether the opcode selected `NewFrame` and should use the fixed spawn estimate.
-    spawned: bool,
+        let before = meter.tx_zk_gas_used();
+        let charge = if spawned {
+            meter.charge_spawn_opcode(self.opcode)
+        } else {
+            meter.charge_step(self.opcode, self.gas_before, gas_after)
+        };
+        #[cfg(any(test, feature = "zk-gas-trace"))]
+        if meter.is_tracing() {
+            meter.trace_step(
+                self.depth,
+                self.pc,
+                self.opcode,
+                self.gas_before,
+                gas_after,
+                spawned,
+                before,
+                charge,
+            );
+        }
+        charge
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::zk_gas::unzen::UNZEN_ZK_GAS_SCHEDULE;
-
-    use super::{FinishedStep, ZkGasMeteringState};
+    use super::*;
+    use crate::{
+        alloy::TaikoZkGasEvm, factory::TaikoEvmFactory, spec::TaikoSpecId,
+        zk_gas::unzen::UNZEN_ZK_GAS_SCHEDULE,
+    };
+    use evm2::{
+        Version,
+        evm::InMemoryDB,
+        interpreter::{Host, MessageExt},
+    };
+    use reth_evm_ethereum::EthEvmEnv;
 
     #[test]
     fn reset_transaction_clears_meter_and_step_bookkeeping() {
-        let mut metering = ZkGasMeteringState::new(&UNZEN_ZK_GAS_SCHEDULE);
-        metering.begin_step(1, 0x01, 10);
-        metering.meter.charge_opcode(0x01, 3).expect("charge fits");
+        struct StopAtPop;
 
-        metering.reset_transaction();
+        impl Inspector<TaikoEvmTypes> for StopAtPop {
+            fn step(&mut self, interp: &mut Interpreter<'_, '_, TaikoEvmTypes>) {
+                if interp.opcode() == op::POP {
+                    interp.set_stop(InstrStop::Revert);
+                }
+            }
+        }
 
-        assert_eq!(metering.meter.tx_zk_gas_used(), 0);
-        assert_eq!(metering.pending_steps[1].opcode, 0);
-        assert_eq!(metering.pending_steps[1].gas_remaining, 0);
-        assert_eq!(metering.max_active_depth, 0);
+        let spec = TaikoSpecId::UNZEN;
+        let mut evm = TaikoEvmFactory.create_evm(
+            InMemoryDB::default(),
+            EthEvmEnv { spec, version: Version::new(spec.into()), block: Default::default() },
+        );
+        // Keep the same adapter across both messages, including the early stop during step.
+        evm.inner.set_inspector(ZkGasInspector::new(StopAtPop));
+        for _ in 0..2 {
+            let mut message = MessageExt {
+                code: Bytecode::new_legacy(Bytes::from_static(&[op::PUSH0, op::POP])),
+                gas_limit: 100_000,
+                ..Default::default()
+            };
+            assert_eq!(evm.execute_message(&mut message).unwrap().stop, InstrStop::Revert);
+            assert_eq!(evm.meter().unwrap().tx_zk_gas_used(), 26); // PUSH0 only
+            evm.reset_transaction_zk_gas();
+            assert_eq!(evm.meter().unwrap().tx_zk_gas_used(), 0);
+        }
     }
 
     #[test]
     fn charge_finished_step_uses_active_meter_schedule_for_spawn_estimate() {
-        let mut metering = ZkGasMeteringState::new(&UNZEN_ZK_GAS_SCHEDULE);
-
-        metering
-            .charge_finished_step(FinishedStep { opcode: 0xf0, step_gas: 1, spawned: true })
-            .expect("spawn estimate should fit");
+        let mut meter = ZkGasMeter::new(&UNZEN_ZK_GAS_SCHEDULE);
+        let step = PendingStep {
+            opcode: 0xf0,
+            gas_before: 10,
+            operands: StepOperands::default(),
+            depth: 1,
+            pc: 0,
+        };
+        step.charge(&mut meter, 9, true).expect("spawn estimate should fit");
 
         assert_eq!(
-            metering.meter.tx_zk_gas_used(),
+            meter.tx_zk_gas_used(),
             UNZEN_ZK_GAS_SCHEDULE.spawn_estimates.create *
                 u64::from(UNZEN_ZK_GAS_SCHEDULE.opcode_multipliers[0xf0])
         );

@@ -4,10 +4,9 @@ use alethia_reth_primitives::engine::TaikoEngineTypes;
 
 use reth_ethereum::EthPrimitives;
 use reth_node_api::{FullNodeComponents, NodeTypes};
-use reth_node_builder::rpc::{EthApiBuilder, EthApiCtx};
-use reth_rpc::{EthApi, eth::core::EthRpcConverterFor};
+use reth_node_builder::rpc::{EthApiBuilder, EthApiCtx, EthApiFor};
 
-/// Builds the Taiko `eth` API ([`EthApi`]) for the Taiko node.
+/// Builds the Taiko `eth` API ([`reth_rpc::EthApi`]) for the Taiko node.
 #[derive(Debug, Default)]
 pub struct TaikoEthApiBuilder;
 
@@ -21,9 +20,9 @@ where
         >,
 {
     /// The Ethapi implementation this builder will build.
-    type EthApi = EthApi<N, EthRpcConverterFor<N>>;
+    type EthApi = EthApiFor<N>;
 
-    /// Builds the [`EthApi`] from the given context.
+    /// Builds the [`reth_rpc::EthApi`] from the given context.
     async fn build_eth_api(self, ctx: EthApiCtx<'_, N>) -> eyre::Result<Self::EthApi> {
         Ok(ctx.eth_api_builder().build())
     }

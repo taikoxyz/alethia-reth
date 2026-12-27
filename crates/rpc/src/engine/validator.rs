@@ -212,7 +212,7 @@ where
     fn convert_payload_to_block(
         &self,
         payload: Types::ExecutionData,
-    ) -> Result<SealedBlock<Self::Block>, NewPayloadError> {
+    ) -> Result<Arc<SealedBlock<Self::Block>>, NewPayloadError> {
         let is_etna_active = self.chain_spec.is_etna_active(payload.execution_payload.timestamp);
         if is_etna_active {
             self.validate_etna_payload(&payload)?;
@@ -320,7 +320,7 @@ where
             }));
         }
 
-        Ok(sealed_block)
+        Ok(Arc::new(sealed_block))
     }
 
     /// Ensures that the given payload does not violate any consensus rules that concern the block's
@@ -341,7 +341,9 @@ where
             ));
         }
 
-        sealed_block.try_recover().map_err(|e| NewPayloadError::Other(e.into()))
+        Arc::unwrap_or_clone(sealed_block)
+            .try_recover()
+            .map_err(|e| NewPayloadError::Other(e.into()))
     }
 
     /// Validates the payload attributes with respect to the parent header. An Etna build's slot
@@ -534,6 +536,7 @@ mod tests {
             &etna_validator(),
             payload,
         )
+        .map(Arc::unwrap_or_clone)
     }
 
     fn version_etna(payload: &TaikoExecutionData) -> Result<(), EngineObjectValidationError> {
@@ -681,10 +684,10 @@ mod tests {
                     &validator, data,
                 )
             };
-            assert_eq!(convert(data.clone()).unwrap(), block);
+            assert_eq!(*convert(data.clone()).unwrap(), block);
             let mut absent = data.clone();
             absent.taiko_sidecar.osaka = None;
-            assert_eq!(convert(absent).unwrap(), block);
+            assert_eq!(*convert(absent).unwrap(), block);
             for case in 0..6 {
                 let mut invalid = data.clone();
                 let osaka = invalid.taiko_sidecar.osaka.as_mut().unwrap();
@@ -955,6 +958,7 @@ mod tests {
             &TaikoEngineValidator::new(Arc::new(unzen_chain_spec())),
             payload,
         )
+        .map(Arc::unwrap_or_clone)
     }
 
     fn validate_payload_attributes(

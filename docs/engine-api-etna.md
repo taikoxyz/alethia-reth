@@ -146,7 +146,6 @@ The list includes the treasury or either queue only if execution otherwise acces
 | Malformed V5 arguments, zero root, withdrawals, blob gas or nonempty side arrays                                      | `-32602`                            |
 | Bad Etna `extraData`, slot, block hash, execution commitment or access-list size on import                            | `INVALID`                           |
 | Unzen zk-gas exhaustion or mismatch                                                                                   | `-32603`                            |
-| A block-start call that reverts, halts or finds no code                                                               | Not an error                        |
 | A node storage fault during the block-start call                                                                      | `-32603`                            |
 | An Etna build that fails on a parent whose state is pruned                                                            | `-38100` (`cannot build on parent`) |
 | Any other failed build, from the FCU that started it                                                                  | `-32603` (`missing payload`)        |
@@ -205,5 +204,4 @@ canonical Taiko devnet or a custom genesis that differs from it only in `alloc` 
 devnet needs an `alloc` that predeploys EIP-2935, EIP-4788, an L2 `SignalService` with
 `usesBeaconRoots = true` and the chain's `EtnaStaking` proxy, and works only with `0`. Offline
 commands such as `stage run` and `re-execute` do not apply the override. `--devnet-unzen-timestamp`
-is unchanged and applies only to canonical devnet. A nonzero value combined with
-`--devnet-etna-timestamp` fails startup.
+applies only to canonical devnet; a nonzero value next to `--devnet-etna-timestamp` fails startup.

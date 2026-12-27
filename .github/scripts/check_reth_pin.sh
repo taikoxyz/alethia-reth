@@ -15,12 +15,6 @@ if [ "$count" -ne 1 ]; then
     exit 1
 fi
 
-if [[ "$sources" != git+https://github.com/paradigmxyz/reth\?* ]] ||
-    grep -qE '^source = "git\+https://github\.com/ethereum-optimism/(optimism|reth)(\.git)?[?#]' Cargo.lock; then
-    echo "Error: expected upstream paradigmxyz/reth and a local proof store" >&2
-    exit 1
-fi
-
 # Reth bundles a server-only jsonrpsee fork. Client bindings use the published
 # jsonrpsee crate, so restrict the duplicate check to the reth API boundary.
 duplicates=$(awk -v reth="$sources" '

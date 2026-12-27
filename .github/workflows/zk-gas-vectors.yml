@@ -3,7 +3,7 @@ name: ZK Gas Vectors
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    paths:
+    paths: &vector-paths
       - "crates/evm/**"
       - "crates/block/**"
       - "crates/payload/**"
@@ -12,23 +12,11 @@ on:
       - "crates/primitives/**"
       - "Cargo.toml"
       - "Cargo.lock"
-      - ".github/CODEOWNERS"
       - "zk-gas-vectors.ref"
       - ".github/workflows/zk-gas-vectors.yml"
   push:
     branches: [main]
-    paths:
-      - "crates/evm/**"
-      - "crates/block/**"
-      - "crates/payload/**"
-      - "crates/consensus/**"
-      - "crates/chainspec/**"
-      - "crates/primitives/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/CODEOWNERS"
-      - "zk-gas-vectors.ref"
-      - ".github/workflows/zk-gas-vectors.yml"
+    paths: *vector-paths
 
 permissions:
   contents: read
@@ -81,55 +69,25 @@ jobs:
           echo "ZK_GAS_VECTORS_DIR=$dir" >> "$GITHUB_ENV"
 
       - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: 1.100.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
       - uses: taiki-e/install-action@44b14700e94b27c0f43f0b00a5cb9ada9104dc73 # nextest
 
-      # The pinned Lean generator uses revm's Osaka tables as a reference. Keep its exact
-      # lockfile separate from the native evm2 build and always use this checkout's Rust sources.
-      - name: Check out the reference lockfile
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: 284fcd72b0414d8eba12f6dd85d8bf1100f69038
-          path: lean-reference
-          sparse-checkout: /Cargo.lock
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
+      # gen_tables.py still parses revm's Osaka tables, which this workspace no longer locks. Its
+      # --check compares every parsed file with the SHA-256 recorded in the Tables.lean header.
       - name: Verify the Lean tables against current Rust sources and reference Osaka crates
         run: |
-          python3 - <<'PY'
-          import hashlib
-          import subprocess
-          import tarfile
-          import tomllib
-          from pathlib import Path
-
-          reference = Path("lean-reference")
-          (reference / "crates").symlink_to(Path("crates").resolve(), target_is_directory=True)
-          lock = tomllib.loads((reference / "Cargo.lock").read_text())
-          for package in lock["package"]:
-              name = package["name"]
-              if name not in {"revm-interpreter", "revm-context-interface", "revm-primitives", "revm-bytecode"}:
-                  continue
-              archive = reference / f"{name}-{package['version']}.crate"
-              url = f"https://static.crates.io/crates/{name}/{archive.name}"
-              subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", archive, url], check=True)
-              if hashlib.sha256(archive.read_bytes()).hexdigest() != package["checksum"]:
-                  raise SystemExit(f"Checksum mismatch for {archive}")
-              with tarfile.open(archive) as crate:
-                  crate.extractall(reference, filter="data")
-          PY
-          python3 taiko-mono/packages/formal/zk-gas/scripts/gen_tables.py \
-            --reth lean-reference --registry lean-reference --check
+          mkdir lean-reference && ln -s "$PWD/crates" lean-reference/crates && cd lean-reference
+          for crate in interpreter-43.0.2 context-interface-43.0.2 primitives-43.0.0 bytecode-43.0.0; do
+            printf '[[package]]\nname = "revm-%s"\nversion = "%s"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n' "${crate%-*}" "${crate##*-}" >> Cargo.lock
+            curl -fsSL --retry 3 "https://static.crates.io/crates/revm-${crate%-*}/revm-$crate.crate" | tar -xz
+          done
+          python3 ../taiko-mono/packages/formal/zk-gas/scripts/gen_tables.py --reth . --registry . --check
 
       - name: Compare the native Unzen factory's effective opcode tables to Lean
         run: >-
-          cargo +1.100.0 nextest run --locked -p alethia-reth-evm --no-tests=fail
+          cargo nextest run --locked -p alethia-reth-evm --no-tests=fail
           -E 'test(=zk_gas::vectors::unzen_execution_tables_match_lean)'
 
       # Assert mode only: CI never sets ZK_GAS_VECTORS_WRITE. Harness/block runners refuse it
@@ -137,17 +95,17 @@ jobs:
       # Each step selects exactly one test and fails when the filter matches none.
       - name: Run the harness vectors
         run: >-
-          cargo +1.100.0 nextest run --locked -p alethia-reth-evm --no-tests=fail
+          cargo nextest run --locked -p alethia-reth-evm --no-tests=fail
           -E 'test(=zk_gas::vectors::harness_vectors_match_expected)'
 
       - name: Run the Lean meter vectors
         run: >-
-          cargo +1.100.0 nextest run --locked -p alethia-reth-evm --no-tests=fail
+          cargo nextest run --locked -p alethia-reth-evm --no-tests=fail
           -E 'test(=zk_gas::meter_vectors::meter_vectors_match_lean)'
 
       - name: Run the block vectors
         run: >-
-          cargo +1.100.0 nextest run --locked -p alethia-reth-payload --no-tests=fail
+          cargo nextest run --locked -p alethia-reth-payload --no-tests=fail
           -E 'test(=builder::zk_gas_vectors::block_vectors_match_expected)'
 
       # Drift checks: regenerate every trace and compare it with the committed traces/<id>.jsonl.
@@ -155,10 +113,10 @@ jobs:
       # alethia-reth-evm with the zk-gas-trace feature; the harness runner's by cfg(test).
       - name: Check the harness traces
         run: >-
-          cargo +1.100.0 nextest run --locked -p alethia-reth-evm --no-tests=fail
+          cargo nextest run --locked -p alethia-reth-evm --no-tests=fail
           -E 'test(=zk_gas::vectors::harness_trace_matches_committed)'
 
       - name: Check the block traces
         run: >-
-          cargo +1.100.0 nextest run --locked -p alethia-reth-payload --no-tests=fail
+          cargo nextest run --locked -p alethia-reth-payload --no-tests=fail
           -E 'test(=builder::zk_gas_vectors::block_trace_matches_committed)'

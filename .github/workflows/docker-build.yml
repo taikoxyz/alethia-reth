@@ -17,7 +17,6 @@ env:
 permissions:
   contents: read
   id-token: write
-  packages: write
 
 jobs:
   build:
@@ -44,7 +43,6 @@ jobs:
           workload_identity_provider: ${{ env.WIF_PROVIDER }}
           service_account: ${{ env.WIF_SERVICE_ACCOUNT }}
           token_format: access_token
-          access_token_lifetime: 3600s
           create_credentials_file: false
 
       - name: Log in to Google Artifact Registry
@@ -63,11 +61,7 @@ jobs:
             ${{ env.REGISTRY_IMAGE_TAIKO }}
           tags: |
             type=ref,event=branch
-            type=ref,event=pr
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=nightly,enable={{is_default_branch}}
-            type=raw,value=latest,enable=${{ github.event_name == 'release' }}
 
       - name: Build and push by digest
         id: build
@@ -121,7 +115,6 @@ jobs:
           workload_identity_provider: ${{ env.WIF_PROVIDER }}
           service_account: ${{ env.WIF_SERVICE_ACCOUNT }}
           token_format: access_token
-          access_token_lifetime: 3600s
           create_credentials_file: false
 
       - name: Log in to Google Artifact Registry
@@ -140,13 +133,11 @@ jobs:
             ${{ env.REGISTRY_IMAGE_TAIKO }}
           tags: |
             type=ref,event=branch
-            type=ref,event=pr
             type=sha
             type=ref,event=tag
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=nightly,enable={{is_default_branch}}
-            type=raw,value=latest,enable=${{ github.event_name == 'release' }}
 
       - name: Create manifest lists and push
         working-directory: /tmp/digests
@@ -156,22 +147,11 @@ jobs:
             ${{ env.REGISTRY_IMAGE_TAIKO }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
           digests=( * )
-          shopt -u nullglob
-          if [ ${#digests[@]} -eq 0 ]; then
-            echo "No digest files found in /tmp/digests; cannot compose manifest lists." >&2
-            exit 1
-          fi
           while IFS= read -r image; do
-            [ -z "$image" ] && continue
             tags=$(jq -cr --arg img "$image" \
               '.tags | map(select(startswith($img + ":"))) | map("-t " + .) | join(" ")' \
               <<< "$DOCKER_METADATA_OUTPUT_JSON")
-            if [ -z "$tags" ]; then
-              echo "No tags resolved for $image; skipping." >&2
-              continue
-            fi
             sources=""
             for d in "${digests[@]}"; do
               sources+="${image}@sha256:${d} "

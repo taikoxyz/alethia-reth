@@ -45,8 +45,6 @@ To see available command-line options and subcommands, run:
 ./target/release/alethia-reth --help
 ```
 
-_(Note: Replace `[OPTIONS]` with the necessary configuration flags for your setup. Refer to the `--help` output for details.)_
-
 ## Docker
 
 ### 1. Build the Docker Image
@@ -80,8 +78,6 @@ Use `--chain` with one of the supported presets:
 - `--http` / `--ws` to enable RPC transports.
 - `--authrpc.addr <ip>` and `--authrpc.port <port>` for Engine API auth RPC.
 - `--metrics <addr:port>` to expose Prometheus metrics.
-
-Use `./target/release/alethia-reth --help` for the full option list and defaults.
 
 See the [Etna Engine API guide](docs/engine-api-etna.md) for the Etna fork and driver contract.
 For proof-history nodes, see [paged execution witnesses](docs/witness-pages.md).

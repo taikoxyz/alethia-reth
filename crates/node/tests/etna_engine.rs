@@ -850,24 +850,13 @@ fn witness_pages_reconstruct_the_canonical_debug_witness() -> eyre::Result<()> {
 #[test]
 fn etna_block_start_call_takes_its_arguments_from_each_block() -> eyre::Result<()> {
     run_live_test(async {
-        use alloy_primitives::{Address, U256, address};
+        use alloy_primitives::U256;
         let spec = fixture_chain_spec();
         let genesis = spec.genesis_hash();
         let a = launch_test_node(spec.clone()).await?;
         let b = launch_test_node(spec.clone()).await?;
         let ca = a.auth_server_handle().http_client();
         let cb = b.auth_server_handle().http_client();
-        let served: Option<Address> = ca.request("taikoAuth_etnaStakingAddress", ()).await?;
-        assert_eq!(served, Some(address!("0x1670010000000000000000000000000000010003")));
-        // A chain without a built-in address serves JSON null.
-        let hoodi = launch_test_node(alethia_reth_chainspec::TAIKO_HOODI.clone()).await?;
-        let served: serde_json::Value = hoodi
-            .auth_server_handle()
-            .http_client()
-            .request("taikoAuth_etnaStakingAddress", ())
-            .await?;
-        assert_eq!(served, serde_json::Value::Null);
-
         let block1 =
             build(&ca, spec.clone(), spec.genesis_header(), first_staking_block_attributes())
                 .await?;

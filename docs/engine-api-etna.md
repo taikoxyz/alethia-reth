@@ -193,9 +193,6 @@ completed block against the same limit.
 `taikoAuth_txPoolContent` and `taikoAuth_txPoolContentWithMinTip` simulate under the parent's fork
 rules without pre-execution system calls. Results are estimates and ignore the byte limit.
 
-`taikoAuth_etnaStakingAddress` takes no parameters and returns the built-in `EtnaStaking` proxy
-address, or `null` on a chain without one.
-
 ## Devnet flags
 
 `--devnet-etna-timestamp <TIMESTAMP>` (`ALETHIA_RETH_DEVNET_ETNA_TIMESTAMP`) schedules Etna on

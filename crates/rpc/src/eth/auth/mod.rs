@@ -27,7 +27,6 @@ use alethia_reth_block::{
         select_and_execute_pool_transactions, selection_state_seed,
     },
 };
-use alethia_reth_chainspec::spec::TaikoExecutorSpec as _;
 use alethia_reth_db::model::{
     BatchToLastBlock, STORED_L1_HEAD_ORIGIN_KEY, StoredL1HeadOriginTable, StoredL1OriginTable,
 };
@@ -126,12 +125,6 @@ pub trait TaikoAuthExtApi<T: RpcObject> {
         locals: Option<Vec<Address>>,
         max_transactions_lists: u64,
     ) -> RpcResult<Vec<PreBuiltTxList<T>>>;
-
-    /// Returns the built-in `EtnaStaking` proxy address every Etna block-start call targets, or
-    /// `null` on a chain without one. Drivers compare it with the address their config hash
-    /// commits.
-    #[method(name = "etnaStakingAddress")]
-    async fn etna_staking_address(&self) -> RpcResult<Option<Address>>;
 }
 
 /// A concrete implementation of the `TaikoAuthExtApi` trait.
@@ -384,10 +377,5 @@ where
             }
             Err(err) => Err(EthApiError::Internal(err.into()).into()),
         }
-    }
-
-    /// Returns the block executor spec's built-in `EtnaStaking` proxy address.
-    async fn etna_staking_address(&self) -> RpcResult<Option<Address>> {
-        Ok(self.evm_config.block_executor_factory().spec().etna_staking_address())
     }
 }

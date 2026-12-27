@@ -118,29 +118,6 @@ pub struct RpcL1Origin {
     pub signature: [u8; 65],
 }
 
-/// RPC transport wrapper for [`RpcL1Origin`] with Taiko engine-compatible serde behavior.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(transparent))]
-pub struct EngineRpcL1Origin(
-    /// The wrapped L1 origin value encoded with the engine RPC wire format.
-    pub RpcL1Origin,
-);
-
-impl From<RpcL1Origin> for EngineRpcL1Origin {
-    /// Wraps an RPC L1 origin for engine RPC transport serialization.
-    fn from(origin: RpcL1Origin) -> Self {
-        Self(origin)
-    }
-}
-
-impl From<EngineRpcL1Origin> for RpcL1Origin {
-    /// Unwraps an engine RPC transport L1 origin into the shared value type.
-    fn from(origin: EngineRpcL1Origin) -> Self {
-        origin.0
-    }
-}
-
 impl RpcL1Origin {
     /// Checks if the L1 origin's L2 block is a preconfirmation block.
     pub fn is_preconf_block(&self) -> bool {

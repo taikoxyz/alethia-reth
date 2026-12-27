@@ -186,6 +186,8 @@ impl<'a> TaikoBlockExecutor<'a> {
     /// cannot execute. Only Unzen EVMs have a meter; elsewhere the reservation is a successful
     /// no-op.
     pub fn reserve_block_zk_gas(&mut self, amount: u64) -> Result<(), BlockExecutionError> {
+        // A discarded transaction leaves its zk gas in flight until the next one starts.
+        self.evm.reset_transaction_zk_gas();
         if let Some(meter) = self.evm.meter_mut() {
             meter
                 .reserve_block_budget(amount)
@@ -1384,6 +1386,18 @@ mod test {
             assert_eq!(ctx.finalized_block_zk_gas(), published, "{spec:?} {reserved}");
             assert_eq!(executor.can_fit_another_transaction_zk_gas(), fits, "{spec:?} {reserved}");
         }
+    }
+
+    #[test]
+    fn a_discarded_transaction_leaves_the_whole_zk_gas_budget() {
+        let mut executor =
+            unzen_executor(db_with_contracts(&[(BENCH_CALLER, 0)]), unzen_execution_ctx());
+        let tx = recovered_tx(BENCH_CALLER, BENCH_SUCCESS_TARGET, 0, 1);
+        let discarded = executor
+            .execute_transaction_with_commit_condition(tx, |_, _| CommitChanges::No)
+            .unwrap();
+        assert!(discarded.is_none());
+        executor.reserve_block_zk_gas(BLOCK_ZK_GAS_LIMIT).expect("nothing was committed");
     }
 
     #[test]

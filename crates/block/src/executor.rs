@@ -17,7 +17,7 @@ use alloy_eips::{
 };
 use alloy_primitives::{Bytes, U256, map::B256Set};
 use evm2::{
-    EvmFeatures, TxResult, TxResultWithState,
+    EvmFeatures, TxResult, TxResultWithState, TxStateChanges,
     block::ethereum::{
         EthTransactionResultWithState,
         execution::{commit_detached_transaction, map_transaction_error},
@@ -28,7 +28,7 @@ use reth_chainspec::{EthChainSpec, EthereumHardforks};
 use reth_ethereum_primitives::{Receipt, TransactionSigned};
 use reth_evm::{
     BlockExecutionError, BlockExecutionOutput, BlockExecutor, BlockValidationError, BundleState,
-    ExecutorTx, GasOutput, ReceiptBuilder, ReceiptBuilderCtx, RecoveredTx,
+    CommitChanges, ExecutorTx, GasOutput, ReceiptBuilder, ReceiptBuilderCtx, RecoveredTx,
 };
 use reth_evm_ethereum::RethReceiptBuilder;
 use reth_execution_types::{BlockExecutionResult, BlockState, StateUpdate};
@@ -186,8 +186,6 @@ impl<'a> TaikoBlockExecutor<'a> {
     /// cannot execute. Only Unzen EVMs have a meter; elsewhere the reservation is a successful
     /// no-op.
     pub fn reserve_block_zk_gas(&mut self, amount: u64) -> Result<(), BlockExecutionError> {
-        // A discarded transaction leaves its zk gas in flight until the next one starts.
-        self.evm.reset_transaction_zk_gas();
         if let Some(meter) = self.evm.meter_mut() {
             meter
                 .reserve_block_budget(amount)
@@ -519,6 +517,21 @@ impl<'a> BlockExecutor for TaikoBlockExecutor<'a> {
         Ok(())
     }
 
+    /// Drops the in-flight zk gas of a transaction that `f` discards.
+    fn execute_transaction_with_commit_condition(
+        &mut self,
+        tx: impl ExecutorTx<Self>,
+        f: impl FnOnce(&TxResult<TaikoEvmTypes>, TxStateChanges<'_>) -> CommitChanges,
+    ) -> Result<Option<GasOutput>, BlockExecutionError> {
+        let output = self.execute_transaction_without_commit(tx)?;
+        let result = output.result();
+        if !f(&result.result, result.pending_state.changes()).should_commit() {
+            self.evm.reset_transaction_zk_gas();
+            return Ok(None);
+        }
+        self.commit_transaction(output).map(Some)
+    }
+
     /// Checks gas admission and runs the transaction, leaving its writes and zk gas uncommitted.
     fn execute_transaction_without_commit(
         &mut self,
@@ -707,7 +720,6 @@ mod test {
         evm::{Database, Db, InMemoryDB},
         interpreter::op as opcode,
     };
-    use reth_evm::CommitChanges;
     use reth_evm_ethereum::EthEvmEnv;
 
     use alethia_reth_evm::{
@@ -1398,6 +1410,23 @@ mod test {
             .unwrap();
         assert!(discarded.is_none());
         executor.reserve_block_zk_gas(BLOCK_ZK_GAS_LIMIT).expect("nothing was committed");
+    }
+
+    #[test]
+    fn a_reservation_keeps_the_zk_gas_of_a_transaction_awaiting_commit() {
+        let finalized = |reserve_before_commit| {
+            let ctx = unzen_execution_ctx();
+            let mut executor = unzen_executor(db_with_contracts(&[(BENCH_CALLER, 0)]), ctx.clone());
+            let tx = recovered_tx(BENCH_CALLER, BENCH_SUCCESS_TARGET, 0, 1);
+            let pending = executor.execute_transaction_without_commit(tx).unwrap();
+            if reserve_before_commit {
+                executor.reserve_block_zk_gas(1_000).unwrap();
+            }
+            executor.commit_transaction(pending).unwrap();
+            ctx.finalized_block_zk_gas()
+        };
+        assert!(finalized(false) > 0);
+        assert_eq!(finalized(true), finalized(false) + 1_000);
     }
 
     #[test]

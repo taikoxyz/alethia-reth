@@ -114,8 +114,30 @@ pub struct RpcL1Origin {
     /// Indicates if the L2 block was included as a forced inclusion.
     pub is_forced_inclusion: bool,
     /// The signature of the L2 block payload.
-    #[cfg_attr(feature = "serde", serde(with = "alloy_primitives::serde_hex"))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            serialize_with = "alloy_primitives::serde_hex::serialize",
+            deserialize_with = "deserialize_signature"
+        )
+    )]
     pub signature: [u8; 65],
+}
+
+/// Reads a signature as taiko-geth does: hex with a required `0x` or `0X` prefix.
+#[cfg(feature = "serde")]
+fn deserialize_signature<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<[u8; 65], D::Error> {
+    use serde::{Deserialize, de::Error};
+    let encoded = String::deserialize(deserializer)?;
+    let digits = encoded
+        .strip_prefix("0x")
+        .or_else(|| encoded.strip_prefix("0X"))
+        .ok_or_else(|| D::Error::custom("signature must be 0x-prefixed hex"))?;
+    let mut signature = [0; 65];
+    alloy_primitives::hex::decode_to_slice(digits, &mut signature).map_err(D::Error::custom)?;
+    Ok(signature)
 }
 
 impl RpcL1Origin {
@@ -209,5 +231,11 @@ mod tests {
         assert!(!origin.is_forced_inclusion);
         assert_eq!(hex::encode_prefixed(origin.signature), signature);
         assert_eq!(serde_json::to_value(origin).unwrap()["signature"], signature);
+
+        // taiko-geth takes either prefix and requires one.
+        let upper = payload.replace(signature, &signature.replacen("0x", "0X", 1));
+        assert!(serde_json::from_str::<RpcL1Origin>(&upper).is_ok());
+        let bare = payload.replace(signature, &signature[2..]);
+        assert!(serde_json::from_str::<RpcL1Origin>(&bare).is_err());
     }
 }

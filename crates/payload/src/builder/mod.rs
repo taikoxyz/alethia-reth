@@ -5,7 +5,7 @@ use reth_basic_payload_builder::{
     BuildArguments, BuildOutcome, MissingPayloadBehaviour, PayloadBuilder, PayloadConfig,
 };
 use reth_errors::RethError;
-use reth_ethereum::{Block, TransactionSigned};
+use reth_ethereum::{Block, TransactionSigned, chainspec::EthereumHardforks};
 use reth_evm::{
     BlockExecutor, ConfigureEvm, EvmEnv, OnStateHook,
     database::StateProviderDatabase,
@@ -248,7 +248,14 @@ fn normalize_payload_config(
     config: &PayloadConfig<TaikoPayloadAttributes>,
     chain_spec: &TaikoChainSpec,
 ) -> Result<TaikoPayloadBuilderAttributes, PayloadBuilderError> {
-    let is_etna_active = chain_spec.is_etna_active(config.attributes.payload_attributes.timestamp);
+    let timestamp = config.attributes.payload_attributes.timestamp;
+    let is_etna_active = chain_spec.is_etna_active(timestamp);
+    // Import rejects such a block. Only a custom genesis can split the two forks.
+    if chain_spec.is_amsterdam_active_at_timestamp(timestamp) != is_etna_active {
+        return Err(PayloadBuilderError::Internal(RethError::msg(
+            "Amsterdam and Etna must activate together",
+        )));
+    }
     TaikoPayloadBuilderAttributes::try_new_for_fork(&config.attributes, is_etna_active)
         .map_err(PayloadBuilderError::other)
 }
@@ -307,6 +314,7 @@ mod tests {
     use alloy_rlp::Encodable;
     use alloy_rpc_types_engine::{PayloadAttributes as EthPayloadAttributes, PayloadId};
     use evm2::block::BlockExecutionResult;
+    use reth_ethereum::chainspec::{EthereumHardfork, ForkCondition};
     use reth_evm::{
         BundleState,
         execute::{BlockAssembler, BlockAssemblerInput},
@@ -442,6 +450,16 @@ mod tests {
         assert_eq!(pool_gas_limit(&spec, 99, 1_500_000), 500_000);
         assert_eq!(pool_gas_limit(&spec, 99, 999_999), 0);
         assert_eq!(pool_gas_limit(&spec, 100, 1_500_000), 1_500_000);
+    }
+
+    #[test]
+    fn etna_and_amsterdam_must_activate_together() {
+        let (parent, attributes) = etna_job();
+        let config = PayloadConfig::new(Arc::new(parent), attributes, PayloadId::default());
+        let mut spec = etna_chain_spec();
+        spec.inner.hardforks.insert(EthereumHardfork::Amsterdam, ForkCondition::Timestamp(101));
+        let err = normalize_payload_config(&config, &spec).unwrap_err();
+        assert!(err.to_string().contains("activate together"), "unexpected error: {err}");
     }
 
     #[test]

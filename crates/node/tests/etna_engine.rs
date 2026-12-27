@@ -997,3 +997,65 @@ fn first_etna_block_base_fee_uses_the_etna_target_at_import() -> eyre::Result<()
         Ok(())
     })
 }
+
+/// A reorg can replace blocks whose commit notifications the proof-history sidecar has yet to
+/// handle. Interval 1 re-executes every block, interval 2 only the second.
+#[test]
+fn proof_history_follows_a_reorg_of_queued_blocks() -> eyre::Result<()> {
+    use reth_node_api::TreeConfig;
+    use reth_optimism_trie::{OpProofsProviderRO, OpProofsStore};
+    use std::time::Duration;
+    run_live_test(async {
+        let spec = fixture_chain_spec();
+        let genesis = spec.genesis_hash();
+        let builder = launch_test_node(spec.clone()).await?;
+        let client = builder.auth_server_handle().http_client();
+        let mut branches = Vec::new();
+        for timestamp in [10, 11] {
+            let mut branch = Vec::<Built>::new();
+            for height in 0..3 {
+                let parent =
+                    branch.last().map_or(spec.genesis_header(), |built| built.block.header());
+                let grandparent = if height < 2 { 0 } else { timestamp };
+                let attrs = fixture_attributes(timestamp + height * 10);
+                let built = build_on(&client, spec.clone(), parent, grandparent, attrs).await?;
+                canonicalize(&client, genesis, &built).await?;
+                branch.push(built);
+            }
+            branches.push(branch);
+        }
+        for (interval, one_notification) in [(1, false), (2, false), (2, true)] {
+            let (node, storage) =
+                launch_test_node_with_proofs(spec.clone(), TreeConfig::default(), interval).await?;
+            let latest = || storage.provider_ro()?.get_latest_block();
+            let wait_for = async |hash| {
+                while latest().ok().is_none_or(|block| block.hash != hash) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(30), wait_for(genesis)).await?;
+            // The sidecar cannot store a block while this write transaction is open.
+            let writer = storage.provider_rw()?;
+            let client = node.auth_server_handle().http_client();
+            for branch in &branches {
+                for built in branch {
+                    if one_notification {
+                        assert!(import(&client, built).await?.status.is_valid());
+                    } else {
+                        canonicalize(&client, genesis, built).await?;
+                    }
+                }
+                canonicalize(&client, genesis, &branch[2]).await?;
+            }
+            drop(writer);
+            let head = branches[1][2].block.hash();
+            tokio::time::timeout(Duration::from_secs(30), wait_for(head)).await.map_err(|_| {
+                eyre::eyre!(
+                    "interval {interval}, one notification {one_notification}: stored {:?}, want {head}",
+                    latest()
+                )
+            })?;
+        }
+        Ok(())
+    })
+}

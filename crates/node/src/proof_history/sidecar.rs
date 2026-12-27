@@ -738,7 +738,12 @@ where
                 self.handle_chain_committed(new, latest.number, collector, sync_wake)?
             }
             CanonStateNotification::Reorg { old, new } => {
-                self.handle_chain_reorged(old, new, earliest, latest.number, collector)?
+                if old.first().number() > latest.number && !new.is_empty() {
+                    // Nothing stored is replaced, so the new branch is a plain commit.
+                    self.handle_chain_committed(new, latest.number, collector, sync_wake)?
+                } else {
+                    self.handle_chain_reorged(old, new, earliest, latest.number, collector)?
+                }
             }
         }
 
@@ -779,18 +784,25 @@ where
         let should_verify = self.config.verification_interval > 0 &&
             block_number.is_multiple_of(self.config.verification_interval);
 
-        if !should_verify && let Some(trie_data) = chain.trie_data_at(block_number) {
+        let result = if !should_verify && let Some(trie_data) = chain.trie_data_at(block_number) {
             let SortedTrieData { hashed_state, trie_updates } = trie_data.get();
             collector.store_block_updates(
                 block.block_with_parent(),
                 (**trie_updates).clone(),
                 (**hashed_state).clone(),
-            )?;
+            )
+        } else {
+            collector.execute_and_store_block_updates(block)
+        };
+        // A reorg can replace a queued block and drop its parent state. Skip such a block and its
+        // descendants: the reorg's own notification follows in the queue and stores the new branch.
+        if let Err(error) = &result &&
+            self.provider.block_hash(block_number)? != Some(block.hash())
+        {
+            debug!(target: "reth::taiko::proof_history", block_number, %error, "skipped a block that is no longer canonical");
             return Ok(());
         }
-
-        collector.execute_and_store_block_updates(block)?;
-        Ok(())
+        Ok(result?)
     }
 
     /// Handles a canonical chain reorg notification. An empty `new` chain is a plain revert.

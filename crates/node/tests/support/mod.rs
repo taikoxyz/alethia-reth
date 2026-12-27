@@ -7,7 +7,7 @@ use alethia_reth_node::{
     proof_history::{
         DEFAULT_PROOF_HISTORY_MAX_STARTUP_PRUNE_BLOCKS,
         DEFAULT_PROOF_HISTORY_VERIFICATION_INTERVAL, DEFAULT_PROOF_HISTORY_WINDOW,
-        ProofHistoryConfig, install_proof_history, install_proof_history_rpc,
+        ProofHistoryConfig, ProofHistoryStorage, install_proof_history, install_proof_history_rpc,
     },
 };
 use alethia_reth_primitives::{
@@ -207,6 +207,17 @@ pub async fn launch_test_node_with(
     chain_spec: Arc<TaikoChainSpec>,
     tree: TreeConfig,
 ) -> eyre::Result<TestNode> {
+    let interval = DEFAULT_PROOF_HISTORY_VERIFICATION_INTERVAL;
+    Ok(launch_test_node_with_proofs(chain_spec, tree, interval).await?.0)
+}
+
+/// Also returns the node's proof-history storage, which re-executes every `verification_interval`th
+/// block.
+pub async fn launch_test_node_with_proofs(
+    chain_spec: Arc<TaikoChainSpec>,
+    tree: TreeConfig,
+    verification_interval: u64,
+) -> eyre::Result<(TestNode, ProofHistoryStorage)> {
     let runtime = Runtime::test();
     TEST_RUNTIMES.lock().unwrap().push(runtime.clone());
     let path = tempdir_path();
@@ -229,10 +240,12 @@ pub async fn launch_test_node_with(
             window: DEFAULT_PROOF_HISTORY_WINDOW,
             backfill_window_only: false,
             prune_interval: Duration::from_secs(15),
-            verification_interval: DEFAULT_PROOF_HISTORY_VERIFICATION_INTERVAL,
+            verification_interval,
             max_startup_prune_blocks: DEFAULT_PROOF_HISTORY_MAX_STARTUP_PRUNE_BLOCKS,
         }),
     )?;
+    let handles = handles.unwrap();
+    let storage = handles.0.clone();
     let builder = builder.extend_rpc_modules(move |mut ctx| {
         // Mirror the binary's authenticated `taikoAuth` registration.
         let taiko_auth = TaikoAuthExt::new(
@@ -242,7 +255,7 @@ pub async fn launch_test_node_with(
             ctx.node().evm_config().clone(),
         );
         ctx.auth_module.merge_auth_methods(taiko_auth.into_rpc())?;
-        install_proof_history_rpc(&mut ctx, handles.unwrap())
+        install_proof_history_rpc(&mut ctx, handles)
     });
     let handle = tokio::time::timeout(
         Duration::from_secs(30),
@@ -256,7 +269,7 @@ pub async fn launch_test_node_with(
         }),
     )
     .await??;
-    Ok(handle.node)
+    Ok((handle.node, storage))
 }
 
 pub async fn fcu(client: &RpcClient, genesis: B256, head: B256) -> eyre::Result<ForkchoiceUpdated> {

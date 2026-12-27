@@ -138,7 +138,6 @@ where
         self.state.seeked = true;
 
         if self.is_latest {
-            // Fast path: current state is authoritative.
             // Loop to skip zero-valued entries (tombstones).
             let mut entry = self.cursor.seek_by_key_subkey(self.hashed_address, subkey)?;
             while let Some(ref e) = entry {
@@ -150,7 +149,6 @@ where
             return Ok(None);
         }
 
-        // Initialize both merge cursors at the target key.
         self.state.cs_next =
             self.cursor.seek_by_key_subkey(self.hashed_address, subkey)?.map(|e| (e.key, e.value));
         let hist_seek = HashedStorageShardedKey {

@@ -39,12 +39,8 @@ use super::{
 
 /// Collector for batched history bitmap appends.
 ///
-/// Instead of performing one `seek_exact` + decode + push + re-encode +
-/// `upsert` per entry (the old inline approach), we collect `(key, block)`
-/// pairs and flush them at the end of a batch.  For keys that appear in
-/// multiple blocks within the batch this turns N round-trips into 1.
-/// The `BTreeMap` also gives sorted iteration, so cursor seeks during
-/// flush are sequential (cache-friendly).
+/// Pairs are flushed once per batch, so a key changed by N blocks costs one history edit, and
+/// sorted iteration keeps the cursor seeks sequential.
 #[derive(Default)]
 pub(super) struct HistoryCollector {
     /// Changed blocks grouped by account trie key for batched indexing.
@@ -57,48 +53,8 @@ pub(super) struct HistoryCollector {
     pub(super) hashed_storages: BTreeMap<(B256, B256), Vec<BlockNumber>>,
 }
 
-/// Pre-opened write cursors for the 8 tables touched by
-/// [`MdbxProofsProvider::store_block_updates`].
-struct WriteCursors<TX: DbTxMut + DbTx> {
-    /// Cursor for current account trie values.
-    account_trie_state: <TX as DbTxMut>::CursorMut<V2AccountsTrie>,
-    /// Cursor for account trie values before each change.
-    account_trie_cs: <TX as DbTxMut>::DupCursorMut<V2AccountTrieChangeSets>,
-    /// Cursor for current storage trie values.
-    storage_trie_state: <TX as DbTxMut>::DupCursorMut<V2StoragesTrie>,
-    /// Cursor for storage trie values before each change.
-    storage_trie_cs: <TX as DbTxMut>::DupCursorMut<V2StorageTrieChangeSets>,
-    /// Cursor for current hashed account values.
-    hashed_accounts_state: <TX as DbTxMut>::CursorMut<V2HashedAccounts>,
-    /// Cursor for hashed account values before each change.
-    hashed_accounts_cs: <TX as DbTxMut>::DupCursorMut<V2HashedAccountChangeSets>,
-    /// Cursor for current hashed storage values.
-    hashed_storages_state: <TX as DbTxMut>::DupCursorMut<V2HashedStorages>,
-    /// Cursor for hashed storage values before each change.
-    hashed_storages_cs: <TX as DbTxMut>::DupCursorMut<V2HashedStorageChangeSets>,
-}
-
-impl<TX: DbTxMut + DbTx> WriteCursors<TX> {
-    /// Open state and changeset cursors against the same write transaction.
-    fn new(tx: &TX) -> OpProofsStorageResult<Self> {
-        Ok(Self {
-            account_trie_state: tx.cursor_write::<V2AccountsTrie>()?,
-            account_trie_cs: tx.cursor_dup_write::<V2AccountTrieChangeSets>()?,
-            storage_trie_state: tx.cursor_dup_write::<V2StoragesTrie>()?,
-            storage_trie_cs: tx.cursor_dup_write::<V2StorageTrieChangeSets>()?,
-            hashed_accounts_state: tx.cursor_write::<V2HashedAccounts>()?,
-            hashed_accounts_cs: tx.cursor_dup_write::<V2HashedAccountChangeSets>()?,
-            hashed_storages_state: tx.cursor_dup_write::<V2HashedStorages>()?,
-            hashed_storages_cs: tx.cursor_dup_write::<V2HashedStorageChangeSets>()?,
-        })
-    }
-}
-
 /// Append multiple block numbers to a sharded history bitmap in a single
 /// seek+decode+push-all+upsert round-trip.
-///
-/// This is the batched equivalent of a single-block
-/// `append_history_index_with_cursor` call.
 ///
 /// # Assumption: `block_numbers` always belong to the last shard
 ///
@@ -120,35 +76,12 @@ where
     T: Table<Value = BlockNumberList>,
     T::Key: Clone,
 {
-    if block_numbers.is_empty() {
-        return Ok(());
-    }
-
     let last_key = sharded_key_factory(u64::MAX);
 
     let mut last_shard = cursor
         .seek_exact(last_key.clone())?
         .map(|(_, list)| list)
         .unwrap_or_else(BlockNumberList::empty);
-
-    if let Some(first_new) = block_numbers.first().copied() {
-        debug_assert!(
-            block_numbers.windows(2).all(|w| w[0] <= w[1]),
-            "append_history_indices_batched expects non-decreasing block_numbers"
-        );
-        // Verifies the last-shard assumption: `first_new > existing_last` guarantees
-        // that block_numbers extend beyond all previously stored entries (since the last
-        // shard contains the global maximum), so they correctly belong in the last shard.
-        if let Some(existing_last) = last_shard.iter().next_back() {
-            debug_assert!(
-                first_new > existing_last,
-                "block_numbers must extend the last shard's tail \
-                 (first_new={first_new} <= existing_last={existing_last}); \
-                 all new block numbers must be strictly greater than any previously \
-                 stored block number for this key"
-            );
-        }
-    }
 
     for &bn in block_numbers {
         last_shard
@@ -163,10 +96,6 @@ where
     }
 
     // Slow path: rechunk
-    if cursor.seek_exact(last_key)?.is_some() {
-        cursor.delete_current()?;
-    }
-
     let all_values: Vec<u64> = last_shard.iter().collect();
     let total_chunks = all_values.chunks(NUM_OF_INDICES_IN_SHARD).len();
 
@@ -183,28 +112,8 @@ where
     Ok(())
 }
 
-/// Append one storage-trie node into the changeset and record it in the history collector.
-fn append_storage_trie_entry(
-    cs_cursor: &mut impl DbDupCursorRW<V2StorageTrieChangeSets>,
-    cs_key: BlockNumberHashedAddress,
-    nibbles: StoredNibblesSubKey,
-    node: Option<BranchNodeCompact>,
-    collector: &mut HistoryCollector,
-) -> OpProofsStorageResult<()> {
-    let (block_number, hashed_address) = cs_key.0;
-    cs_cursor.append_dup(cs_key, TrieChangeSetsEntry { nibbles: nibbles.clone(), node })?;
-    collector
-        .storage_trie
-        .entry((hashed_address, StoredNibbles(nibbles.0)))
-        .or_default()
-        .push(block_number);
-    Ok(())
-}
-
 /// Write a single storage-trie node update: snapshot the old node into the changeset,
 /// record in the history collector, then apply the new value (upsert or delete).
-///
-/// Used for the per-node path in [`MdbxProofsProvider::write_storage_trie`].
 fn write_storage_trie_node(
     state_cursor: &mut (impl DbDupCursorRO<V2StoragesTrie> + DbCursorRW<V2StoragesTrie>),
     cs_cursor: &mut impl DbDupCursorRW<V2StorageTrieChangeSets>,
@@ -213,14 +122,20 @@ fn write_storage_trie_node(
     maybe_node: &Option<BranchNodeCompact>,
     collector: &mut HistoryCollector,
 ) -> OpProofsStorageResult<()> {
-    let hashed_address = cs_key.0.1;
+    let (block_number, hashed_address) = cs_key.0;
     let old_entry = state_cursor
         .seek_by_key_subkey(hashed_address, subkey.clone())?
         .filter(|e| e.nibbles == subkey);
     let had_old = old_entry.is_some();
     let old_node = old_entry.map(|e| e.node);
 
-    append_storage_trie_entry(cs_cursor, cs_key, subkey.clone(), old_node, collector)?;
+    cs_cursor
+        .append_dup(cs_key, TrieChangeSetsEntry { nibbles: subkey.clone(), node: old_node })?;
+    collector
+        .storage_trie
+        .entry((hashed_address, StoredNibbles(subkey.0)))
+        .or_default()
+        .push(block_number);
 
     if had_old {
         state_cursor.delete_current()?;
@@ -232,23 +147,8 @@ fn write_storage_trie_node(
     Ok(())
 }
 
-/// Append one hashed-storage slot into the changeset and record it in the history collector.
-fn append_hashed_storage_entry(
-    cs_cursor: &mut impl DbDupCursorRW<V2HashedStorageChangeSets>,
-    cs_key: BlockNumberHashedAddress,
-    entry: StorageEntry,
-    collector: &mut HistoryCollector,
-) -> OpProofsStorageResult<()> {
-    let (block_number, hashed_address) = cs_key.0;
-    cs_cursor.append_dup(cs_key, entry)?;
-    collector.hashed_storages.entry((hashed_address, entry.key)).or_default().push(block_number);
-    Ok(())
-}
-
 /// Write a single hashed-storage slot update: snapshot the old value into the changeset,
 /// record in the history collector, then apply the new value (upsert or delete).
-///
-/// Used for the per-slot path in [`MdbxProofsProvider::write_hashed_storages`].
 fn write_hashed_storage_slot(
     state_cursor: &mut (impl DbDupCursorRO<V2HashedStorages> + DbCursorRW<V2HashedStorages>),
     cs_cursor: &mut impl DbDupCursorRW<V2HashedStorageChangeSets>,
@@ -257,19 +157,15 @@ fn write_hashed_storage_slot(
     value: U256,
     collector: &mut HistoryCollector,
 ) -> OpProofsStorageResult<()> {
-    let hashed_address = cs_key.0.1;
+    let (block_number, hashed_address) = cs_key.0;
     let old_entry = state_cursor
         .seek_by_key_subkey(hashed_address, storage_key)?
         .filter(|e| e.key == storage_key);
     let had_old = old_entry.is_some();
     let old_value = old_entry.map(|e| e.value).unwrap_or(U256::ZERO);
 
-    append_hashed_storage_entry(
-        cs_cursor,
-        cs_key,
-        StorageEntry { key: storage_key, value: old_value },
-        collector,
-    )?;
+    cs_cursor.append_dup(cs_key, StorageEntry { key: storage_key, value: old_value })?;
+    collector.hashed_storages.entry((hashed_address, storage_key)).or_default().push(block_number);
 
     if had_old {
         state_cursor.delete_current()?;
@@ -346,9 +242,7 @@ impl<TX: DbTxMut + DbTx> MdbxProofsProvider<TX> {
 
     /// Prune-specific history removal: for a given logical key, seek its first
     /// history shard and walk forward, removing all block numbers that fall
-    /// within `range`.  Requires only **one seek per unique key** (instead
-    /// of one seek per block) and uses a simple range check instead of a
-    /// set-membership lookup.
+    /// within `range`, with one seek per key.
     pub(super) fn prune_history_range_for_key<T>(
         cursor: &mut (impl DbCursorRO<T> + DbCursorRW<T>),
         range: &std::ops::RangeInclusive<u64>,
@@ -364,17 +258,13 @@ impl<TX: DbTxMut + DbTx> MdbxProofsProvider<TX> {
             same_logical_key(&key) &&
             list.iter().next().is_some_and(|first| first <= *range.end())
         {
-            let original_len: usize = list
-                .len()
-                .try_into()
-                .map_err(|e| DatabaseError::Other(format!("shard length overflow: {e}")))?;
             let filtered: Vec<u64> = list.iter().filter(|&bn| !range.contains(&bn)).collect();
 
             if filtered.is_empty() {
                 // Entire shard pruned — delete and advance.
                 cursor.delete_current()?;
                 entry = cursor.current()?;
-            } else if filtered.len() < original_len {
+            } else if (filtered.len() as u64) < list.len() {
                 // Partial prune — update shard and advance.
                 let new_list = BlockNumberList::new_pre_sorted(filtered);
                 cursor.upsert(key, &new_list)?;
@@ -388,22 +278,6 @@ impl<TX: DbTxMut + DbTx> MdbxProofsProvider<TX> {
         Ok(())
     }
 
-    /// Remove block numbers from all 4 history bitmap tables by reading the
-    /// changeset tables to find exactly which keys were affected.
-    ///
-    /// each changeset table is walked **once**, entries are
-    /// deduplicated by key into a `BTreeMap<key, BTreeSet<block_number>>`,
-    /// and then each unique key's bitmap shard(s) are edited in a single
-    /// batch operation through a **reused cursor**.
-    /// Single forward scan over account-trie changesets for `range`.
-    ///
-    /// In one pass: restores the pre-range state for every affected path,
-    /// collects the set of affected paths for history bitmap removal, and
-    /// deletes the changeset entries.
-    ///
-    /// Correctness: the first occurrence of each path in a forward scan is the
-    /// *smallest* block number in the range, whose old-value is exactly the
-    /// state before the entire range — the value we need to restore.
     /// Scan `V2AccountTrieChangeSets` over `range`, collect `path → old_node`
     /// restorations (first occurrence wins), and delete all scanned changeset entries.
     fn scan_and_delete_account_trie_cs(
@@ -451,6 +325,9 @@ impl<TX: DbTxMut + DbTx> MdbxProofsProvider<TX> {
     }
 
     /// Restore account nodes, remove consumed changesets and return the affected paths.
+    ///
+    /// The scan runs from the lowest block up, so the first entry of a path holds its value from
+    /// before the whole range, which is the value to restore.
     pub(super) fn unwind_and_collect_account_trie(
         &self,
         range: &std::ops::RangeInclusive<u64>,
@@ -591,39 +468,32 @@ impl<TX: DbTxMut + DbTx> MdbxProofsProvider<TX> {
     }
 
     /// Core write logic for a single block.
-    ///
-    /// Delegates each data domain to a focused helper, then assembles counts.
     pub(super) fn store_block_updates(
         &self,
         block_number: BlockNumber,
         block_state_diff: BlockStateDiff,
         collector: &mut HistoryCollector,
     ) -> OpProofsStorageResult<WriteCounts> {
-        let mut cursors = WriteCursors::new(&self.tx)?;
         let BlockStateDiff { sorted_trie_updates, sorted_post_state } = block_state_diff;
         Ok(WriteCounts {
-            account_trie_updates_written_total: Self::write_account_trie(
+            account_trie_updates_written_total: self.write_account_trie(
                 block_number,
                 &sorted_trie_updates,
-                &mut cursors,
                 collector,
             )?,
-            storage_trie_updates_written_total: Self::write_storage_trie(
+            storage_trie_updates_written_total: self.write_storage_trie(
                 block_number,
                 &sorted_trie_updates,
-                &mut cursors,
                 collector,
             )?,
-            hashed_accounts_written_total: Self::write_hashed_accounts(
+            hashed_accounts_written_total: self.write_hashed_accounts(
                 block_number,
                 &sorted_post_state,
-                &mut cursors,
                 collector,
             )?,
-            hashed_storages_written_total: Self::write_hashed_storages(
+            hashed_storages_written_total: self.write_hashed_storages(
                 block_number,
                 &sorted_post_state,
-                &mut cursors,
                 collector,
             )?,
         })
@@ -635,13 +505,13 @@ impl<TX: DbTxMut + DbTx> MdbxProofsProvider<TX> {
     /// block number in the history bitmap collector, then apply the new value
     /// (upsert or delete) to the current-state table.
     fn write_account_trie(
+        &self,
         block_number: BlockNumber,
         updates: &TrieUpdatesSorted,
-        cursors: &mut WriteCursors<TX>,
         collector: &mut HistoryCollector,
     ) -> OpProofsStorageResult<u64> {
-        let state_cursor = &mut cursors.account_trie_state;
-        let cs_cursor = &mut cursors.account_trie_cs;
+        let mut state_cursor = self.tx.cursor_write::<V2AccountsTrie>()?;
+        let mut cs_cursor = self.tx.cursor_dup_write::<V2AccountTrieChangeSets>()?;
         let mut count = 0u64;
 
         for (nibbles, maybe_node) in updates.account_nodes_ref() {
@@ -672,21 +542,21 @@ impl<TX: DbTxMut + DbTx> MdbxProofsProvider<TX> {
 
     /// Write storage trie branch-node updates for one block.
     fn write_storage_trie(
+        &self,
         block_number: BlockNumber,
         updates: &TrieUpdatesSorted,
-        cursors: &mut WriteCursors<TX>,
         collector: &mut HistoryCollector,
     ) -> OpProofsStorageResult<u64> {
-        let state_cursor = &mut cursors.storage_trie_state;
-        let cs_cursor = &mut cursors.storage_trie_cs;
+        let mut state_cursor = self.tx.cursor_dup_write::<V2StoragesTrie>()?;
+        let mut cs_cursor = self.tx.cursor_dup_write::<V2StorageTrieChangeSets>()?;
         let mut count = 0u64;
 
         for (hashed_address, nodes) in updates.storage_tries_ref() {
             let cs_key = BlockNumberHashedAddress((block_number, *hashed_address));
             for (nibbles, maybe_node) in nodes.storage_nodes_ref() {
                 write_storage_trie_node(
-                    state_cursor,
-                    cs_cursor,
+                    &mut state_cursor,
+                    &mut cs_cursor,
                     cs_key,
                     StoredNibblesSubKey(*nibbles),
                     maybe_node,
@@ -704,13 +574,13 @@ impl<TX: DbTxMut + DbTx> MdbxProofsProvider<TX> {
     /// the block number in the history bitmap collector, then apply the new
     /// value (upsert or delete) to the current-state table.
     fn write_hashed_accounts(
+        &self,
         block_number: BlockNumber,
         post_state: &HashedPostStateSorted,
-        cursors: &mut WriteCursors<TX>,
         collector: &mut HistoryCollector,
     ) -> OpProofsStorageResult<u64> {
-        let state_cursor = &mut cursors.hashed_accounts_state;
-        let cs_cursor = &mut cursors.hashed_accounts_cs;
+        let mut state_cursor = self.tx.cursor_write::<V2HashedAccounts>()?;
+        let mut cs_cursor = self.tx.cursor_dup_write::<V2HashedAccountChangeSets>()?;
         let mut count = 0u64;
 
         for (hashed_address, maybe_account) in &post_state.accounts {
@@ -739,21 +609,21 @@ impl<TX: DbTxMut + DbTx> MdbxProofsProvider<TX> {
 
     /// Write hashed-storage updates for one block.
     fn write_hashed_storages(
+        &self,
         block_number: BlockNumber,
         post_state: &HashedPostStateSorted,
-        cursors: &mut WriteCursors<TX>,
         collector: &mut HistoryCollector,
     ) -> OpProofsStorageResult<u64> {
-        let state_cursor = &mut cursors.hashed_storages_state;
-        let cs_cursor = &mut cursors.hashed_storages_cs;
+        let mut state_cursor = self.tx.cursor_dup_write::<V2HashedStorages>()?;
+        let mut cs_cursor = self.tx.cursor_dup_write::<V2HashedStorageChangeSets>()?;
         let mut count = 0u64;
 
         for (hashed_address, storage) in &post_state.storages {
             let cs_key = BlockNumberHashedAddress((block_number, *hashed_address));
             for (storage_key, value) in storage.storage_slots_ref() {
                 write_hashed_storage_slot(
-                    state_cursor,
-                    cs_cursor,
+                    &mut state_cursor,
+                    &mut cs_cursor,
                     cs_key,
                     *storage_key,
                     *value,
@@ -766,63 +636,33 @@ impl<TX: DbTxMut + DbTx> MdbxProofsProvider<TX> {
     }
 
     /// Flush all collected history bitmap entries to the database.
-    ///
-    /// For each unique key, performs a single `seek_exact` + decode +
-    /// push-all-block-numbers + re-encode + `upsert` instead of doing
-    /// that per-entry.  The `BTreeMap` iteration order ensures cursor
-    /// seeks are sequential within each table.
-    ///
-    /// Returns the unique keys flushed and the time spent per table.
     pub(super) fn flush_collected_history(
         &self,
         collector: HistoryCollector,
-    ) -> OpProofsStorageResult<PhaseStats> {
+    ) -> OpProofsStorageResult<()> {
         macro_rules! flush {
             ($table:ty, $entries:expr, $key_fn:expr) => {{
-                let keys = $entries.len();
-                let (result, cost) = phase::timed(|| -> OpProofsStorageResult<()> {
-                    if !$entries.is_empty() {
-                        let mut cursor = self.tx.cursor_write::<$table>()?;
-                        for (key, blocks) in $entries {
-                            append_history_indices_batched::<$table>(
-                                &mut cursor,
-                                &blocks,
-                                |highest| $key_fn(key.clone(), highest),
-                            )?;
-                        }
-                    }
-                    Ok(())
-                });
-                result?;
-                TableStats { keys, cost }
+                let mut cursor = self.tx.cursor_write::<$table>()?;
+                for (key, blocks) in $entries {
+                    append_history_indices_batched::<$table>(&mut cursor, &blocks, |highest| {
+                        $key_fn(key.clone(), highest)
+                    })?;
+                }
             }};
         }
 
-        let stats = PhaseStats {
-            account_trie: flush!(V2AccountsTrieHistory, collector.account_trie, |path, highest| {
-                AccountTrieShardedKey::new(path, highest)
-            }),
-            storage_trie: flush!(
-                V2StoragesTrieHistory,
-                collector.storage_trie,
-                |(addr, path), highest| StorageTrieShardedKey::new(addr, path, highest)
-            ),
-            hashed_accounts: flush!(
-                V2HashedAccountsHistory,
-                collector.hashed_accounts,
-                HashedAccountShardedKey::new
-            ),
-            hashed_storages: flush!(
-                V2HashedStoragesHistory,
-                collector.hashed_storages,
-                |(addr, slot), highest| HashedStorageShardedKey {
-                    hashed_address: addr,
-                    sharded_key: ShardedKey::new(slot, highest),
-                }
-            ),
-        };
-
-        Ok(stats)
+        flush!(V2AccountsTrieHistory, collector.account_trie, AccountTrieShardedKey::new);
+        flush!(V2StoragesTrieHistory, collector.storage_trie, |(addr, path), highest| {
+            StorageTrieShardedKey::new(addr, path, highest)
+        });
+        flush!(V2HashedAccountsHistory, collector.hashed_accounts, HashedAccountShardedKey::new);
+        flush!(V2HashedStoragesHistory, collector.hashed_storages, |(addr, slot), highest| {
+            HashedStorageShardedKey {
+                hashed_address: addr,
+                sharded_key: ShardedKey::new(slot, highest),
+            }
+        });
+        Ok(())
     }
 
     /// Unwind all 4 data types in `range`: restore state, collect affected keys,

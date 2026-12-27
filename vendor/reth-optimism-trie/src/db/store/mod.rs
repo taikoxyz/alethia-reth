@@ -12,31 +12,19 @@
 mod backfill;
 pub(crate) mod cursor;
 mod init;
-#[cfg(feature = "metrics")]
 mod metrics;
 mod phase;
-mod prefetch;
 mod provider_ro;
 mod provider_rw;
 mod read;
-mod snapshot_init;
-mod snapshot_read;
 mod write;
 
-pub use cursor::{
-    MdbxAccountCursor, MdbxAccountTrieCursor, MdbxAccountTrieSnapshotCursor,
-    MdbxHashedAccountSnapshotCursor, MdbxHashedStorageSnapshotCursor, MdbxStorageCursor,
-    MdbxStorageTrieCursor, MdbxStorageTrieSnapshotCursor,
-};
-
-#[cfg(test)]
-mod snapshot_tests;
 #[cfg(test)]
 mod tests;
 
 use super::{Tables, V2ProofWindow};
 use crate::{
-    BlockStateDiff, OpProofsStorageError, OpProofsStorageResult,
+    OpProofsStorageError, OpProofsStorageResult,
     api::{OpProofsBackfillStore, OpProofsStore},
 };
 use reth_db::{
@@ -44,7 +32,7 @@ use reth_db::{
     mdbx::{self, DatabaseArguments, init_db_for},
     transaction::DbTx,
 };
-use std::{ops::RangeInclusive, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 use tracing::warn;
 
 /// Maximum number of block indices per shard in history bitmap tables.
@@ -64,10 +52,6 @@ const LEGACY_V1_TABLES: &[&str] = &[
 ];
 
 /// MDBX implementation of [`OpProofsStore`].
-///
-/// Uses a 3-table-per-data-type schema. Each data domain (accounts, storages,
-/// account trie, storage trie) has a current-state table, a changeset table,
-/// and a sharded history bitmap table.
 #[derive(Debug)]
 pub struct MdbxProofsStorage {
     /// MDBX environment shared by proof readers and writers.
@@ -89,9 +73,6 @@ impl MdbxProofsStorage {
     }
 
     /// Returns whether the database holds legacy v1 data but no v2 data.
-    ///
-    /// Such a database must be deleted before running `op-reth proofs init`, or the v1 data stays
-    /// on disk forever.
     pub fn holds_only_legacy_v1_data(&self) -> Result<bool, DatabaseError> {
         Ok(LegacyV1Usage::read(&self.env)?.holds_only_legacy_v1_data())
     }
@@ -134,32 +115,19 @@ impl LegacyV1Usage {
         self.entries > 0 && !self.has_v2_data
     }
 
-    /// Logs a warning if the legacy tables hold data.
+    /// Logs a warning if the legacy tables hold data next to v2 data.
     ///
     /// v1 data is ignored, but it still occupies disk space and is not covered by the table-size
     /// metrics.
     fn warn(&self, path: &Path) {
         let Self { entries, size_bytes, has_v2_data } = *self;
-        if entries == 0 {
-            return;
-        }
-        if has_v2_data {
+        if entries > 0 && has_v2_data {
             warn!(
                 target: "trie::db",
                 path = %path.display(),
                 entries,
                 size_bytes,
                 "Proofs storage holds unused legacy v1 data, which still occupies disk space"
-            );
-        } else {
-            warn!(
-                target: "trie::db",
-                path = %path.display(),
-                entries,
-                size_bytes,
-                "Proofs storage only holds legacy v1 data, which is ignored and still occupies \
-                 disk space. To reclaim it, delete the proofs storage directory (or use a fresh \
-                 --proofs-history.storage-path) before running `op-reth proofs init`"
             );
         }
     }
@@ -188,59 +156,21 @@ impl OpProofsStore for MdbxProofsStorage {
         Ok(MdbxProofsProvider::new(self.env.tx_mut()?))
     }
 
-    /// Open a provider for the resumable initial state copy.
+    /// Open a provider for the initial state copy.
     fn initialization_provider<'a>(&'a self) -> OpProofsStorageResult<Self::Initializer<'a>> {
         Ok(MdbxProofsProvider::new(self.env.tx_mut()?))
-    }
-
-    /// Prefetch rows likely to be touched by the next write.
-    fn warm_for_write(
-        &self,
-        diff: &BlockStateDiff,
-        threads: usize,
-    ) -> OpProofsStorageResult<usize> {
-        self.warm_write(diff, threads)
-    }
-
-    /// Prefetch changeset rows for the planned prune range.
-    fn warm_for_prune(
-        &self,
-        blocks: RangeInclusive<u64>,
-        threads: usize,
-    ) -> OpProofsStorageResult<usize> {
-        self.warm_prune(blocks, threads)
     }
 }
 
 impl OpProofsBackfillStore for MdbxProofsStorage {
     /// Writer for steps that extend the lower edge of the proof window.
     type BackfillProvider<'a> = MdbxProofsProvider<<DatabaseEnv as Database>::TXMut>;
-    /// Reader pinned to the current backfill snapshot.
-    type SnapshotProviderRO<'a> = Arc<MdbxProofsProvider<<DatabaseEnv as Database>::TX>>;
-    /// Writer for the initial backfill snapshot.
-    type SnapshotInitializer<'a> = MdbxProofsProvider<<DatabaseEnv as Database>::TXMut>;
 
     /// Open a transaction for a backward step through history.
     fn backfill_provider<'a>(&'a self) -> OpProofsStorageResult<Self::BackfillProvider<'a>> {
         Ok(MdbxProofsProvider::new(self.env.tx_mut()?))
     }
-
-    /// Open a consistent view of the current backfill snapshot.
-    fn snapshot_provider_ro<'a>(&'a self) -> OpProofsStorageResult<Self::SnapshotProviderRO<'a>> {
-        Ok(Arc::new(MdbxProofsProvider::new(self.env.tx()?)))
-    }
-
-    /// Open the writer that seeds a backfill snapshot.
-    fn snapshot_initialization_provider<'a>(
-        &'a self,
-    ) -> OpProofsStorageResult<Self::SnapshotInitializer<'a>> {
-        Ok(MdbxProofsProvider::new(self.env.tx_mut()?))
-    }
 }
-
-// =============================================================================
-// Provider (Transaction wrapper)
-// =============================================================================
 
 /// MDBX provider for proof storage, wrapping a database transaction.
 #[derive(Debug)]

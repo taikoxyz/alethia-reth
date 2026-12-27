@@ -15,13 +15,7 @@ use crate::db::models::{
 
 /// History-aware cursor over the [`V2AccountsTrie`] tables.
 ///
-/// Uses a **dual-cursor merge** to discover all trie paths that existed at
-/// `max_block_number`. This is necessary because a key deleted *after* the
-/// target block no longer exists in the current-state table and would be
-/// missed by a walk of current state alone. The merge walks both the
-/// current-state cursor and the history-bitmap cursor in sorted order,
-/// yielding the minimum key from each, resolving its value at the target
-/// block, and skipping keys that did not exist at that block.
+/// Uses the same dual-cursor merge strategy as [`super::MdbxAccountCursor`].
 #[derive(Debug)]
 pub struct MdbxAccountTrieCursor<C, HC, CC> {
     /// Current state walk cursor.
@@ -161,7 +155,6 @@ where
         self.state.seeked = true;
 
         if self.is_latest {
-            // Fast path: direct current-state lookup.
             let result = self.cursor.seek_exact(StoredNibbles(key))?;
             if result.is_some() {
                 self.state.last_key = Some(StoredNibbles(key));
@@ -195,7 +188,6 @@ where
         self.state.seeked = true;
 
         if self.is_latest {
-            // Fast path: direct current-state walk.
             let result = self.cursor.seek(StoredNibbles(key))?;
             if let Some((ref k, _)) = result {
                 self.state.last_key = Some(k.clone());
@@ -203,7 +195,6 @@ where
             return Ok(result.map(|(k, node)| (k.0, node)));
         }
 
-        // Initialize both merge cursors at the target key.
         self.state.cs_next = self.cursor.seek(StoredNibbles(key))?;
         self.state.hist_next_key = self
             .history_walk_cursor

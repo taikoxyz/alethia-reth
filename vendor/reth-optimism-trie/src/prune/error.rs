@@ -45,17 +45,9 @@ impl Display for PrunerOutput {
 }
 
 impl PrunerOutput {
-    /// extend the current [`PrunerOutput`] with another [`PrunerOutput`]
+    /// Add the duration and write counts of one batch to a whole run.
     pub fn extend_ref(&mut self, other: Self) {
         self.duration += other.duration;
-        // take the earliest start block
-        if self.start_block > other.start_block {
-            self.start_block = other.start_block;
-        }
-        // take the latest end block
-        if self.end_block < other.end_block {
-            self.end_block = other.end_block;
-        }
         self.write_counts += other.write_counts;
     }
 }
@@ -71,9 +63,6 @@ pub enum PrunerError {
 
     /// Block not found in the underlying reth storage provider.
     BlockNotFound(u64),
-
-    /// The pruner timed out before finishing the prune
-    TimedOut(Duration),
 }
 
 #[cfg(test)]

@@ -1,6 +1,5 @@
 //! Errors interfacing with [`OpProofsStore`](crate::OpProofsStore) type.
 
-use crate::{api::SnapshotInitStatus, db::SnapshotStatus};
 use alloy_primitives::B256;
 use reth_db::DatabaseError;
 use reth_execution_errors::BlockExecutionError;
@@ -88,9 +87,6 @@ pub enum OpProofsStorageError {
     /// Error occurred while interacting with the database.
     #[error(transparent)]
     DatabaseError(DatabaseError),
-    /// Error occurred while trying to acquire a lock.
-    #[error("failed lock attempt")]
-    TryLockError,
     /// Error occurred during block execution.
     #[error(transparent)]
     ExecutionError(Arc<BlockExecutionError>),
@@ -118,26 +114,6 @@ pub enum OpProofsStorageError {
         /// Highest block whose hashed state and trie are durable in reth's database.
         partial_state_trie: u64,
     },
-    /// reth's database tip moved past the initialization anchor before the copy, so the copied
-    /// tables would not describe the anchored block.
-    #[error(
-        "reth database tip moved from #{anchor} to #{db_tip} during initialization. Stop any \
-         node running on this datadir, then re-run initialization."
-    )]
-    InitializeSourceTipMoved {
-        /// Block number read as the chain tip when initialization started.
-        anchor: u64,
-        /// Block number of reth's Finish checkpoint in the copy transaction.
-        db_tip: u64,
-    },
-    /// reth's repair unwind of a lagging hashed-state/trie frontier was interrupted, so those
-    /// tables are half-unwound.
-    #[error(
-        "reth database is in the middle of repairing its state (an interrupted partial state \
-         trie unwind). Start `op-reth node` on this datadir so it completes the repair, stop it \
-         cleanly, then re-run initialization."
-    )]
-    InitializeSourceStateTrieUnwindPending,
     /// reth's pipeline unwind was interrupted, so its stage checkpoints may describe different
     /// versions of the state.
     #[error(
@@ -145,30 +121,6 @@ pub enum OpProofsStorageError {
          on this datadir so it completes the unwind, stop it cleanly, then re-run initialization."
     )]
     InitializeSourcePipelineUnwindPending,
-    /// The snapshot has never been initialized — no init job has run yet.
-    #[error("Snapshot is not initialized")]
-    SnapshotNotInitialized,
-    /// Attempted to commit a snapshot whose meta is not in [`SnapshotStatus::Building`].
-    #[error("Cannot commit snapshot: meta is in status {status:?}, expected Building")]
-    SnapshotCommitInvalidStatus {
-        /// The status the snapshot meta is currently in.
-        status: SnapshotStatus,
-    },
-    /// Attempted to apply an update to a snapshot whose meta is not in [`SnapshotStatus::Ready`].
-    #[error("Cannot update snapshot: meta is in status {status:?}, expected Ready")]
-    SnapshotUpdateNotReady {
-        /// The status the snapshot meta is currently in.
-        status: SnapshotStatus,
-    },
-    /// Snapshot is not in [`SnapshotStatus::Ready`] — either the init job has
-    /// not been run, or it is still building. Reads against the snapshot must
-    /// wait for [`SnapshotStatus::Ready`].
-    #[error("Snapshot is not ready: current init status {status:?}")]
-    SnapshotNotReady {
-        /// Current lifecycle status as reported by
-        /// [`crate::api::OpProofsSnapshotInitProvider::snapshot_init_anchor`].
-        status: SnapshotInitStatus,
-    },
 }
 
 impl From<BlockExecutionError> for OpProofsStorageError {

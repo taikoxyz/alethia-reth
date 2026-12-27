@@ -1,9 +1,4 @@
-//! MDBX implementation of [`OpProofsStore`](crate::OpProofsStore).
-//!
-//! This module provides a complete MDBX implementation of the
-//! [`OpProofsStore`](crate::OpProofsStore) trait. It uses the [`reth_db`] crate for
-//! database interactions and defines the necessary tables and models for storing trie branches,
-//! accounts, and storage leaves.
+//! Tables, keys and row codecs of the proofs database.
 
 #[macro_use]
 /// Declare proof tables outside the node database schema.
@@ -12,7 +7,7 @@ mod tables_macro;
 /// Block metadata for the retained window.
 mod block;
 pub use block::*;
-/// Stored storage records and their codecs.
+/// Proof window key.
 mod storage;
 pub use storage::*;
 /// Composite keys for looking up changes.
@@ -21,12 +16,10 @@ pub use key::*;
 /// Values stored in history and changeset tables.
 mod value;
 pub use value::*;
-mod snapshot;
-pub use snapshot::*;
 
 use alloy_primitives::{B256, BlockNumber};
 use reth_db::{
-    BlockNumberList, TableSet, TableType, TableViewer,
+    BlockNumberList, TableSet,
     table::{DupSort, TableInfo},
 };
 use reth_primitives_traits::{Account, StorageEntry};
@@ -36,21 +29,12 @@ use std::fmt;
 proofs_tables! {
     // The proofs schema uses the 3-table-per-data-type pattern. Table names retain their `V2`
     // prefix for compatibility with existing proofs databases.
-    //
-    //   - **Current state** tables hold the latest values for fast reads.
-    //   - **ChangeSet** tables group changes by block number for efficient pruning/unwinding.
-    //   - **History** tables store sharded bitmaps for historical lookups.
-    //
-
-    // -------------------- Proof Window --------------------
 
     /// Tracks the active proof window.
     table V2ProofWindow {
         type Key = ProofWindowKey;
         type Value = BlockNumberHash;
     }
-
-    // -------------------- Hashed Accounts --------------------
 
     /// Sharded history index for hashed accounts.
     ///
@@ -76,15 +60,13 @@ proofs_tables! {
 
     /// Current state of all accounts, keyed by `keccak256(address)`.
     ///
-    /// Holds the latest account data (nonce, balance, code hash, storage root).
+    /// Holds the latest account data (nonce, balance, code hash).
     /// Primary read target for state root computation and proof generation —
     /// no version lookup needed.
     table V2HashedAccounts {
         type Key = B256;
         type Value = Account;
     }
-
-    // -------------------- Hashed Storages --------------------
 
     /// Sharded history index for storage slots.
     ///
@@ -118,8 +100,6 @@ proofs_tables! {
         type SubKey = B256;
     }
 
-    // -------------------- Account Trie --------------------
-
     /// Sharded history index for the account state trie.
     ///
     /// Maps `ShardedKey<StoredNibbles>` (trie path + highest block number in shard)
@@ -149,8 +129,6 @@ proofs_tables! {
         type Value = BranchNodeCompact;
     }
 
-    // -------------------- Storage Trie --------------------
-
     /// Sharded history index for per-account storage tries.
     ///
     /// Composite key of `(hashed_address, trie_path, highest_block_number)`.
@@ -178,44 +156,5 @@ proofs_tables! {
         type Key = B256;
         type Value = StorageTrieEntry;
         type SubKey = StoredNibblesSubKey;
-    }
-
-    /// Snapshot of [`V2AccountsTrie`] reflecting trie state at block x.
-    ///
-    /// Same schema as [`V2AccountsTrie`]. Populated by `SnapshotInitJob`.
-    table V2AccountsTrieSnapshot {
-        type Key = StoredNibbles;
-        type Value = BranchNodeCompact;
-    }
-
-    /// Snapshot of [`V2StoragesTrie`] reflecting trie state at block x.
-    ///
-    /// Same schema as [`V2StoragesTrie`].
-    table V2StoragesTrieSnapshot {
-        type Key = B256;
-        type Value = StorageTrieEntry;
-        type SubKey = StoredNibblesSubKey;
-    }
-
-    /// Snapshot of [`V2HashedAccounts`] reflecting hashed-account leaves at the
-    /// snapshot anchor block.
-    table V2HashedAccountsSnapshot {
-        type Key = B256;
-        type Value = Account;
-    }
-
-    /// Snapshot of [`V2HashedStorages`] reflecting hashed-storage leaves at the
-    /// snapshot anchor block. Same shape as [`V2HashedStorages`].
-    table V2HashedStoragesSnapshot {
-        type Key = B256;
-        type Value = StorageEntry;
-        type SubKey = B256;
-    }
-
-    /// Single-row metadata for the snapshot: which block its trie state
-    /// reflects, and whether it's [`SnapshotStatus::Ready`] for reads.
-    table V2SnapshotMeta {
-        type Key = SnapshotMetaKey;
-        type Value = SnapshotMeta;
     }
 }

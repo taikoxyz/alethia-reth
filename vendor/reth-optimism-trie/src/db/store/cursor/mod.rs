@@ -1,12 +1,6 @@
 //! Cursor implementations for the proofs table schema.
 //!
-//! These cursors implement **history-aware reads** using a 3-table-per-data-type pattern:
-//!
-//! | Purpose | Accounts | Storages | Account Trie | Storage Trie |
-//! |---------|----------|----------|-------------|-------------|
-//! | Current state | `V2HashedAccounts` | `V2HashedStorages` | `V2AccountsTrie` | `V2StoragesTrie` |
-//! | `ChangeSets` | `V2HashedAccountChangeSets` | `V2HashedStorageChangeSets` | `V2AccountTrieChangeSets` | `V2StorageTrieChangeSets` |
-//! | History | `V2HashedAccountsHistory` | `V2HashedStoragesHistory` | `V2AccountsTrieHistory` | `V2StoragesTrieHistory` |
+//! These cursors implement **history-aware reads** over the table triples listed in [`super`].
 //!
 //! # Historical Lookup Strategy
 //!
@@ -27,16 +21,11 @@
 
 mod account;
 mod account_trie;
-mod snapshot;
 mod storage;
 mod storage_trie;
 
 pub use account::MdbxAccountCursor;
 pub use account_trie::MdbxAccountTrieCursor;
-pub use snapshot::{
-    MdbxAccountTrieSnapshotCursor, MdbxHashedAccountSnapshotCursor,
-    MdbxHashedStorageSnapshotCursor, MdbxStorageTrieSnapshotCursor,
-};
 pub use storage::MdbxStorageCursor;
 pub use storage_trie::MdbxStorageTrieCursor;
 
@@ -63,10 +52,7 @@ impl<K, V> MergeState<K, V> {
 
     /// Discard both prefetched entries and the previous position before a new walk.
     pub(super) fn reset(&mut self) {
-        self.cs_next = None;
-        self.hist_next_key = None;
-        self.last_key = None;
-        self.seeked = false;
+        *self = Self::new();
     }
 }
 
@@ -121,8 +107,6 @@ where
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum ResolvedSource {
     /// Read the "before" value from the changeset at this block.
-    /// The changeset stores the value *before* this block's execution,
-    /// which equals the value at the end of `max_block_number`.
     FromChangeset(u64),
     /// No modification after the target block → current state has the value.
     FromCurrentState,
@@ -136,13 +120,6 @@ pub(crate) enum ResolvedSource {
 /// max_block_number`, guaranteeing the shard contains at least one entry
 /// after the target block and eliminating the need for a `cursor.next()`
 /// fallback. Callers do not need to apply the `+ 1` shift themselves.
-///
-/// The algorithm:
-/// 1. Seek the first history shard with `highest_block_number > max_block_number` (by calling
-///    `seek_key_fn(max_block_number + 1)`).
-/// 2. Within that shard, find the first block strictly `> max_block_number`.
-/// 3. If found → `FromChangeset(block)`.
-/// 4. Otherwise → `FromCurrentState`.
 pub(crate) fn find_source<T, C>(
     cursor: &mut C,
     max_block_number: u64,
@@ -194,7 +171,5 @@ where
     }
 }
 
-#[cfg(test)]
-mod snapshot_tests;
 #[cfg(test)]
 mod tests;

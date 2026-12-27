@@ -182,7 +182,6 @@ where
         self.state.seeked = true;
 
         if self.is_latest {
-            // Fast path: direct DupSort lookup.
             let entry = self
                 .cursor
                 .seek_by_key_subkey(self.hashed_address, StoredNibblesSubKey(key))?
@@ -223,7 +222,6 @@ where
         self.state.seeked = true;
 
         if self.is_latest {
-            // Fast path: direct DupSort walk.
             let entry =
                 self.cursor.seek_by_key_subkey(self.hashed_address, StoredNibblesSubKey(key))?;
             if let Some(ref e) = entry {
@@ -232,7 +230,6 @@ where
             return Ok(entry.map(|e| (e.nibbles.0, e.node)));
         }
 
-        // Initialize both merge cursors at the target key.
         self.state.cs_next = self
             .cursor
             .seek_by_key_subkey(self.hashed_address, StoredNibblesSubKey(key))?

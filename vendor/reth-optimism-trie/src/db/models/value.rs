@@ -5,7 +5,7 @@ use reth_db::{
     DatabaseError,
     table::{Compress, Decompress},
 };
-use reth_primitives_traits::{Account, ValueWithSubKey};
+use reth_primitives_traits::Account;
 use reth_trie_common::{BranchNodeCompact, StoredNibblesSubKey};
 use serde::{Deserialize, Serialize};
 
@@ -36,16 +36,6 @@ impl HashedAccountBeforeTx {
     }
 }
 
-impl ValueWithSubKey for HashedAccountBeforeTx {
-    /// Sort key for values that share a primary key.
-    type SubKey = B256;
-
-    /// Read the secondary key used for duplicate ordering.
-    fn get_subkey(&self) -> Self::SubKey {
-        self.hashed_address
-    }
-}
-
 impl Compress for HashedAccountBeforeTx {
     /// Buffer type used to store the compact record.
     type Compressed = Vec<u8>;
@@ -54,7 +44,6 @@ impl Compress for HashedAccountBeforeTx {
     fn compress_to_buf<B: BufMut + AsMut<[u8]>>(&self, buf: &mut B) {
         // SubKey: raw 32 bytes (uncompressed so MDBX can seek by it)
         buf.put_slice(self.hashed_address.as_slice());
-        // Value: compress the account if present, otherwise write nothing
         if let Some(account) = &self.info {
             account.compress_to_buf(buf);
         }
@@ -88,16 +77,6 @@ pub struct TrieChangeSetsEntry {
     pub node: Option<BranchNodeCompact>,
 }
 
-impl ValueWithSubKey for TrieChangeSetsEntry {
-    /// Sort key for values that share a primary key.
-    type SubKey = StoredNibblesSubKey;
-
-    /// Read the secondary key used for duplicate ordering.
-    fn get_subkey(&self) -> Self::SubKey {
-        self.nibbles.clone()
-    }
-}
-
 impl Compress for TrieChangeSetsEntry {
     /// Buffer type used to store the compact record.
     type Compressed = Vec<u8>;
@@ -114,11 +93,8 @@ impl Compress for TrieChangeSetsEntry {
 impl Decompress for TrieChangeSetsEntry {
     /// Decode the stored representation into a typed record.
     fn decompress(value: &[u8]) -> Result<Self, DecompressError> {
-        if value.is_empty() {
-            return Ok(Self {
-                nibbles: StoredNibblesSubKey::from(reth_trie_common::Nibbles::default()),
-                node: None,
-            });
+        if value.len() < 65 {
+            return Err(DecompressError::new(DatabaseError::Decode));
         }
 
         let (nibbles, rest) = StoredNibblesSubKey::from_compact(value, 65);
@@ -134,7 +110,6 @@ impl Decompress for TrieChangeSetsEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reth_db::table::{Compress, Decompress};
 
     #[test]
     fn test_hashed_account_before_tx_roundtrip_some() {
@@ -167,13 +142,6 @@ mod tests {
     }
 
     #[test]
-    fn test_hashed_account_before_tx_subkey() {
-        let addr = B256::repeat_byte(0xcc);
-        let entry = HashedAccountBeforeTx::new(addr, None);
-        assert_eq!(entry.get_subkey(), addr);
-    }
-
-    #[test]
     fn test_trie_changesets_entry_roundtrip_with_node() {
         let nibbles =
             StoredNibblesSubKey(reth_trie_common::Nibbles::from_nibbles_unchecked([0x0A, 0x0B]));
@@ -195,25 +163,5 @@ mod tests {
         let compressed = original.clone().compress();
         let decompressed = TrieChangeSetsEntry::decompress(&compressed).unwrap();
         assert_eq!(original, decompressed);
-    }
-
-    #[test]
-    fn test_trie_changesets_entry_roundtrip_empty() {
-        let original = TrieChangeSetsEntry {
-            nibbles: StoredNibblesSubKey(reth_trie_common::Nibbles::default()),
-            node: None,
-        };
-
-        let compressed = original.clone().compress();
-        let decompressed = TrieChangeSetsEntry::decompress(&compressed).unwrap();
-        assert_eq!(original, decompressed);
-    }
-
-    #[test]
-    fn test_trie_changesets_entry_subkey() {
-        let nibbles =
-            StoredNibblesSubKey(reth_trie_common::Nibbles::from_nibbles_unchecked([0x05, 0x06]));
-        let entry = TrieChangeSetsEntry { nibbles: nibbles.clone(), node: None };
-        assert_eq!(entry.get_subkey(), nibbles);
     }
 }

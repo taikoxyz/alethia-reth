@@ -1,7 +1,7 @@
 # Repository Guidelines
 
 ## Project Structure & Module Organization
-- Workspace root uses Cargo with `bin/` for the executable, `crates/` for libraries (`block`, `chainspec`, `cli`, `consensus`, `db`, `evm`, `node`, `payload`, `primitives`, `rpc`, `rpc-types`).
+- Workspace root uses Cargo with `bin/` for the executable, `crates/` for libraries (`block`, `chainspec`, `cli`, `consensus`, `db`, `evm`, `node`, `payload`, `primitives`, `rpc`).
 
 ## Build, Test, and Development Commands
 - `cargo check` – fast type-check of the entire workspace.

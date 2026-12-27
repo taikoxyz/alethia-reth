@@ -2,10 +2,7 @@
 
 use crate::{
     OpProofsHashedAccountCursorFactory, OpProofsProviderRO, OpProofsStorageError,
-    proof::{
-        DatabaseProof, DatabaseStateRoot, DatabaseStorageProof, DatabaseStorageRoot,
-        DatabaseTrieWitness,
-    },
+    OpProofsTrieCursorFactory, proof::DatabaseStateRoot,
 };
 use alloy_primitives::{Address, B256, BlockNumber, Bytes, StorageValue, keccak256};
 use reth_primitives_traits::{Account, Bytecode};
@@ -14,29 +11,24 @@ use reth_provider::{
     ProviderResult, StateProofProvider, StateProvider, StateRootProvider, StorageRootProvider,
 };
 use reth_trie::{
-    ExecutionWitnessMode, StateRoot, StorageRoot,
+    ExecutionWitnessMode, StateRoot,
     hashed_cursor::{HashedCursor, zero_destroyed_account_storage},
-    proof::{self, Proof},
+    proof::Proof,
+    proof_v2::MultiProofCalculator,
     witness::TrieWitness,
 };
 use reth_trie_common::{
     AccountProof, DecodedMultiProofV2, HashedPostState, HashedStorage, KeccakKeyHasher,
-    MultiProofTargetsV2, StorageMultiProof, StorageProof, TrieInputSorted,
-    bundle_state::BundleState, updates::TrieUpdates,
+    MultiProofTargetsV2, StorageMultiProof, StorageProof, bundle_state::BundleState,
+    updates::TrieUpdates,
 };
-use std::fmt::Debug;
-
-/// The reth data needed alongside the account, storage, and trie state in the proofs DB.
-///
-/// Bytecode is immutable and addressed by hash; neither lookup requires a historical state view.
-pub(crate) trait OpProofsAuxiliaryProvider: BlockHashReader + BytecodeReader {}
-
-impl<T: BlockHashReader + BytecodeReader> OpProofsAuxiliaryProvider for T {}
 
 /// State provider for external proofs storage.
 pub struct OpProofsStateProviderRef<'a, P> {
     /// Reader for bytecode and block hashes.
-    auxiliary: Box<dyn OpProofsAuxiliaryProvider + Send + 'a>,
+    ///
+    /// Bytecode is immutable and addressed by hash, so neither lookup needs a historical view.
+    auxiliary: Box<dyn StateProvider + Send + 'a>,
 
     /// Storage provider for state lookups.
     provider: P,
@@ -48,17 +40,8 @@ pub struct OpProofsStateProviderRef<'a, P> {
 impl<'a, P> OpProofsStateProviderRef<'a, P> {
     /// Creates a proofs state provider using an existing reth state provider for bytecode and
     /// block-hash reads. Account, storage, and trie reads come from the proofs storage.
-    pub fn new(
+    pub const fn new(
         auxiliary: Box<dyn StateProvider + Send + 'a>,
-        provider: P,
-        block_number: BlockNumber,
-    ) -> Self {
-        Self::with_auxiliary(Box::new(auxiliary), provider, block_number)
-    }
-
-    /// Creates a proofs state provider without requiring a full reth state provider.
-    pub(crate) const fn with_auxiliary(
-        auxiliary: Box<dyn OpProofsAuxiliaryProvider + Send + 'a>,
         provider: P,
         block_number: BlockNumber,
     ) -> Self {
@@ -70,27 +53,14 @@ impl<'a, P> OpProofsStateProviderRef<'a, P>
 where
     P: OpProofsProviderRO + Clone,
 {
-    /// Generates a V2 multiproof against this block's state with `input` layered on top.
-    pub(crate) fn overlay_multiproof_v2(
-        &self,
-        input: TrieInputSorted,
-        targets: MultiProofTargetsV2,
-    ) -> ProviderResult<DecodedMultiProofV2> {
-        Proof::overlay_multiproof_v2(self.provider.clone(), self.block_number, input, targets)
-            .map_err(ProviderError::from)
+    /// Trie node cursors at this block.
+    fn trie_cursors(&self) -> OpProofsTrieCursorFactory<P> {
+        OpProofsTrieCursorFactory::new(self.provider.clone(), self.block_number)
     }
-}
 
-impl<'a, P> Debug for OpProofsStateProviderRef<'a, P>
-where
-    P: Debug,
-{
-    /// Format the storage identity without reading additional database rows.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OpProofsStateProviderRef")
-            .field("provider", &self.provider)
-            .field("block_number", &self.block_number)
-            .finish()
+    /// Account and storage leaf cursors at this block.
+    fn hashed_cursors(&self) -> OpProofsHashedAccountCursorFactory<P> {
+        OpProofsHashedAccountCursorFactory::new(self.provider.clone(), self.block_number)
     }
 }
 
@@ -133,62 +103,35 @@ where
     ) -> ProviderResult<(B256, TrieUpdates)> {
         Ok(StateRoot::overlay_root_with_updates(self.provider.clone(), self.block_number, state)?)
     }
-
-    /// Calculate the post-state root and persistence changes using cached intermediate nodes.
-    fn state_root_from_nodes_with_updates(
-        &self,
-        input: TrieInputSorted,
-    ) -> ProviderResult<(B256, TrieUpdates)> {
-        Ok(StateRoot::overlay_root_from_nodes_with_updates(
-            self.provider.clone(),
-            self.block_number,
-            input,
-        )?)
-    }
 }
 
 impl<'a, P> StorageRootProvider for OpProofsStateProviderRef<'a, P>
 where
     P: OpProofsProviderRO + Clone,
 {
-    /// Resolve the account storage root after applying slot changes.
-    fn storage_root(&self, address: Address, storage: HashedStorage) -> ProviderResult<B256> {
-        StorageRoot::overlay_root(self.provider.clone(), self.block_number, address, storage)
-            .map_err(|err| ProviderError::Database(err.into()))
+    /// Unsupported: account proofs already carry the storage root.
+    fn storage_root(&self, _address: Address, _storage: HashedStorage) -> ProviderResult<B256> {
+        Err(ProviderError::UnsupportedProvider)
     }
 
-    /// Build a proof of the slot value or its absence at this height.
+    /// Unsupported: slots are proven through [`StateProofProvider::proof`].
     fn storage_proof(
         &self,
-        address: Address,
-        slot: B256,
-        storage: HashedStorage,
+        _address: Address,
+        _slot: B256,
+        _storage: HashedStorage,
     ) -> ProviderResult<StorageProof> {
-        proof::StorageProof::overlay_storage_proof(
-            self.provider.clone(),
-            self.block_number,
-            address,
-            slot,
-            storage,
-        )
-        .map_err(ProviderError::from)
+        Err(ProviderError::UnsupportedProvider)
     }
 
-    /// Collect the shared trie paths for the requested storage keys.
+    /// Unsupported: slots are proven through [`StateProofProvider::multiproof_v2`].
     fn storage_multiproof(
         &self,
-        address: Address,
-        slots: &[B256],
-        storage: HashedStorage,
+        _address: Address,
+        _slots: &[B256],
+        _storage: HashedStorage,
     ) -> ProviderResult<StorageMultiProof> {
-        proof::StorageProof::overlay_storage_multiproof(
-            self.provider.clone(),
-            self.block_number,
-            address,
-            slots,
-            storage,
-        )
-        .map_err(ProviderError::from)
+        Err(ProviderError::UnsupportedProvider)
     }
 }
 
@@ -198,14 +141,7 @@ where
 {
     /// Prove the account and its requested slots against this block state.
     fn proof(&self, address: Address, slots: &[B256]) -> ProviderResult<AccountProof> {
-        Proof::overlay_account_proof(
-            self.provider.clone(),
-            self.block_number,
-            TrieInputSorted::default(),
-            address,
-            slots,
-        )
-        .map_err(ProviderError::from)
+        Ok(Proof::new(self.trie_cursors(), self.hashed_cursors()).account_proof(address, slots)?)
     }
 
     /// Resolve shared account and storage paths for the supplied proof targets.
@@ -216,7 +152,13 @@ where
     ) -> ProviderResult<DecodedMultiProofV2> {
         // The proofs storage versions trie nodes together with hashed state, so masks are exact
         // at every block and `requires_masks` needs no special handling.
-        self.overlay_multiproof_v2(TrieInputSorted::default(), targets)
+        Ok(MultiProofCalculator::new(
+            self.trie_cursors(),
+            self.hashed_cursors(),
+            Default::default(),
+            Default::default(),
+        )
+        .multiproof(targets)?)
     }
 
     /// Collect node preimages needed to apply the target state.
@@ -225,14 +167,10 @@ where
         target: HashedPostState,
         _mode: ExecutionWitnessMode,
     ) -> ProviderResult<Vec<Bytes>> {
-        TrieWitness::overlay_witness(
-            self.provider.clone(),
-            self.block_number,
-            TrieInputSorted::default(),
-            target,
-        )
-        .map_err(ProviderError::from)
-        .map(|hm| hm.into_values().collect())
+        let nodes = TrieWitness::new(self.trie_cursors(), self.hashed_cursors())
+            .always_include_root_node()
+            .compute(target)?;
+        Ok(nodes.into_values().collect())
     }
 }
 
@@ -252,7 +190,7 @@ where
         // deletions have to be materialized as explicit zero-valued slots against the parent
         // state — here the proofs storage at `block_number`.
         zero_destroyed_account_storage(
-            &OpProofsHashedAccountCursorFactory::new(self.provider.clone(), self.block_number),
+            &self.hashed_cursors(),
             bundle_state.state(),
             &mut hashed_state,
         )?;
@@ -269,10 +207,8 @@ where
         let hashed_key = keccak256(address.0);
         Ok(self
             .provider
-            .account_hashed_cursor(self.block_number)
-            .map_err(Into::<ProviderError>::into)?
-            .seek(hashed_key)
-            .map_err(Into::<ProviderError>::into)?
+            .account_hashed_cursor(self.block_number)?
+            .seek(hashed_key)?
             .and_then(|(key, account)| (key == hashed_key).then_some(account)))
     }
 }
@@ -286,10 +222,8 @@ where
         let hashed_key = keccak256(storage_key);
         Ok(self
             .provider
-            .storage_hashed_cursor(keccak256(address.0), self.block_number)
-            .map_err(Into::<ProviderError>::into)?
-            .seek(hashed_key)
-            .map_err(Into::<ProviderError>::into)?
+            .storage_hashed_cursor(keccak256(address.0), self.block_number)?
+            .seek(hashed_key)?
             .and_then(|(key, storage)| (key == hashed_key).then_some(storage)))
     }
 }
@@ -305,7 +239,6 @@ impl<'a, P> BytecodeReader for OpProofsStateProviderRef<'a, P> {
 mod tests {
     use super::*;
     use crate::{
-        InMemoryProofsStorage,
         api::OpProofsStore,
         test_utils::{
             create_storage,
@@ -357,7 +290,6 @@ mod tests {
             );
             assert!(!state.storages.contains_key(&keccak256(UNTOUCHED)));
         }
-        check(&InMemoryProofsStorage::new());
         check(&*create_storage());
     }
 
@@ -376,7 +308,6 @@ mod tests {
                 Some(&hashed_storage(&[(1, 99), (2, 0)]))
             );
         }
-        check(&InMemoryProofsStorage::new());
         check(&*create_storage());
     }
 
@@ -386,8 +317,8 @@ mod tests {
     fn created_and_destroyed_account_skips_parent_scan() {
         let bundle = bundle([(DESTROYED, created_and_destroyed())]);
 
-        let store = InMemoryProofsStorage::new();
-        seed_initial_storage(&store, &[(DESTROYED, &[(1, 11)])]);
+        let store = create_storage();
+        seed_initial_storage(&*store, &[(DESTROYED, &[(1, 11)])]);
         let state = hashed_post_state(store.provider_ro().unwrap(), &bundle).unwrap();
         assert!(!state.storages.contains_key(&keccak256(DESTROYED)));
 
@@ -404,22 +335,5 @@ mod tests {
         for failure in [StorageFailure::Open, StorageFailure::Seek] {
             assert_injected_error(hashed_post_state(FailingStorageProvider::new(failure), &bundle));
         }
-    }
-
-    #[cfg(not(feature = "metrics"))]
-    #[test]
-    fn test_op_proofs_state_provider_ref_debug() {
-        let latest: Box<dyn StateProvider + Send> = Box::new(NoopProvider::default());
-        let storage: crate::OpProofsStorage<InMemoryProofsStorage> = InMemoryProofsStorage::new();
-        // Create a provider from the store (in memory storage implements OpProofsStore)
-        let provider_ro = storage.provider_ro().unwrap();
-        let block_number = 42u64;
-
-        let provider = OpProofsStateProviderRef::new(latest, provider_ro, block_number);
-
-        assert_eq!(
-            format!("{:?}", provider),
-            "OpProofsStateProviderRef { provider: InMemoryProofsProvider { inner: RwLock { data: InMemoryStorageInner { account_branches: {}, storage_branches: {}, hashed_accounts: {}, hashed_storages: {}, trie_updates: {}, post_states: {}, earliest_block: None, latest_block: None, anchor_block: None } } }, block_number: 42 }"
-        );
     }
 }

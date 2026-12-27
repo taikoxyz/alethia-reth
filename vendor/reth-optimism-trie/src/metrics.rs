@@ -2,59 +2,27 @@
 
 use crate::{
     BlockStateDiff, OpProofsStorageResult, OpProofsStore,
-    api::{
-        InitialStateAnchor, OpProofsInitProvider, OpProofsProviderRO, OpProofsProviderRw,
-        ProofWindowRange, WriteCounts,
-    },
-    cursor,
+    api::{OpProofsProviderRO, OpProofsProviderRw, ProofWindowRange, WriteCounts},
 };
 use alloy_eips::{BlockNumHash, NumHash, eip1898::BlockWithParent};
-use alloy_primitives::{B256, U256, map::HashMap};
+use alloy_primitives::{B256, map::HashMap};
 use metrics::{Gauge, Histogram};
 use reth_db::DatabaseError;
 use reth_metrics::Metrics;
-use reth_primitives_traits::Account;
 use reth_trie::{
     hashed_cursor::{HashedCursor, HashedStorageCursor},
     trie_cursor::{TrieCursor, TrieStorageCursor},
 };
 use reth_trie_common::{BranchNodeCompact, Nibbles};
-use std::{
-    fmt::Debug,
-    future::Future,
-    ops::RangeInclusive,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{fmt::Debug, sync::Arc, time::Instant};
 use strum::{EnumCount, EnumIter, IntoEnumIterator};
 
 /// Alias for [`OpProofsStoreWithMetrics`].
 pub type OpProofsStorage<S> = OpProofsStoreWithMetrics<S>;
 
-/// Alias for [`TrieCursor`](cursor::OpProofsTrieCursor) with metrics layer.
-pub type OpProofsTrieCursor<C> = cursor::OpProofsTrieCursor<OpProofsTrieCursorWithMetrics<C>>;
-
-/// Alias for [`OpProofsHashedAccountCursor`](cursor::OpProofsHashedAccountCursor) with metrics
-/// layer.
-pub type OpProofsHashedAccountCursor<C> =
-    cursor::OpProofsHashedAccountCursor<OpProofsHashedCursorWithMetrics<C>>;
-
-/// Alias for [`OpProofsHashedStorageCursor`](cursor::OpProofsHashedStorageCursor) with metrics
-/// layer.
-pub type OpProofsHashedStorageCursor<C> =
-    cursor::OpProofsHashedStorageCursor<OpProofsHashedCursorWithMetrics<C>>;
-
 /// Types of storage operations that can be tracked.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, EnumCount, EnumIter)]
 pub enum StorageOperation {
-    /// Store account trie branch
-    StoreAccountBranch,
-    /// Store storage trie branch
-    StoreStorageBranch,
-    /// Store hashed account
-    StoreHashedAccount,
-    /// Store hashed storage
-    StoreHashedStorage,
     /// Trie cursor seek exact operation
     TrieCursorSeekExact,
     /// Trie cursor seek
@@ -73,10 +41,6 @@ impl StorageOperation {
     /// Returns the operation as a string for metrics labels.
     pub const fn as_str(&self) -> &'static str {
         match self {
-            Self::StoreAccountBranch => "store_account_branch",
-            Self::StoreStorageBranch => "store_storage_branch",
-            Self::StoreHashedAccount => "store_hashed_account",
-            Self::StoreHashedStorage => "store_hashed_storage",
             Self::TrieCursorSeekExact => "trie_cursor_seek_exact",
             Self::TrieCursorSeek => "trie_cursor_seek",
             Self::TrieCursorNext => "trie_cursor_next",
@@ -132,41 +96,6 @@ impl StorageMetrics {
     pub fn record_operation<R>(&self, operation: StorageOperation, f: impl FnOnce() -> R) -> R {
         if let Some(metrics) = self.operations.get(&operation) { metrics.record(f) } else { f() }
     }
-
-    /// Record a storage operation with timing (async version).
-    pub async fn record_operation_async<F, R>(&self, operation: StorageOperation, f: F) -> R
-    where
-        F: Future<Output = R>,
-    {
-        let start = Instant::now();
-        let result = f.await;
-        let duration = start.elapsed();
-
-        if let Some(metrics) = self.operations.get(&operation) {
-            metrics.record_duration(duration);
-        }
-
-        result
-    }
-
-    /// Record a pre-measured duration for an operation.
-    pub fn record_duration(&self, operation: StorageOperation, duration: Duration) {
-        if let Some(metrics) = self.operations.get(&operation) {
-            metrics.record_duration(duration);
-        }
-    }
-
-    /// Record multiple items with the same duration.
-    pub fn record_duration_per_item(
-        &self,
-        operation: StorageOperation,
-        duration: Duration,
-        count: usize,
-    ) {
-        if let Some(metrics) = self.operations.get(&operation) {
-            metrics.record_duration_per_item(duration, count);
-        }
-    }
 }
 
 impl Default for StorageMetrics {
@@ -191,20 +120,6 @@ impl OperationMetrics {
         let result = f();
         self.duration_seconds.record(start.elapsed());
         result
-    }
-
-    /// Record a pre-measured duration.
-    fn record_duration(&self, duration: Duration) {
-        self.duration_seconds.record(duration);
-    }
-
-    /// Sample the amortized cost only when the operation processed items.
-    fn record_duration_per_item(&self, duration: Duration, count_usize: usize) {
-        if count_usize > 0 &&
-            let Some(count) = u32::try_from(count_usize).ok()
-        {
-            self.duration_seconds.record_many(duration / count, count as usize);
-        }
     }
 }
 
@@ -344,11 +259,6 @@ impl<S> OpProofsStoreWithMetrics<S> {
     pub const fn inner(&self) -> &S {
         &self.storage
     }
-
-    /// Get the metrics.
-    pub const fn metrics(&self) -> &Arc<StorageMetrics> {
-        &self.metrics
-    }
 }
 
 impl<S> OpProofsStore for OpProofsStoreWithMetrics<S>
@@ -357,76 +267,55 @@ where
 {
     /// Read transaction that fixes the view for a sequence of queries.
     type ProviderRO<'a>
-        = OpProofsProviderROWithMetrics<S::ProviderRO<'a>>
+        = OpProofsProviderWithMetrics<S::ProviderRO<'a>>
     where
         Self: 'a;
 
     /// Write transaction that groups changes to state and history.
     type ProviderRw<'a>
-        = OpProofsProviderRwWithMetrics<S::ProviderRw<'a>>
+        = OpProofsProviderWithMetrics<S::ProviderRw<'a>>
     where
         Self: 'a;
 
     /// Writer used to seed the first retained state.
     type Initializer<'a>
-        = OpProofsInitProviderWithMetrics<S::Initializer<'a>>
+        = S::Initializer<'a>
     where
         Self: 'a;
 
     /// Open a consistent view of the proof window.
     fn provider_ro<'a>(&'a self) -> OpProofsStorageResult<Self::ProviderRO<'a>> {
-        Ok(OpProofsProviderROWithMetrics::new(self.storage.provider_ro()?, self.metrics.clone()))
+        Ok(OpProofsProviderWithMetrics::new(self.storage.provider_ro()?, self.metrics.clone()))
     }
 
     /// Open a writer for an atomic update to the proof window.
     fn provider_rw<'a>(&'a self) -> OpProofsStorageResult<Self::ProviderRw<'a>> {
-        Ok(OpProofsProviderRwWithMetrics::new(self.storage.provider_rw()?, self.metrics.clone()))
+        Ok(OpProofsProviderWithMetrics::new(self.storage.provider_rw()?, self.metrics.clone()))
     }
 
-    /// Prefetch rows likely to be touched by the next write.
-    fn warm_for_write(
-        &self,
-        diff: &BlockStateDiff,
-        threads: usize,
-    ) -> OpProofsStorageResult<usize> {
-        self.storage.warm_for_write(diff, threads)
-    }
-
-    /// Prefetch changeset rows for the planned prune range.
-    fn warm_for_prune(
-        &self,
-        blocks: RangeInclusive<u64>,
-        threads: usize,
-    ) -> OpProofsStorageResult<usize> {
-        self.storage.warm_for_prune(blocks, threads)
-    }
-
-    /// Open a provider for the resumable initial state copy.
+    /// Open a provider for the initial state copy.
     fn initialization_provider<'a>(&'a self) -> OpProofsStorageResult<Self::Initializer<'a>> {
-        Ok(OpProofsInitProviderWithMetrics::new(
-            self.storage.initialization_provider()?,
-            self.metrics.clone(),
-        ))
+        self.storage.initialization_provider()
     }
 }
 
-/// Wrapper for [`OpProofsProviderRO`] that records metrics.
+/// Wrapper for [`OpProofsProviderRO`] and [`OpProofsProviderRw`] that records metrics.
 #[derive(Debug, Clone)]
-pub struct OpProofsProviderROWithMetrics<P> {
+pub struct OpProofsProviderWithMetrics<P> {
     /// Underlying transaction receiving the measured calls.
     provider: P,
     /// Counters and histograms shared with the parent store.
     metrics: Arc<StorageMetrics>,
 }
 
-impl<P> OpProofsProviderROWithMetrics<P> {
+impl<P> OpProofsProviderWithMetrics<P> {
     /// Record operations on this handle in the shared store metrics.
     pub const fn new(provider: P, metrics: Arc<StorageMetrics>) -> Self {
         Self { provider, metrics }
     }
 }
 
-impl<P: OpProofsProviderRO> OpProofsProviderRO for OpProofsProviderROWithMetrics<P> {
+impl<P: OpProofsProviderRO> OpProofsProviderRO for OpProofsProviderWithMetrics<P> {
     /// Ordered view of storage trie nodes at a retained block.
     type StorageTrieCursor<'tx>
         = OpProofsTrieCursorWithMetrics<P::StorageTrieCursor<'tx>>
@@ -514,127 +403,9 @@ impl<P: OpProofsProviderRO> OpProofsProviderRO for OpProofsProviderROWithMetrics
         let cursor = self.provider.account_hashed_cursor(max_block_number)?;
         Ok(OpProofsHashedCursorWithMetrics::new(cursor, self.metrics.clone()))
     }
-
-    #[inline]
-    /// Reconstruct the state and trie changes for one retained block.
-    fn fetch_trie_updates(&self, block_number: u64) -> OpProofsStorageResult<BlockStateDiff> {
-        self.provider.fetch_trie_updates(block_number)
-    }
 }
 
-/// Wrapper for [`OpProofsProviderRw`] that records metrics.
-#[derive(Debug, Clone)]
-pub struct OpProofsProviderRwWithMetrics<P> {
-    /// Underlying transaction receiving the measured calls.
-    provider: P,
-    /// Counters and histograms shared with the parent store.
-    metrics: Arc<StorageMetrics>,
-}
-
-impl<P> OpProofsProviderRwWithMetrics<P> {
-    /// Record operations on this handle in the shared store metrics.
-    pub const fn new(provider: P, metrics: Arc<StorageMetrics>) -> Self {
-        Self { provider, metrics }
-    }
-}
-
-impl<P: OpProofsProviderRw> OpProofsProviderRO for OpProofsProviderRwWithMetrics<P> {
-    /// Ordered view of storage trie nodes at a retained block.
-    type StorageTrieCursor<'tx>
-        = OpProofsTrieCursorWithMetrics<P::StorageTrieCursor<'tx>>
-    where
-        Self: 'tx;
-    /// Ordered view of account trie nodes at a retained block.
-    type AccountTrieCursor<'tx>
-        = OpProofsTrieCursorWithMetrics<P::AccountTrieCursor<'tx>>
-    where
-        Self: 'tx;
-    /// Ordered view of hashed storage leaves at a retained block.
-    type StorageCursor<'tx>
-        = OpProofsHashedCursorWithMetrics<P::StorageCursor<'tx>>
-    where
-        Self: 'tx;
-    /// Ordered view of hashed account leaves at a retained block.
-    type AccountHashedCursor<'tx>
-        = OpProofsHashedCursorWithMetrics<P::AccountHashedCursor<'tx>>
-    where
-        Self: 'tx;
-
-    #[inline]
-    /// Return the oldest block for which proofs remain available.
-    fn get_earliest_block(&self) -> OpProofsStorageResult<NumHash> {
-        let result = self.provider.get_earliest_block()?;
-        self.metrics.proof_window.earliest.set(result.number as f64);
-        Ok(result)
-    }
-
-    #[inline]
-    /// Return the tip whose updates are visible to this provider.
-    fn get_latest_block(&self) -> OpProofsStorageResult<NumHash> {
-        let result = self.provider.get_latest_block()?;
-        self.metrics.proof_window.latest.set(result.number as f64);
-        Ok(result)
-    }
-
-    #[inline]
-    /// Read both inclusive block boundaries from the same view.
-    fn get_proof_window(&self) -> OpProofsStorageResult<ProofWindowRange> {
-        let result = self.provider.get_proof_window()?;
-        self.metrics.proof_window.earliest.set(result.earliest.number as f64);
-        self.metrics.proof_window.latest.set(result.latest.number as f64);
-        Ok(result)
-    }
-
-    #[inline]
-    /// Open a walk over storage trie nodes at the requested block.
-    fn storage_trie_cursor<'tx>(
-        &self,
-        hashed_address: B256,
-        max_block_number: u64,
-    ) -> OpProofsStorageResult<Self::StorageTrieCursor<'tx>> {
-        let cursor = self.provider.storage_trie_cursor(hashed_address, max_block_number)?;
-        Ok(OpProofsTrieCursorWithMetrics::new(cursor, self.metrics.clone()))
-    }
-
-    #[inline]
-    /// Open a walk over account trie nodes at the requested block.
-    fn account_trie_cursor<'tx>(
-        &self,
-        max_block_number: u64,
-    ) -> OpProofsStorageResult<Self::AccountTrieCursor<'tx>> {
-        let cursor = self.provider.account_trie_cursor(max_block_number)?;
-        Ok(OpProofsTrieCursorWithMetrics::new(cursor, self.metrics.clone()))
-    }
-
-    #[inline]
-    /// Open a walk over hashed storage leaves at the requested block.
-    fn storage_hashed_cursor<'tx>(
-        &self,
-        hashed_address: B256,
-        max_block_number: u64,
-    ) -> OpProofsStorageResult<Self::StorageCursor<'tx>> {
-        let cursor = self.provider.storage_hashed_cursor(hashed_address, max_block_number)?;
-        Ok(OpProofsHashedCursorWithMetrics::new(cursor, self.metrics.clone()))
-    }
-
-    #[inline]
-    /// Open a walk over hashed account leaves at the requested block.
-    fn account_hashed_cursor<'tx>(
-        &self,
-        max_block_number: u64,
-    ) -> OpProofsStorageResult<Self::AccountHashedCursor<'tx>> {
-        let cursor = self.provider.account_hashed_cursor(max_block_number)?;
-        Ok(OpProofsHashedCursorWithMetrics::new(cursor, self.metrics.clone()))
-    }
-
-    #[inline]
-    /// Reconstruct the state and trie changes for one retained block.
-    fn fetch_trie_updates(&self, block_number: u64) -> OpProofsStorageResult<BlockStateDiff> {
-        self.provider.fetch_trie_updates(block_number)
-    }
-}
-
-impl<P: OpProofsProviderRw> OpProofsProviderRw for OpProofsProviderRwWithMetrics<P> {
+impl<P: OpProofsProviderRw> OpProofsProviderRw for OpProofsProviderWithMetrics<P> {
     #[inline]
     /// Append a child of the retained tip and index its changes.
     fn store_trie_updates(
@@ -648,26 +419,13 @@ impl<P: OpProofsProviderRw> OpProofsProviderRw for OpProofsProviderRwWithMetrics
     }
 
     #[inline]
-    /// Append a contiguous sequence of blocks and index all changes.
-    fn store_trie_updates_batch(
-        &self,
-        updates: Vec<(BlockWithParent, BlockStateDiff)>,
-    ) -> OpProofsStorageResult<WriteCounts> {
-        let result = self.provider.store_trie_updates_batch(updates.clone())?;
-        if let Some((latest_block_ref, _)) = updates.last() {
-            self.metrics.proof_window.latest.set(latest_block_ref.block.number as f64);
-        }
-        Ok(result)
-    }
-
-    #[inline]
     /// Drop changes outside the retained proof window.
     fn prune_earliest_state(
         &self,
-        new_earliest_block_ref: BlockWithParent,
+        new_earliest_block: BlockNumHash,
     ) -> OpProofsStorageResult<WriteCounts> {
-        self.metrics.proof_window.earliest.set(new_earliest_block_ref.block.number as f64);
-        self.provider.prune_earliest_state(new_earliest_block_ref)
+        self.metrics.proof_window.earliest.set(new_earliest_block.number as f64);
+        self.provider.prune_earliest_state(new_earliest_block)
     }
 
     #[inline]
@@ -684,144 +442,6 @@ impl<P: OpProofsProviderRw> OpProofsProviderRw for OpProofsProviderRwWithMetrics
         blocks_to_add: Vec<(BlockWithParent, BlockStateDiff)>,
     ) -> OpProofsStorageResult<()> {
         self.provider.replace_updates(latest_common_block, blocks_to_add)
-    }
-
-    #[inline]
-    /// Finish the current transaction and report persistence failures.
-    fn commit(self) -> OpProofsStorageResult<()> {
-        self.provider.commit()
-    }
-}
-
-/// Wrapper for [`OpProofsInitProvider`] that records metrics.
-#[derive(Debug)]
-pub struct OpProofsInitProviderWithMetrics<P> {
-    /// Underlying transaction receiving the measured calls.
-    provider: P,
-    /// Counters and histograms shared with the parent store.
-    metrics: Arc<StorageMetrics>,
-}
-
-impl<P> OpProofsInitProviderWithMetrics<P> {
-    /// Record operations on this handle in the shared store metrics.
-    pub const fn new(provider: P, metrics: Arc<StorageMetrics>) -> Self {
-        Self { provider, metrics }
-    }
-}
-
-impl<P: OpProofsInitProvider> OpProofsInitProvider for OpProofsInitProviderWithMetrics<P> {
-    #[inline]
-    /// Load the checkpoint for a partially copied initial state.
-    fn initial_state_anchor(&self) -> OpProofsStorageResult<InitialStateAnchor> {
-        self.provider.initial_state_anchor()
-    }
-
-    #[inline]
-    /// Bind the initial copy to a canonical block identity.
-    fn set_initial_state_anchor(&self, anchor: BlockNumHash) -> OpProofsStorageResult<()> {
-        self.provider.set_initial_state_anchor(anchor)
-    }
-
-    #[inline]
-    /// Copy ordered account branches into the initial trie.
-    fn store_account_branches(
-        &self,
-        account_nodes: Vec<(Nibbles, Option<BranchNodeCompact>)>,
-    ) -> OpProofsStorageResult<()> {
-        let count = account_nodes.len();
-        let start = Instant::now();
-        let result = self.provider.store_account_branches(account_nodes);
-        let duration = start.elapsed();
-
-        // Record per-item duration
-        if count > 0 {
-            self.metrics.record_duration_per_item(
-                StorageOperation::StoreAccountBranch,
-                duration,
-                count,
-            );
-        }
-
-        result
-    }
-
-    #[inline]
-    /// Copy ordered storage branches for one account.
-    fn store_storage_branches(
-        &self,
-        hashed_address: B256,
-        storage_nodes: Vec<(Nibbles, Option<BranchNodeCompact>)>,
-    ) -> OpProofsStorageResult<()> {
-        let count = storage_nodes.len();
-        let start = Instant::now();
-        let result = self.provider.store_storage_branches(hashed_address, storage_nodes);
-        let duration = start.elapsed();
-
-        // Record per-item duration
-        if count > 0 {
-            self.metrics.record_duration_per_item(
-                StorageOperation::StoreStorageBranch,
-                duration,
-                count,
-            );
-        }
-
-        result
-    }
-
-    #[inline]
-    /// Seed account leaves ordered by hashed address.
-    fn store_hashed_accounts(
-        &self,
-        accounts: Vec<(B256, Option<Account>)>,
-    ) -> OpProofsStorageResult<()> {
-        let count = accounts.len();
-        let start = Instant::now();
-        let result = self.provider.store_hashed_accounts(accounts);
-        let duration = start.elapsed();
-
-        // Record per-item duration
-        if count > 0 {
-            self.metrics.record_duration_per_item(
-                StorageOperation::StoreHashedAccount,
-                duration,
-                count,
-            );
-        }
-
-        result
-    }
-
-    #[inline]
-    /// Seed an account’s storage leaves ordered by hashed slot.
-    fn store_hashed_storages(
-        &self,
-        hashed_address: B256,
-        storages: Vec<(B256, U256)>,
-    ) -> OpProofsStorageResult<()> {
-        let count = storages.len();
-        let start = Instant::now();
-        let result = self.provider.store_hashed_storages(hashed_address, storages);
-        let duration = start.elapsed();
-
-        // Record per-item duration
-        if count > 0 {
-            self.metrics.record_duration_per_item(
-                StorageOperation::StoreHashedStorage,
-                duration,
-                count,
-            );
-        }
-
-        result
-    }
-
-    #[inline]
-    /// Publish the completed initial state as the first proof window.
-    fn commit_initial_state(&self) -> OpProofsStorageResult<BlockNumHash> {
-        let block = self.provider.commit_initial_state()?;
-        self.metrics.proof_window.earliest.set(block.number as f64);
-        Ok(block)
     }
 
     #[inline]

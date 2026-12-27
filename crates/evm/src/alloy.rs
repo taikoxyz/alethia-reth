@@ -36,16 +36,17 @@ impl TaikoEvm<'_> {
             let golden_touch = Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS);
             let nonce = self.read_account_info(&golden_touch)?.map_or(0, |account| account.nonce);
             self.read_account_info(&treasury)?;
-            self.ext_mut().context =
-                Some(TaikoEvmExtraExecutionCtx { base_fee_share_pctg, anchor_nonce: Some(nonce) });
+            self.ext_mut().context = Some(TaikoEvmExtraExecutionCtx {
+                base_fee_share_pctg: Some(base_fee_share_pctg),
+                anchor_nonce: Some(nonce),
+            });
         }
         Ok(())
     }
 
-    /// Starts each RPC transaction with zero in-flight zk gas by default. The block executor
-    /// disables this reset to preserve the intrinsic charge it applies before execution.
-    pub fn set_per_transact_zk_gas_reset_enabled(&mut self, enabled: bool) {
-        self.ext_mut().reset_zk_gas_per_transact = enabled;
+    /// Hands the anchor context and the zk gas of each transaction to the block executor.
+    pub fn disable_standalone_mode(&mut self) {
+        self.ext_mut().standalone = false;
     }
 
     /// Clears unfinished transaction charges without changing finalized block gas.
@@ -264,6 +265,28 @@ mod tests {
                 .transact(&golden_touch_tx(treasury, 7))
                 .expect_err("Etna has no anchor exemption");
             assert!(matches!(err, HandlerError::InsufficientFunds { .. }));
+        }
+    }
+
+    #[test]
+    fn raw_replay_exempts_only_the_first_anchor_and_shares_no_base_fee() {
+        let chain_id = 167_000;
+        let treasury = get_treasury_address(chain_id);
+        let alice = Address::with_last_byte(0xA1);
+        for spec in [TaikoSpecId::PACAYA, TaikoSpecId::SHASTA, TaikoSpecId::UNZEN] {
+            let mut db = replay_db(7, treasury);
+            fund(&mut db, alice);
+            let mut evm = TaikoEvmFactory.create_evm(db, fork_env(chain_id, spec));
+            assert!(
+                evm.transact(&golden_touch_tx(treasury, 7)).unwrap().commit().is_success(),
+                "{spec:?}"
+            );
+            let err = evm.transact(&golden_touch_tx(treasury, 8)).unwrap_err();
+            assert!(matches!(err, HandlerError::InsufficientFunds { .. }), "{spec:?}");
+            // The base fee share is in the block's extra data, which a raw replay does not have.
+            assert!(evm.transact(&user_tx(alice, 21_000)).unwrap().commit().is_success());
+            let treasury = evm.read_account_info(&treasury).unwrap();
+            assert!(treasury.is_none_or(|account| account.balance.is_zero()), "{spec:?}");
         }
     }
 
@@ -514,7 +537,7 @@ mod tests {
                 env.block.beneficiary = beneficiary;
                 let mut evm = create_evm(db, env, inspected);
                 evm.set_anchor_context(25).unwrap();
-                evm.set_per_transact_zk_gas_reset_enabled(false);
+                evm.disable_standalone_mode();
                 evm.meter_mut().unwrap().charge_tx_intrinsic().unwrap();
                 let result = evm.transact(&tx).unwrap().commit();
                 let meter = evm.meter_mut().unwrap();

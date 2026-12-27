@@ -166,7 +166,7 @@ impl<'a> TaikoBlockExecutor<'a> {
         ctx: TaikoBlockExecutionCtx,
         spec: Arc<TaikoChainSpec>,
     ) -> Self {
-        evm.set_per_transact_zk_gas_reset_enabled(false);
+        evm.disable_standalone_mode();
         let state = evm.version().feature(EvmFeatures::EIP8037).then_some(0);
         Self {
             evm,

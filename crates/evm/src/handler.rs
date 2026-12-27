@@ -10,7 +10,11 @@ use evm2::{
     registry::{HandlerResult, TxRegistry, TxRequest, handler},
 };
 
-use crate::{alloy::TAIKO_GOLDEN_TOUCH_ADDRESS, evm::TaikoEvmTypes, spec::TaikoSpecId};
+use crate::{
+    alloy::TAIKO_GOLDEN_TOUCH_ADDRESS,
+    evm::{TaikoEvmExtraExecutionCtx, TaikoEvmTypes},
+    spec::TaikoSpecId,
+};
 pub use alethia_reth_primitives::addresses::get_treasury_address;
 
 /// Native host used by the typed transaction handlers.
@@ -69,17 +73,28 @@ fn is_anchor(host: &Host<'_>, caller: Address, tx: &TxEnvelope) -> bool {
     })
 }
 
-/// Runs Ethereum transaction preparation with Taiko's anchor fee exemption.
+/// Runs Ethereum transaction preparation with Taiko's anchor fee exemption. The first anchor-shaped
+/// transaction of a standalone replay fixes the anchor nonce, as block start does.
 fn prepare<Tx>(
     req: &mut TxRequest<'_, '_, TaikoEvmTypes, Tx>,
     prepare_eth: impl FnOnce(&mut TxRequest<'_, '_, TaikoEvmTypes, Tx>) -> HandlerResult<PreparedTx>,
 ) -> HandlerResult<PreparedTx> {
     let caller = req.tx.signer();
     let host = &mut *req.host;
-    if host.ext().reset_zk_gas_per_transact &&
-        let Some(meter) = host.ext_mut().meter.as_mut()
-    {
-        meter.reset_transaction();
+    if host.ext().standalone {
+        if let Some(meter) = host.ext_mut().meter.as_mut() {
+            meter.reset_transaction();
+        }
+        if host.ext().context.is_none() &&
+            caller == Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS) &&
+            req.envelope.to() == Some(get_treasury_address(host.version().chain_id))
+        {
+            let nonce = host.read_account_info(&caller)?.map_or(0, |account| account.nonce);
+            host.ext_mut().context = Some(TaikoEvmExtraExecutionCtx {
+                base_fee_share_pctg: None,
+                anchor_nonce: Some(nonce),
+            });
+        }
     }
     if !is_anchor(host, caller, req.envelope) {
         return prepare_eth(req);
@@ -138,11 +153,11 @@ impl TxHandlerHooks<TaikoEvmTypes> for TaikoEvmHandler {
 
         let result = ethereum::default_settle_gas(host, gas)?;
         if host.feature(EvmFeatures::FEE_CHARGE) &&
-            let Some(context) = &host.ext().context
+            let Some(share_pctg) =
+                host.ext().context.as_ref().and_then(|context| context.base_fee_share_pctg)
         {
             let fee = host.block().basefee * U256::from(result.tx_gas_used());
-            let share =
-                fee.saturating_mul(U256::from(context.base_fee_share_pctg)) / U256::from(100);
+            let share = fee.saturating_mul(U256::from(share_pctg)) / U256::from(100);
             let remainder = fee.saturating_sub(share);
             tracing::debug!(target: "taiko_evm", block = %host.block().number, coinbase = %share, treasury = %remainder, "Sharing base fee");
             let beneficiary = host.block().beneficiary;

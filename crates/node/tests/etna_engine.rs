@@ -489,6 +489,7 @@ fn first_staking_block_attributes() -> TaikoPayloadAttributes {
 #[test]
 fn unzen_traces_preserve_anchor_exemption_and_fee_sharing() -> eyre::Result<()> {
     use alethia_reth_primitives::addresses::{TAIKO_GOLDEN_TOUCH_ADDRESS, get_treasury_address};
+    use alloy_eips::Encodable2718;
     use alloy_primitives::{Address, Bytes, U256};
     use serde_json::{Value, json};
 
@@ -531,6 +532,11 @@ fn unzen_traces_preserve_anchor_exemption_and_fee_sharing() -> eyre::Result<()> 
                 http.request("debug_traceTransaction", (tx.tx_hash(), &opts)).await?;
             assert_eq!(single, trace["result"]);
         }
+        // Replaying the raw anchor on its parent state exempts it too.
+        let raw = Bytes::from(built.block.body().transactions[0].encoded_2718());
+        let replay: Value =
+            http.request("trace_rawTransaction", (raw, ["trace"], "earliest")).await?;
+        assert!(replay["trace"][0]["error"].is_null(), "{replay}");
         Ok(())
     })
 }

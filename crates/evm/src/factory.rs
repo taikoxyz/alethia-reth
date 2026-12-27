@@ -88,7 +88,7 @@ impl TaikoEvmFactory {
         }
         *evm.ext_mut() = TaikoExecutionState {
             context: spec.is_enabled_in(TaikoSpecId::ETNA).then(|| TaikoEvmExtraExecutionCtx {
-                base_fee_share_pctg: u64::from(ETNA_BASEFEE_SHARING_PCTG),
+                base_fee_share_pctg: Some(u64::from(ETNA_BASEFEE_SHARING_PCTG)),
                 anchor_nonce: None,
             }),
             meter,

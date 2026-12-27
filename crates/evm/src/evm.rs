@@ -34,25 +34,21 @@ impl EvmTypesHost for TaikoEvmTypes {
 
 /// Taiko state shared by transaction handlers and inspectors for one block.
 pub struct TaikoExecutionState {
-    /// Set by the block executor before Etna, or by the factory for Etna.
+    /// Set by the block executor or a standalone anchor before Etna, or by the factory for Etna.
     pub(crate) context: Option<TaikoEvmExtraExecutionCtx>,
     /// Only Unzen uses a proving budget. The meter survives inspector replacement.
     pub meter: Option<ZkGasMeter<'static>>,
-    /// Raw RPC transactions start fresh. The block executor manages its own intrinsic charge.
-    pub(crate) reset_zk_gas_per_transact: bool,
+    /// True until a block executor takes over. A standalone transaction, as raw RPC replay runs
+    /// it, starts with a fresh meter and can read the anchor nonce from state.
+    pub(crate) standalone: bool,
     /// One-shot request to execute an internal message without transaction-level side effects.
     pub(crate) unmetered_system_call: bool,
 }
 
 impl Default for TaikoExecutionState {
-    /// Starts in RPC mode until the block executor takes ownership of the meter.
+    /// Starts standalone, without a context or a meter.
     fn default() -> Self {
-        Self {
-            context: None,
-            meter: None,
-            reset_zk_gas_per_transact: true,
-            unmetered_system_call: false,
-        }
+        Self { context: None, meter: None, standalone: true, unmetered_system_call: false }
     }
 }
 
@@ -87,8 +83,9 @@ impl DerefMut for TaikoEvm<'_> {
 /// Block-wide inputs for base fee sharing and the pre-Etna anchor fee exemption.
 #[derive(Debug, Clone)]
 pub struct TaikoEvmExtraExecutionCtx {
-    /// Percentage of the base fee paid to the coinbase. The treasury receives the rest.
-    pub base_fee_share_pctg: u64,
+    /// Percentage of the base fee paid to the coinbase. The treasury receives the rest. `None` in
+    /// a standalone replay, which has no block extra data and shares nothing.
+    pub base_fee_share_pctg: Option<u64>,
     /// Golden Touch nonce of the block's anchor transaction, or `None` in anchorless blocks.
     pub anchor_nonce: Option<u64>,
 }

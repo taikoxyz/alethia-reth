@@ -1,6 +1,7 @@
 //! Prover helpers for executing derived candidate blocks.
 
 use alethia_reth_chainspec::spec::TaikoChainSpec;
+use alethia_reth_evm::{factory::TaikoEvmFactory, spec::TaikoSpecId};
 use alloy_consensus::transaction::Recovered;
 use alloy_eips::eip7928::bal::Bal;
 use alloy_primitives::B256;
@@ -78,8 +79,8 @@ where
     let attributes = attributes_from_derived_block(derived_block)?;
     let evm_env =
         evm_config.next_evm_env(parent_header, &attributes).map_err(BlockExecutionError::other)?;
-    let is_etna = evm_env.spec == alethia_reth_evm::spec::TaikoSpecId::ETNA;
-    let evm = evm_config.evm_factory().create_evm(evm2::evm::Db::new(db), evm_env);
+    let is_etna = evm_env.spec == TaikoSpecId::ETNA;
+    let evm = TaikoEvmFactory.create_evm(evm2::evm::Db::new(db), evm_env);
     let execution_ctx = evm_config
         .context_for_next_block(parent_header, attributes)
         .map_err(BlockExecutionError::other)?;
@@ -207,7 +208,7 @@ mod tests {
     }
 
     #[test]
-    fn unzen_state_hook_matches_derived_block_filtering() {
+    fn unzen_filtered_block_replays_strictly() {
         use reth_evm::Executor;
 
         let config = TaikoEvmConfig::new(Arc::new(unzen_chain_spec()));
@@ -249,32 +250,23 @@ mod tests {
             assert_eq!(outcome.committed_transactions, [tx(0), tx(1)]);
             assert!(config.executor(db()).execute_one(&block).is_err());
 
-            let (sender, updates) = std::sync::mpsc::channel();
+            let (result, state) = (outcome.execution_result.clone(), outcome.hashed_state.clone());
+            let filtered = assemble_filtered_block(&config, &parent, &block, outcome, B256::ZERO)
+                .expect("filtered block should assemble");
+            assert_eq!(filtered.body().transactions().count(), 2);
             let mut executor = config.executor(db());
-            let result = executor
-                .execute_one_with_state_hook(&block, move |update| sender.send(update).unwrap())
-                .unwrap();
-            assert_eq!(result, outcome.execution_result);
+            assert_eq!(executor.execute_one(&filtered).unwrap(), result);
             assert_eq!(
                 HashedPostState::from_bundle_state::<KeccakKeyHasher>(
                     executor.into_state().state()
                 ),
-                outcome.hashed_state
+                state
             );
-            let nonces: Vec<_> = updates
-                .into_iter()
-                .filter_map(|update| Some(update.account(&TEST_CALLER)?.current.as_ref()?.nonce))
-                .collect();
-            assert_eq!(nonces, [1, 2]);
-            let filtered = assemble_filtered_block(&config, &parent, &block, outcome, B256::ZERO)
-                .expect("filtered block should assemble");
-            assert_eq!(filtered.body().transactions().count(), 2);
         }
 
         // The mandatory anchor cannot be silently replaced by the next transaction.
         let block = unzen_block(vec![blob_transaction(chain_id, 0), tx(0), tx(1)]);
         assert!(execute_derived_block(&config, &parent, &block, db()).is_err());
-        assert!(config.executor(db()).execute_one_with_state_hook(&block, |_| {}).is_err());
     }
 
     #[test]
@@ -308,20 +300,15 @@ mod tests {
                 txs.iter().map(|t| t.signer()).collect(),
             )
         };
-        // A committed Etna block must not filter or truncate, on either execution path. The zero
-        // address is funded so only the signer check rejects that case.
+        // A committed Etna block must not filter or truncate. The zero address is funded so only
+        // the signer check rejects that case.
         let accounts = [(TEST_CALLER, 0), (Address::ZERO, 0)];
         let assert_fails = |block: &RecoveredBlock<Block>, name: &str, expected: &str| {
-            let via_executor = config.executor(db_with_contracts(&accounts)).execute(block);
-            let via_hook = config
+            let error = config
                 .executor(db_with_contracts(&accounts))
-                .execute_one_with_state_hook(block, |_| {});
-            for (path, result) in
-                [("execute", via_executor.err()), ("execute_one_with_state_hook", via_hook.err())]
-            {
-                let error = result.unwrap_or_else(|| panic!("{path} {name} must fail closed"));
-                assert!(error.to_string().contains(expected), "{path} {name}: {error}");
-            }
+                .execute(block)
+                .expect_err(&format!("{name} must fail closed"));
+            assert!(error.to_string().contains(expected), "{name}: {error}");
         };
         let valid_only = execute_derived_block(
             &config,

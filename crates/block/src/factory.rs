@@ -8,7 +8,7 @@ use alethia_reth_evm::evm::{TaikoEvm, TaikoEvmTypes};
 use alloy_primitives::{B256, Bytes, U256};
 use reth_ethereum_primitives::{Receipt, TransactionSigned};
 use reth_evm::{BlockExecutorFactory, DynDatabase};
-use reth_evm_ethereum::{EthEvmEnv, RethReceiptBuilder};
+use reth_evm_ethereum::EthEvmEnv;
 
 use crate::executor::TaikoBlockExecutor;
 use alethia_reth_chainspec::spec::TaikoChainSpec;
@@ -44,8 +44,6 @@ impl TaikoBlockExecutionCtx {
 /// Taiko block executor factory.
 #[derive(Debug, Clone, Default)]
 pub struct TaikoBlockExecutorFactory {
-    /// Receipt builder.
-    receipt_builder: RethReceiptBuilder,
     /// Chain specification.
     spec: Arc<TaikoChainSpec>,
 }
@@ -53,22 +51,12 @@ pub struct TaikoBlockExecutorFactory {
 impl TaikoBlockExecutorFactory {
     /// Creates the factory for the given chain specification.
     pub fn new(spec: Arc<TaikoChainSpec>) -> Self {
-        Self { receipt_builder: RethReceiptBuilder::default(), spec }
-    }
-
-    /// Exposes the receipt builder.
-    pub const fn receipt_builder(&self) -> &RethReceiptBuilder {
-        &self.receipt_builder
+        Self { spec }
     }
 
     /// Exposes the chain specification.
     pub const fn spec(&self) -> &Arc<TaikoChainSpec> {
         &self.spec
-    }
-
-    /// Exposes the EVM factory.
-    pub const fn evm_factory(&self) -> &TaikoEvmFactory {
-        &TaikoEvmFactory
     }
 }
 
@@ -112,6 +100,6 @@ impl BlockExecutorFactory for TaikoBlockExecutorFactory {
     where
         Self: 'a,
     {
-        TaikoBlockExecutor::new(evm, ctx, self.spec.clone(), self.receipt_builder)
+        TaikoBlockExecutor::new(evm, ctx, self.spec.clone())
     }
 }

@@ -65,11 +65,6 @@ impl TaikoEvmConfig {
     pub const fn chain_spec(&self) -> &Arc<TaikoChainSpec> {
         self.executor_factory.spec()
     }
-
-    /// Returns the EVM factory backing this configuration.
-    pub const fn evm_factory(&self) -> &TaikoEvmFactory {
-        self.executor_factory.evm_factory()
-    }
 }
 
 /// Taiko always has zero excess blob gas, so Cancun's minimum blob fee applies from Unzen.
@@ -112,7 +107,7 @@ impl ConfigureEvm for TaikoEvmConfig {
         &TaikoBlockAssembler
     }
 
-    /// Prover hooks need Taiko filtering even when reth's standard executor is available.
+    /// Prover hosts run the executor the guest runs, which cannot use reth's standard one.
     #[cfg(any(feature = "prover", not(feature = "std")))]
     fn executor<DB: Database>(
         &self,
@@ -144,7 +139,7 @@ impl ConfigureEvm for TaikoEvmConfig {
             ..Default::default()
         };
 
-        Ok(self.evm_factory().evm_env(spec, block_env, self.chain_spec().chain().id()))
+        Ok(TaikoEvmFactory.evm_env(spec, block_env, self.chain_spec().chain().id()))
     }
 
     /// Returns the configured [`reth_evm_ethereum::EthEvmEnv`] for `parent + 1` block.

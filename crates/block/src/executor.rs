@@ -32,7 +32,7 @@ use reth_evm::{
 };
 use reth_evm_ethereum::RethReceiptBuilder;
 use reth_execution_types::{BlockExecutionResult, BlockState, StateUpdate};
-#[cfg(any(feature = "prover", not(feature = "std")))]
+#[cfg(feature = "prover")]
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -74,11 +74,6 @@ pub struct ZkGasDifficultyMismatch {
 /// Returns `true` when `error` represents the dedicated zk gas truncation condition.
 pub fn is_zk_gas_limit_exceeded(error: &BlockExecutionError) -> bool {
     error.as_internal().is_some_and(|err| err.is_other::<ZkGasLimitExceeded>())
-}
-
-/// Returns `true` when `error` represents a zk gas difficulty commitment mismatch.
-pub fn is_zk_gas_difficulty_mismatch(error: &BlockExecutionError) -> bool {
-    error.as_internal().is_some_and(|err| err.is_other::<ZkGasDifficultyMismatch>())
 }
 
 /// Returns `true` when `error` is the kind of failure that prover-style execution tolerates for a
@@ -155,8 +150,6 @@ pub struct TaikoBlockExecutor<'a> {
     state: BlockState,
     /// Optional observer of committed writes, for incremental state root calculation.
     state_hook: Option<Box<dyn FnMut(StateUpdate) + Send>>,
-    /// Encodes transaction results as typed Ethereum receipts.
-    receipt_builder: RethReceiptBuilder,
 
     /// Receipts of executed transactions.
     receipts: Vec<Receipt>,
@@ -172,7 +165,6 @@ impl<'a> TaikoBlockExecutor<'a> {
         mut evm: TaikoEvm<'a>,
         ctx: TaikoBlockExecutionCtx,
         spec: Arc<TaikoChainSpec>,
-        receipt_builder: RethReceiptBuilder,
     ) -> Self {
         evm.set_per_transact_zk_gas_reset_enabled(false);
         let state = evm.version().feature(EvmFeatures::EIP8037).then_some(0);
@@ -184,7 +176,6 @@ impl<'a> TaikoBlockExecutor<'a> {
             state: BlockState::new(),
             state_hook: None,
             spec,
-            receipt_builder,
             block_start_applied: false,
         }
     }
@@ -293,7 +284,7 @@ impl<'a> TaikoBlockExecutor<'a> {
     /// Returns whether the candidate committed, or breaks when a non-anchor exhausts the block's
     /// zk gas. Skip disallowed types, missing signers and recoverable errors for non-anchors.
     /// A disallowed anchor or execution failure is fatal.
-    #[cfg(any(feature = "prover", not(feature = "std")))]
+    #[cfg(feature = "prover")]
     fn try_execute_filtered(
         &mut self,
         tx: impl ExecutorTx<Self>,
@@ -624,7 +615,7 @@ impl<'a> BlockExecutor for TaikoBlockExecutor<'a> {
         self.gas = self.gas.with_transaction(&result);
         let cumulative_gas_used =
             self.receipts.last().map_or(0, TxReceipt::cumulative_gas_used) + gas.tx_gas_used();
-        self.receipts.push(self.receipt_builder.build_receipt::<TaikoEvmTypes>(
+        self.receipts.push(RethReceiptBuilder::default().build_receipt::<TaikoEvmTypes>(
             ReceiptBuilderCtx { tx_type, result, cumulative_gas_used },
         ));
         Ok(gas)
@@ -666,34 +657,6 @@ impl<'a> BlockExecutor for TaikoBlockExecutor<'a> {
     /// Returns a reference to all recorded receipts.
     fn receipts(&self) -> &[Self::Receipt] {
         &self.receipts
-    }
-}
-
-#[cfg(any(feature = "prover", not(feature = "std")))]
-impl TaikoBlockExecutor<'_> {
-    /// Runs pre-execution and the transaction list, leaving state and access-list finalization
-    /// to the caller. Only legacy prover lists can skip invalid transactions or truncate.
-    pub(crate) fn execute_block_transactions(
-        &mut self,
-        transactions: impl IntoIterator<Item = impl ExecutorTx<Self>>,
-        filter_legacy: bool,
-    ) -> Result<(), BlockExecutionError> {
-        self.apply_pre_execution_changes()?;
-
-        if !filter_legacy || self.spec.is_etna_active(self.evm.block().timestamp.to()) {
-            for tx in transactions {
-                self.execute_transaction(tx)?;
-            }
-            return Ok(());
-        }
-
-        for (idx, tx) in transactions.into_iter().enumerate() {
-            if self.try_execute_filtered(tx, idx == 0)?.is_break() {
-                break;
-            }
-        }
-
-        Ok(())
     }
 }
 
@@ -1521,8 +1484,10 @@ mod test {
             Err(err) => err,
         };
         // zk gas failures keep the internal mapping (JSON-RPC -32603), not INVALID.
-        assert!(matches!(err, BlockExecutionError::Internal(_)), "{err:?}");
-        assert!(is_zk_gas_difficulty_mismatch(&err));
+        assert!(
+            err.as_internal().is_some_and(|err| err.is_other::<ZkGasDifficultyMismatch>()),
+            "{err:?}"
+        );
     }
 
     #[test]

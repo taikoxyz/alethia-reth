@@ -18,7 +18,7 @@ use evm2::{
 };
 use reth_ethereum_primitives::{EthPrimitives, TransactionSigned};
 use reth_evm::{BlockExecutor, execute::BasicBlockBuilder};
-use reth_evm_ethereum::{EthEvmEnv, RethReceiptBuilder};
+use reth_evm_ethereum::EthEvmEnv;
 use reth_primitives_traits::SealedHeader;
 
 use crate::{
@@ -107,7 +107,7 @@ pub fn test_executor<'a>(
     ctx: TaikoBlockExecutionCtx,
 ) -> TaikoBlockExecutor<'a> {
     let evm = TaikoEvmFactory.create_evm(db, env);
-    TaikoBlockExecutor::new(evm, ctx, Arc::new(spec), RethReceiptBuilder::default())
+    TaikoBlockExecutor::new(evm, ctx, Arc::new(spec))
 }
 
 /// Returns an executor over `db` for an [`unzen_evm_env`] block.

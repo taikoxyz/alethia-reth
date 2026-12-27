@@ -34,7 +34,7 @@ use std::sync::Arc;
 /// Taiko-specific payload validation errors that do not map to an upstream Ethereum fork rule.
 #[derive(Debug, thiserror::Error)]
 enum TaikoPayloadValidationError {
-    /// Required Etna payload data is absent or violates the Osaka body contract.
+    /// Required Etna payload data is absent.
     #[error("invalid Etna payload: {0}")]
     InvalidEtnaPayload(&'static str),
     /// The payload contains blob transactions, which Taiko network never accepts.
@@ -43,10 +43,10 @@ enum TaikoPayloadValidationError {
     /// Unzen payloads must carry the original header difficulty through the Taiko sidecar.
     #[error("missing header difficulty for Unzen payload")]
     MissingUnzenHeaderDifficulty,
-    /// Legacy conversion discards Osaka fields, which must carry only empty bodies and zero
-    /// gas/root values to avoid executing data absent from the reconstructed header.
-    #[error("nonempty or nonzero Osaka fields are unsupported before Etna")]
-    LegacyOsakaFieldsUnsupported,
+    /// Pre-Etna headers commit to no beacon root or a zero one, so any other would be executed
+    /// without being in the reconstructed header.
+    #[error("a nonzero parent beacon block root is unsupported before Etna")]
+    BeaconRootBeforeEtna,
     /// An Etna block's slot number is its block number, so the attributes of the block built on a
     /// parent carry the parent's number plus one.
     #[error("Etna slot number must equal the block number")]
@@ -138,27 +138,14 @@ impl TaikoEngineValidator {
         if sidecar.slot_number.is_none() {
             return Err(invalid("missing slot number"));
         }
-        let osaka = sidecar.osaka.as_ref().ok_or_else(|| invalid("missing Osaka fields"))?;
         validate_etna_root(
             true,
             payload.execution_payload.block_number,
-            Some(osaka.parent_beacon_block_root),
+            sidecar.parent_beacon_block_root,
         )
         .map_err(NewPayloadError::other)?;
         if payload.execution_payload.transactions.is_none() {
             return Err(invalid("missing complete transaction array"));
-        }
-        if !osaka.withdrawals.is_empty() {
-            return Err(invalid("withdrawals must be empty"));
-        }
-        if osaka.blob_gas_used != 0 || osaka.excess_blob_gas != 0 {
-            return Err(invalid("blob gas must be zero"));
-        }
-        if !osaka.expected_blob_versioned_hashes.is_empty() {
-            return Err(invalid("blob versioned hashes must be empty"));
-        }
-        if !osaka.execution_requests.is_empty() {
-            return Err(invalid("execution requests must be empty"));
         }
         Ok(())
     }
@@ -190,19 +177,10 @@ where
             return Err(NewPayloadError::other(
                 VersionSpecificValidationError::SlotNumberNotSupported,
             ));
-        } else if payload.taiko_sidecar.osaka.as_ref().is_some_and(|osaka| {
-            !osaka.parent_beacon_block_root.is_zero() ||
-                !osaka.withdrawals.is_empty() ||
-                osaka.blob_gas_used != 0 ||
-                osaka.excess_blob_gas != 0 ||
-                !osaka.expected_blob_versioned_hashes.is_empty() ||
-                !osaka.execution_requests.is_empty()
-        }) {
+        } else if payload.parent_beacon_block_root().is_some_and(|root| !root.is_zero()) {
             // A conversion error keeps the block out of the invalid-header cache. reth may execute
             // concurrently, so the execution context ignores legacy sidecar roots as well.
-            return Err(NewPayloadError::other(
-                TaikoPayloadValidationError::LegacyOsakaFieldsUnsupported,
-            ));
+            return Err(NewPayloadError::other(TaikoPayloadValidationError::BeaconRootBeforeEtna));
         }
 
         let expected_hash = payload.execution_payload.block_hash;
@@ -332,7 +310,7 @@ where
                     if payload.parent_beacon_block_root().is_some_and(|root| !root.is_zero()) =>
                 {
                     Err(EngineObjectValidationError::InvalidParams(Box::new(
-                        TaikoPayloadValidationError::LegacyOsakaFieldsUnsupported,
+                        TaikoPayloadValidationError::BeaconRootBeforeEtna,
                     )))
                 }
                 PayloadOrAttributes::ExecutionPayload(_) => Ok(()),
@@ -346,28 +324,28 @@ where
         if version != etna_version {
             return Err(EngineObjectValidationError::UnsupportedFork);
         }
-        let missing = [
-            (
-                payload_or_attrs.withdrawals().is_none(),
-                VersionSpecificValidationError::NoWithdrawalsPostShanghai,
-            ),
-            (
-                payload_or_attrs.parent_beacon_block_root().is_none(),
-                VersionSpecificValidationError::NoParentBeaconBlockRootPostCancun,
-            ),
-            (
-                payload_or_attrs.slot_number().is_none(),
-                VersionSpecificValidationError::NoSlotNumberPostAmsterdam,
-            ),
-        ];
-        if let Some((_, error)) = missing.into_iter().find(|(is_missing, _)| *is_missing) {
-            return Err(validation_kind.to_error(error));
-        }
         match payload_or_attrs {
             PayloadOrAttributes::ExecutionPayload(payload) => self
                 .validate_etna_payload(payload)
                 .map_err(|err| EngineObjectValidationError::InvalidParams(Box::new(err))),
             PayloadOrAttributes::PayloadAttributes(attributes) => {
+                let missing = [
+                    (
+                        attributes.withdrawals().is_none(),
+                        VersionSpecificValidationError::NoWithdrawalsPostShanghai,
+                    ),
+                    (
+                        attributes.parent_beacon_block_root().is_none(),
+                        VersionSpecificValidationError::NoParentBeaconBlockRootPostCancun,
+                    ),
+                    (
+                        attributes.slot_number().is_none(),
+                        VersionSpecificValidationError::NoSlotNumberPostAmsterdam,
+                    ),
+                ];
+                if let Some((_, error)) = missing.into_iter().find(|(is_missing, _)| *is_missing) {
+                    return Err(validation_kind.to_error(error));
+                }
                 TaikoPayloadBuilderAttributes::try_new_for_fork(attributes, true)
                     .map(drop)
                     .map_err(|err| EngineObjectValidationError::InvalidParams(Box::new(err)))
@@ -468,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_osaka_sidecars_preserve_honest_blocks_and_reject_discarded_data() {
+    fn legacy_beacon_roots_preserve_honest_blocks_and_reject_nonzero_values() {
         let mut spec = TAIKO_DEVNET.as_ref().clone();
         spec.inner.hardforks.insert(TaikoHardfork::Unzen, ForkCondition::Timestamp(50));
         spec.inner.hardforks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(100));
@@ -485,63 +463,35 @@ mod tests {
             }
             let block = block.seal_slow();
             let data = TaikoEngineTypes::block_to_payload(block.clone(), None);
-            // A pre-Unzen block has an Osaka sidecar solely to preserve withdrawals.
-            assert!(data.taiko_sidecar.osaka.is_some());
             let convert = |data| {
                 <TaikoEngineValidator as PayloadValidator<TaikoEngineTypes>>::convert_payload_to_block(
                     &validator, data,
                 )
             };
             assert_eq!(*convert(data.clone()).unwrap(), block);
-            let mut absent = data.clone();
-            absent.taiko_sidecar.osaka = None;
-            assert_eq!(*convert(absent).unwrap(), block);
-            for case in 0..6 {
-                let mut invalid = data.clone();
-                let osaka = invalid.taiko_sidecar.osaka.as_mut().unwrap();
-                match case {
-                    0 => osaka.parent_beacon_block_root = B256::with_last_byte(7),
-                    1 => osaka.withdrawals.push(Default::default()),
-                    2 => osaka.blob_gas_used = 1,
-                    3 => osaka.excess_blob_gas = 1,
-                    4 => osaka.expected_blob_versioned_hashes.push(B256::with_last_byte(1)),
-                    _ => osaka.execution_requests.push(Bytes::from_static(&[0, 1])),
-                }
-                assert!(convert(invalid).is_err(), "timestamp {timestamp}, case {case}");
+            let with_root = |root| {
+                let mut data = data.clone();
+                data.taiko_sidecar.parent_beacon_block_root = root;
+                convert(data)
+            };
+            for root in [None, Some(B256::ZERO)] {
+                assert_eq!(*with_root(root).unwrap(), block);
             }
+            let error = with_root(Some(B256::with_last_byte(7))).unwrap_err();
+            assert!(error.to_string().contains("before Etna"), "timestamp {timestamp}: {error}");
         }
     }
 
     #[test]
     fn etna_invalid_sidecar_mutations_fail_rpc_and_direct_tree_validation() {
-        for case in 0..10 {
+        for case in 0..5 {
             let mut data = etna_data();
             match case {
-                0 => data.taiko_sidecar.osaka = None,
-                1 => {
-                    data.taiko_sidecar.osaka.as_mut().unwrap().parent_beacon_block_root = B256::ZERO
-                }
-                2 => {
-                    data.taiko_sidecar.osaka.as_mut().unwrap().withdrawals.push(Default::default())
-                }
-                3 => data.taiko_sidecar.osaka.as_mut().unwrap().blob_gas_used = 1,
-                4 => data.taiko_sidecar.osaka.as_mut().unwrap().excess_blob_gas = 1,
-                5 => data
-                    .taiko_sidecar
-                    .osaka
-                    .as_mut()
-                    .unwrap()
-                    .expected_blob_versioned_hashes
-                    .push(B256::with_last_byte(1)),
-                6 => data
-                    .taiko_sidecar
-                    .osaka
-                    .as_mut()
-                    .unwrap()
-                    .execution_requests
-                    .push(Bytes::from_static(&[1])),
-                8 => data.taiko_sidecar.block_access_list = None,
-                _ => data.taiko_sidecar.slot_number = None,
+                0 => data.taiko_sidecar.parent_beacon_block_root = None,
+                1 => data.taiko_sidecar.parent_beacon_block_root = Some(B256::ZERO),
+                2 => data.taiko_sidecar.block_access_list = None,
+                3 => data.taiko_sidecar.slot_number = None,
+                _ => data.execution_payload.transactions = None,
             }
             assert!(version_etna(&data).is_err(), "RPC accepted case {case}");
             assert!(convert_etna(data).is_err(), "direct tree accepted case {case}");
@@ -575,7 +525,6 @@ mod tests {
             alloy_consensus::proofs::calculate_transaction_root(&block.body.transactions);
         let mut data = TaikoEngineTypes::block_to_payload(block.seal_slow(), Some(EMPTY_BAL));
         data.execution_payload.transactions = Some(vec![tx.encoded_2718().into()]);
-        data.taiko_sidecar.osaka.as_mut().unwrap().expected_blob_versioned_hashes.clear();
         assert!(convert_etna(data).unwrap_err().to_string().contains("blob transactions"));
     }
 
@@ -695,7 +644,7 @@ mod tests {
                 taiko_block: Some(true),
                 block_access_list: None,
                 slot_number: None,
-                osaka: None,
+                parent_beacon_block_root: None,
             },
         }
     }

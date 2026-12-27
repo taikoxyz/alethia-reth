@@ -434,7 +434,7 @@ mod tests {
     mod payload_ctx {
         use super::*;
         use alethia_reth_primitives::engine::types::{
-            TaikoExecutionDataSidecar, TaikoExecutionPayloadV1, TaikoOsakaPayloadFields,
+            TaikoExecutionDataSidecar, TaikoExecutionPayloadV1,
         };
         use alloy_primitives::Bloom;
 
@@ -463,19 +463,8 @@ mod tests {
                     taiko_block: Some(true),
                     block_access_list: None,
                     slot_number: None,
-                    osaka: None,
+                    parent_beacon_block_root: None,
                 },
-            }
-        }
-
-        fn osaka_fields(parent_beacon_block_root: B256) -> TaikoOsakaPayloadFields {
-            TaikoOsakaPayloadFields {
-                parent_beacon_block_root,
-                withdrawals: vec![],
-                blob_gas_used: 0,
-                excess_blob_gas: 0,
-                expected_blob_versioned_hashes: vec![],
-                execution_requests: vec![],
             }
         }
 
@@ -487,7 +476,7 @@ mod tests {
             let config = TaikoEvmConfig::new(Arc::new(spec));
             let root = B256::with_last_byte(7);
             let mut payload = sample_payload(Some(U256::ZERO));
-            payload.taiko_sidecar.osaka = Some(osaka_fields(root));
+            payload.taiko_sidecar.parent_beacon_block_root = Some(root);
             for (timestamp, expected) in
                 [(49, None), (50, Some(B256::ZERO)), (99, Some(B256::ZERO)), (100, Some(root))]
             {

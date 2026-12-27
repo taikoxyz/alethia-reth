@@ -7,10 +7,10 @@ use alloy_rpc_types_engine::{
 use reth_engine_primitives::EngineTypes;
 use reth_ethereum_engine_primitives::EthBuiltPayload;
 use reth_payload_primitives::{BuiltPayload, PayloadTypes};
-use reth_primitives_traits::{BlockBody as _, NodePrimitives, SealedBlock};
+use reth_primitives_traits::{NodePrimitives, SealedBlock};
 use std::sync::Arc;
 
-use self::types::{TaikoExecutionData, TaikoExecutionDataSidecar, TaikoOsakaPayloadFields};
+use self::types::{TaikoExecutionData, TaikoExecutionDataSidecar};
 use crate::payload::attributes::TaikoPayloadAttributes;
 
 mod amsterdam;
@@ -45,17 +45,7 @@ impl PayloadTypes for TaikoEngineTypes {
         let slot_number = block.header().slot_number;
         let withdrawals_hash = block.withdrawals_root;
         let header_difficulty = block.header().difficulty;
-        let withdrawals = block.body().withdrawals().map(|value| value.to_vec());
-        let expected_blob_versioned_hashes =
-            block.body().blob_versioned_hashes_iter().copied().collect::<Vec<_>>();
-        let osaka = Some(TaikoOsakaPayloadFields {
-            withdrawals: withdrawals.unwrap_or_default(),
-            blob_gas_used: block.header().blob_gas_used.unwrap_or_default(),
-            excess_blob_gas: block.header().excess_blob_gas.unwrap_or_default(),
-            parent_beacon_block_root: block.header().parent_beacon_block_root.unwrap_or_default(),
-            expected_blob_versioned_hashes,
-            execution_requests: Vec::new(),
-        });
+        let parent_beacon_block_root = block.header().parent_beacon_block_root;
 
         let payload = ExecutionPayloadV1::from_block_unchecked(block.hash(), &block.into_block());
 
@@ -68,7 +58,7 @@ impl PayloadTypes for TaikoEngineTypes {
                 taiko_block: Some(true),
                 block_access_list: bal,
                 slot_number,
-                osaka,
+                parent_beacon_block_root,
             },
         }
     }
@@ -104,40 +94,30 @@ mod tests {
     use super::TaikoEngineTypes;
     use alloy_consensus::{Block, BlockBody, Header};
     use alloy_primitives::{B256, U256};
-    use alloy_rpc_types_eth::Withdrawal;
     use reth_payload_primitives::PayloadTypes;
     use reth_primitives_traits::SealedBlock;
 
     #[test]
-    fn block_conversion_preserves_osaka_header_and_body_inputs() {
+    fn block_conversion_preserves_the_difficulty_and_beacon_root() {
         let root = B256::with_last_byte(0x11);
-        let withdrawal = Withdrawal { amount: 4, ..Default::default() };
         let block = Block {
             header: Header {
                 transactions_root: alloy_consensus::EMPTY_ROOT_HASH,
                 withdrawals_root: Some(alloy_consensus::EMPTY_ROOT_HASH),
                 difficulty: U256::from(91),
                 parent_beacon_block_root: Some(root),
-                blob_gas_used: Some(5),
-                excess_blob_gas: Some(7),
                 ..Default::default()
             },
-            body: BlockBody { withdrawals: Some(vec![withdrawal].into()), ..Default::default() },
+            body: BlockBody { withdrawals: Some(Default::default()), ..Default::default() },
         };
         let hash = block.header.hash_slow();
 
         let data =
             TaikoEngineTypes::block_to_payload(SealedBlock::new_unchecked(block, hash), None);
-        let osaka = data.taiko_sidecar.osaka.as_ref().unwrap();
 
         assert_eq!(data.execution_payload.block_hash, hash);
         assert_eq!(data.taiko_sidecar.header_difficulty, Some(U256::from(91)));
-        assert_eq!(osaka.parent_beacon_block_root, root);
-        assert_eq!(osaka.blob_gas_used, 5);
-        assert_eq!(osaka.excess_blob_gas, 7);
-        assert_eq!(osaka.withdrawals, vec![withdrawal]);
-        assert!(osaka.expected_blob_versioned_hashes.is_empty());
-        assert!(osaka.execution_requests.is_empty());
+        assert_eq!(data.taiko_sidecar.parent_beacon_block_root, Some(root));
     }
 
     #[test]

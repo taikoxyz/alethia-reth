@@ -57,12 +57,11 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
             b256!("ab953cb6078c5727246f5ce74d60f6db3a203d09ddee9720551ab32860454e98")
         );
         canonicalize(&ca, genesis, &legacy).await?;
-        // B first sees `legacy` on the direct route: a rejected legacy Osaka sidecar must not
+        // B first sees `legacy` on the direct route: a rejected legacy beacon root must not
         // poison the honest hash while reth converts and executes concurrently.
         let data = TaikoEngineTypes::block_to_payload(legacy.block.clone(), None);
         let mut tampered = data.clone();
-        tampered.taiko_sidecar.osaka.as_mut().unwrap().parent_beacon_block_root =
-            B256::with_last_byte(7);
+        tampered.taiko_sidecar.parent_beacon_block_root = Some(B256::with_last_byte(7));
         let rejected: PayloadStatus =
             cb.request("reth_newPayload", (tampered, false, false)).await?;
         assert!(rejected.status.is_invalid(), "{rejected:?}");

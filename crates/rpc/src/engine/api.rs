@@ -330,7 +330,8 @@ where
         self.inner.new_payload_v2(payload).await.map_err(|e| e.into())
     }
 
-    /// Normalizes all four wire arguments before forwarding the internal data to Reth.
+    /// Imports an Etna payload. The internal data has no place for the arguments that Etna fixes to
+    /// empty or zero, so those are checked here.
     async fn new_payload_v5(
         &self,
         payload: EtnaPayload,
@@ -338,12 +339,21 @@ where
         parent_beacon_block_root: B256,
         execution_requests: Vec<Bytes>,
     ) -> RpcResult<PayloadStatus> {
-        let data = TaikoExecutionData::from_new_payload_v5(
-            payload.into(),
-            expected_blob_versioned_hashes,
-            parent_beacon_block_root,
-            execution_requests,
-        );
+        // An earlier target answers `-38005` below, whatever these arguments hold.
+        if self.inner.chain_spec().is_etna_active(payload.base.timestamp) &&
+            (!payload.withdrawals.is_empty() ||
+                payload.blob_gas_used != 0 ||
+                payload.excess_blob_gas != 0 ||
+                !expected_blob_versioned_hashes.is_empty() ||
+                !execution_requests.is_empty())
+        {
+            return Err(EngineApiError::from(EngineObjectValidationError::InvalidParams(
+                "withdrawals, blob gas, versioned hashes and requests must be empty or zero".into(),
+            ))
+            .into());
+        }
+        let data =
+            TaikoExecutionData::from_new_payload_v5(payload.into(), parent_beacon_block_root);
         self.inner.new_payload_v5(data).await.map_err(Into::into)
     }
 
@@ -879,13 +889,13 @@ pub(crate) mod tests {
             }
             let bal = (timestamp == 100).then_some(EMPTY_BAL);
             if timestamp != 49 {
-                // Drivers send V2 payloads without the internal Osaka fields.
+                // Drivers send V2 payloads without the internal beacon root.
                 let mut v2 = serde_json::to_value(TaikoEngineTypes::block_to_payload(
                     reth_primitives_traits::SealedBlock::seal_slow(block.clone()),
                     bal.clone(),
                 ))
                 .unwrap();
-                v2.as_object_mut().unwrap().remove("osaka");
+                v2.as_object_mut().unwrap().remove("parentBeaconBlockRoot");
                 let response =
                     rpc_call(&module, "engine_newPayloadV2", serde_json::json!([v2])).await;
                 if timestamp == 100 {
@@ -905,6 +915,26 @@ pub(crate) mod tests {
             let response =
                 rpc_call(&module, "engine_newPayloadV5", serde_json::json!([wire, [], root, []]))
                     .await;
+            // Etna fixes these to empty or zero. An earlier target is reported first.
+            let withdrawal = alloy_rpc_types_eth::Withdrawal::default();
+            let mut fixed = vec![
+                serde_json::json!([wire, [B256::with_last_byte(1)], root, []]),
+                serde_json::json!([wire, [], root, ["0x01"]]),
+            ];
+            for (field, value) in [
+                ("withdrawals", serde_json::json!([withdrawal])),
+                ("blobGasUsed", serde_json::json!("0x1")),
+                ("excessBlobGas", serde_json::json!("0x1")),
+            ] {
+                let mut invalid = wire.clone();
+                invalid[field] = value;
+                fixed.push(serde_json::json!([invalid, [], root, []]));
+            }
+            for params in fixed {
+                let response = rpc_call(&module, "engine_newPayloadV5", params).await;
+                let expected = if timestamp == 100 { -32602 } else { -38005 };
+                assert_eq!(response["error"]["code"], expected, "{response}");
+            }
             if timestamp != 100 {
                 assert_eq!(response["error"]["code"], -38005, "{response}");
                 continue;
@@ -936,7 +966,6 @@ pub(crate) mod tests {
             for params in [
                 serde_json::json!([no_bal, [], root, []]),
                 serde_json::json!([no_blob_gas, [], root, []]),
-                serde_json::json!([wire, [], root, ["0x01"]]),
             ] {
                 let response = rpc_call(&module, "engine_newPayloadV5", params).await;
                 assert_eq!(response["error"]["code"], -32602, "{response}");

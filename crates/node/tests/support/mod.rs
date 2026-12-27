@@ -457,12 +457,7 @@ pub async fn build_on(
         (
             envelope.block_value,
             payload,
-            TaikoExecutionData::from_new_payload_v5(
-                envelope.execution_payload,
-                vec![],
-                root,
-                vec![],
-            ),
+            TaikoExecutionData::from_new_payload_v5(envelope.execution_payload, root),
         )
     } else {
         // V2 carries the Unzen difficulty in `blockValue`; zero root overrides keep the body's.

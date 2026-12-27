@@ -36,29 +36,10 @@ pub struct TaikoExecutionDataSidecar {
     /// payloads must leave it absent.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "alloy_serde::quantity::opt")]
     pub slot_number: Option<u64>,
-    /// Hash-relevant Osaka payload fields retained for lossless block reconstruction.
+    /// Parent beacon block root. Every Etna payload carries a nonzero one; pre-Etna payloads leave
+    /// it absent or zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub osaka: Option<TaikoOsakaPayloadFields>,
-}
-
-/// Hash-relevant V3 payload fields and `newPayloadV5` side parameters retained internally.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TaikoOsakaPayloadFields {
-    /// Withdrawals whose trie root is committed by the reconstructed block header.
-    pub withdrawals: Vec<Withdrawal>,
-    /// Blob gas consumed by the block.
-    #[serde(with = "alloy_serde::quantity")]
-    pub blob_gas_used: u64,
-    /// Excess blob gas carried into the block.
-    #[serde(with = "alloy_serde::quantity")]
-    pub excess_blob_gas: u64,
-    /// Parent beacon block root committed by the block header.
-    pub parent_beacon_block_root: B256,
-    /// Blob hashes supplied alongside `newPayloadV5` for transaction consistency checks.
-    pub expected_blob_versioned_hashes: Vec<B256>,
-    /// Opaque EIP-7685 request values supplied alongside `newPayloadV5`.
-    pub execution_requests: Vec<Bytes>,
+    pub parent_beacon_block_root: Option<B256>,
 }
 
 impl ExecutionPayloadTr for TaikoExecutionData {
@@ -77,9 +58,9 @@ impl ExecutionPayloadTr for TaikoExecutionData {
         self.execution_payload.block_number
     }
 
-    /// Returns the withdrawals associated with the block, if any.
+    /// Returns `None`: Taiko payloads never carry withdrawals.
     fn withdrawals(&self) -> Option<&Vec<Withdrawal>> {
-        self.taiko_sidecar.osaka.as_ref().map(|osaka| &osaka.withdrawals)
+        None
     }
 
     /// Returns the access list associated with the block, if any.
@@ -89,7 +70,7 @@ impl ExecutionPayloadTr for TaikoExecutionData {
 
     /// Returns the parent beacon block root, if applicable.
     fn parent_beacon_block_root(&self) -> Option<B256> {
-        self.taiko_sidecar.osaka.as_ref().map(|osaka| osaka.parent_beacon_block_root)
+        self.taiko_sidecar.parent_beacon_block_root
     }
 
     /// Returns the timestamp of the block.

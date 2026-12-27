@@ -116,6 +116,15 @@ impl ConfigureEvm for TaikoEvmConfig {
         crate::guest_executor::GuestExecutor::new(self, db)
     }
 
+    /// Same executor for several blocks. Without `std`, reth's default supports no execution.
+    #[cfg(any(feature = "prover", not(feature = "std")))]
+    fn batch_executor<DB: Database>(
+        &self,
+        db: DB,
+    ) -> impl Executor<DB, Primitives = EthPrimitives, Error = BlockExecutionError> {
+        self.executor(db)
+    }
+
     /// Creates a new [`reth_evm_ethereum::EthEvmEnv`] for the given header.
     fn evm_env(&self, header: &Header) -> Result<EvmEnvFor<Self>, Self::Error> {
         let spec = taiko_spec_by_timestamp_and_block_number(

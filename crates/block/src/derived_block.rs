@@ -352,7 +352,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(filtered.header().difficulty, U256::ZERO);
-        let mut executor = config.executor(db_with_contracts(&[(TEST_CALLER, 0)]));
+        let mut executor = config.batch_executor(db_with_contracts(&[(TEST_CALLER, 0)]));
         let committed = executor.execute_one(&filtered).expect("committed Etna block");
         assert_eq!(committed.receipts.len(), 1);
         assert_eq!(

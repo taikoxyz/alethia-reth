@@ -330,8 +330,8 @@ where
         self.inner.new_payload_v2(payload).await.map_err(|e| e.into())
     }
 
-    /// Imports an Etna payload. The internal data has no place for the arguments that Etna fixes to
-    /// empty or zero, so those are checked here.
+    /// Imports an Etna payload. The internal data has no place for most arguments that Etna fixes
+    /// to empty or zero, so those are checked here.
     async fn new_payload_v5(
         &self,
         payload: EtnaPayload,

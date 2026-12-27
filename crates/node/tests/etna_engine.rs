@@ -115,6 +115,16 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
             bal.iter().find(|change| change.address == Address::with_last_byte(0x98)).unwrap();
         assert_eq!(recipient.balance_changes[0].block_access_index.0, 1);
 
+        // The RLP route reads the body, whose withdrawals the header does not commit to.
+        let mut wrong = activation.block.clone().into_block();
+        wrong.body.withdrawals = Some(vec![Default::default()].into());
+        let rlp = serde_json::json!({
+            "block": Bytes::from(alloy_rlp::encode(&wrong)),
+            "bal": activation.payload["blockAccessList"],
+        });
+        let status: PayloadStatus = ca.request("reth_newPayload", (rlp, false, false)).await?;
+        assert!(status.status.is_invalid(), "{status:?}");
+
         // Rehash each forged header so only re-execution can reject it.
         let mut wrong = activation.block.clone().into_block();
         wrong.header.block_access_list_hash =

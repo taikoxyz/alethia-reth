@@ -31,10 +31,11 @@ impl PayloadTypes for TaikoEngineTypes {
 
     /// Converts a block into an execution payload.
     ///
-    /// The block access list and the header's slot number travel on the sidecar unchanged, so
-    /// engine validation sees exactly what the caller supplied: an Etna block needs both, and a
-    /// pre-Etna block with either fails closed. reth's `reth_newPayload` BlockRlp arm and the debug
-    /// consensus clients route caller-supplied data through this method.
+    /// The block access list, the header's slot number and the withdrawals travel on the sidecar
+    /// unchanged, so engine validation sees exactly what the caller supplied: an Etna block needs
+    /// the first two, a pre-Etna block with either fails closed, and no block has withdrawals.
+    /// reth's `reth_newPayload` BlockRlp arm and the debug consensus clients route caller-supplied
+    /// data through this method.
     fn block_to_payload(
         block: SealedBlock<
             <<Self::BuiltPayload as BuiltPayload>::Primitives as NodePrimitives>::Block,
@@ -46,6 +47,7 @@ impl PayloadTypes for TaikoEngineTypes {
         let withdrawals_hash = block.withdrawals_root;
         let header_difficulty = block.header().difficulty;
         let parent_beacon_block_root = block.header().parent_beacon_block_root;
+        let withdrawals = block.body().withdrawals.as_ref().map(|list| list.to_vec());
 
         let payload = ExecutionPayloadV1::from_block_unchecked(block.hash(), &block.into_block());
 
@@ -59,6 +61,7 @@ impl PayloadTypes for TaikoEngineTypes {
                 block_access_list: bal,
                 slot_number,
                 parent_beacon_block_root,
+                withdrawals,
             },
         }
     }

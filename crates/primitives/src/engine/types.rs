@@ -40,6 +40,9 @@ pub struct TaikoExecutionDataSidecar {
     /// it absent or zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_beacon_block_root: Option<B256>,
+    /// Withdrawals of the submitted body, kept so that validation can reject a nonempty list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawals: Option<Vec<Withdrawal>>,
 }
 
 impl ExecutionPayloadTr for TaikoExecutionData {
@@ -58,9 +61,9 @@ impl ExecutionPayloadTr for TaikoExecutionData {
         self.execution_payload.block_number
     }
 
-    /// Returns `None`: Taiko payloads never carry withdrawals.
+    /// Returns the withdrawals of the submitted body, if any.
     fn withdrawals(&self) -> Option<&Vec<Withdrawal>> {
-        None
+        self.taiko_sidecar.withdrawals.as_ref()
     }
 
     /// Returns the access list associated with the block, if any.

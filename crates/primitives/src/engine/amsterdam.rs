@@ -9,16 +9,17 @@ impl TaikoExecutionData {
     /// slot number move to the sidecar. The sidecar roots and the header difficulty stay unset:
     /// Etna conversion takes them from the body and the fork.
     ///
-    /// An Etna block has no withdrawals and no blob gas, so neither is kept: the caller must reject
-    /// a payload that declares any.
+    /// An Etna block has no blob gas, so it is not kept: the caller must reject a payload that
+    /// declares any.
     pub fn from_new_payload_v5(
         payload: ExecutionPayloadV4,
         parent_beacon_block_root: B256,
     ) -> Self {
         let ExecutionPayloadV4 { payload_inner, block_access_list, slot_number } = payload;
+        let ExecutionPayloadV2 { payload_inner, withdrawals } = payload_inner.payload_inner;
 
         Self {
-            execution_payload: payload_inner.payload_inner.payload_inner.into(),
+            execution_payload: payload_inner.into(),
             taiko_sidecar: TaikoExecutionDataSidecar {
                 tx_hash: B256::ZERO,
                 withdrawals_hash: None,
@@ -27,19 +28,20 @@ impl TaikoExecutionData {
                 block_access_list: Some(block_access_list),
                 slot_number: Some(slot_number),
                 parent_beacon_block_root: Some(parent_beacon_block_root),
+                withdrawals: Some(withdrawals),
             },
         }
     }
 
-    /// Rebuilds the Engine payload of an Etna block, which has no withdrawals and no blob gas, or
-    /// returns `None` when the sidecar lacks one of its fields. The beacon root is dropped.
+    /// Rebuilds the Engine payload of an Etna block, which has no blob gas, or returns `None` when
+    /// the sidecar lacks one of its fields. The beacon root is dropped.
     pub fn into_payload_v4(self) -> Option<ExecutionPayloadV4> {
         let Self { execution_payload, taiko_sidecar } = self;
         Some(ExecutionPayloadV4 {
             payload_inner: ExecutionPayloadV3 {
                 payload_inner: ExecutionPayloadV2 {
                     payload_inner: execution_payload.into(),
-                    withdrawals: Vec::new(),
+                    withdrawals: taiko_sidecar.withdrawals.unwrap_or_default(),
                 },
                 blob_gas_used: 0,
                 excess_blob_gas: 0,
@@ -79,7 +81,7 @@ mod tests {
                         block_hash: B256::ZERO,
                         transactions: Vec::new(),
                     },
-                    withdrawals: Vec::new(),
+                    withdrawals: vec![Default::default()],
                 },
                 blob_gas_used: 0,
                 excess_blob_gas: 0,

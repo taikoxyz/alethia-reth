@@ -473,6 +473,7 @@ mod tests {
                     block_access_list: None,
                     slot_number: None,
                     parent_beacon_block_root: None,
+                    withdrawals: None,
                 },
             }
         }

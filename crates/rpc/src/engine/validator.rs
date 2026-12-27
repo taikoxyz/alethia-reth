@@ -40,6 +40,9 @@ enum TaikoPayloadValidationError {
     /// The payload contains blob transactions, which Taiko network never accepts.
     #[error("blob transactions are unsupported")]
     BlobTransactionsUnsupported,
+    /// The submitted body has withdrawals, which no Taiko block carries.
+    #[error("withdrawals must be empty")]
+    WithdrawalsUnsupported,
     /// Unzen payloads must carry the original header difficulty through the Taiko sidecar.
     #[error("missing header difficulty for Unzen payload")]
     MissingUnzenHeaderDifficulty,
@@ -166,6 +169,10 @@ where
         &self,
         payload: Types::ExecutionData,
     ) -> Result<Arc<SealedBlock<Self::Block>>, NewPayloadError> {
+        // The rebuilt body has no withdrawals, so the header hash cannot reveal a submitted list.
+        if payload.withdrawals().is_some_and(|withdrawals| !withdrawals.is_empty()) {
+            return Err(NewPayloadError::other(TaikoPayloadValidationError::WithdrawalsUnsupported));
+        }
         let is_etna_active = self.chain_spec.is_etna_active(payload.execution_payload.timestamp);
         if is_etna_active {
             self.validate_etna_payload(&payload)?;
@@ -499,6 +506,24 @@ mod tests {
     }
 
     #[test]
+    fn a_submitted_block_with_withdrawals_is_rejected_on_every_fork() {
+        let unzen = convert_etna(sample_unzen_execution_data(U256::ZERO, Some(U256::ZERO)));
+        for (block, bal) in
+            [(unzen.unwrap(), None), (convert_etna(etna_data()).unwrap(), Some(EMPTY_BAL))]
+        {
+            let submit = |block: Block| {
+                convert_etna(TaikoEngineTypes::block_to_payload(block.seal_slow(), bal.clone()))
+            };
+            let mut block = block.into_block();
+            assert!(submit(block.clone()).is_ok());
+            // The header still commits to an empty list, so the block hash does not change.
+            block.body.withdrawals = Some(vec![Default::default()].into());
+            let error = submit(block).unwrap_err();
+            assert!(error.to_string().contains("withdrawals"), "{error}");
+        }
+    }
+
+    #[test]
     fn etna_original_hash_is_checked_after_restoring_the_root() {
         let mut data = etna_data();
         data.execution_payload.block_hash = B256::with_last_byte(1);
@@ -645,6 +670,7 @@ mod tests {
                 block_access_list: None,
                 slot_number: None,
                 parent_beacon_block_root: None,
+                withdrawals: None,
             },
         }
     }

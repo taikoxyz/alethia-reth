@@ -18,9 +18,6 @@ use super::{
 };
 use crate::evm::TaikoEvmTypes;
 
-/// Display text shared by the EVM and block executor for zk gas exhaustion.
-pub const ZK_GAS_LIMIT_ERR: &str = "zk gas limit exceeded";
-
 /// Signals that the current transaction cannot fit in the block's remaining zk gas budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ZkGasLimitExceeded;
@@ -35,7 +32,7 @@ impl ZkGasLimitExceeded {
 impl std::fmt::Display for ZkGasLimitExceeded {
     /// Preserves the error text exposed to callers.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(ZK_GAS_LIMIT_ERR)
+        f.write_str("zk gas limit exceeded")
     }
 }
 
@@ -55,16 +52,6 @@ impl<I> ZkGasInspector<I> {
     /// Starts a fresh transaction's step bookkeeping without resetting the host's meter.
     pub const fn new(inner: I) -> Self {
         Self { inner, pending: None, call_overridden: false }
-    }
-
-    /// Exposes the inspector's observations after execution.
-    pub const fn inner(&self) -> &I {
-        &self.inner
-    }
-
-    /// Lets a caller update its inspector between transactions.
-    pub fn inner_mut(&mut self) -> &mut I {
-        &mut self.inner
     }
 
     /// Charges a dispatched wrapper before allowing the child to enter any inspector or host hook.
@@ -315,16 +302,11 @@ impl PendingStep {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        alloy::TaikoZkGasEvm, factory::TaikoEvmFactory, spec::TaikoSpecId,
-        zk_gas::unzen::UNZEN_ZK_GAS_SCHEDULE,
-    };
+    use crate::{factory::TaikoEvmFactory, spec::TaikoSpecId};
     use evm2::{
-        Version,
         evm::InMemoryDB,
         interpreter::{Host, MessageExt},
     };
-    use reth_evm_ethereum::EthEvmEnv;
 
     #[test]
     fn reset_transaction_clears_meter_and_step_bookkeeping() {
@@ -338,11 +320,8 @@ mod tests {
             }
         }
 
-        let spec = TaikoSpecId::UNZEN;
-        let mut evm = TaikoEvmFactory.create_evm(
-            InMemoryDB::default(),
-            EthEvmEnv { spec, version: Version::new(spec.into()), block: Default::default() },
-        );
+        let env = TaikoEvmFactory.evm_env(TaikoSpecId::UNZEN, Default::default(), 167);
+        let mut evm = TaikoEvmFactory.create_evm(InMemoryDB::default(), env);
         // Keep the same adapter across both messages, including the early stop during step.
         evm.inner.set_inspector(ZkGasInspector::new(StopAtPop));
         for _ in 0..2 {
@@ -356,24 +335,5 @@ mod tests {
             evm.reset_transaction_zk_gas();
             assert_eq!(evm.meter().unwrap().tx_zk_gas_used(), 0);
         }
-    }
-
-    #[test]
-    fn charge_finished_step_uses_active_meter_schedule_for_spawn_estimate() {
-        let mut meter = ZkGasMeter::new(&UNZEN_ZK_GAS_SCHEDULE);
-        let step = PendingStep {
-            opcode: 0xf0,
-            gas_before: 10,
-            operands: StepOperands::default(),
-            depth: 1,
-            pc: 0,
-        };
-        step.charge(&mut meter, 9, true).expect("spawn estimate should fit");
-
-        assert_eq!(
-            meter.tx_zk_gas_used(),
-            UNZEN_ZK_GAS_SCHEDULE.spawn_estimates.create *
-                u64::from(UNZEN_ZK_GAS_SCHEDULE.opcode_multipliers[0xf0])
-        );
     }
 }

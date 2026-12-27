@@ -5,7 +5,6 @@
 use std::{
     any::Any,
     collections::BTreeMap,
-    ffi::OsString,
     fmt, fs,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
@@ -26,7 +25,6 @@ pub(super) struct AllocAccount {
     /// Runtime bytecode; empty for an account without code.
     #[serde(default)]
     pub(super) code: Bytes,
-    /// Storage slot to value.
     #[serde(default)]
     pub(super) storage: BTreeMap<U256, U256>,
 }
@@ -54,66 +52,20 @@ pub(super) fn alloc_db(alloc: &BTreeMap<Address, AllocAccount>) -> InMemoryDB {
     db
 }
 
-/// What the corpus test does, from `ZK_GAS_VECTORS_WRITE`, `CI`, `ZK_GAS_VECTORS_DIR` and
-/// `ZK_GAS_VECTORS_REQUIRED`.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum CorpusMode {
-    /// No corpus configured.
-    Skip,
-    /// Compare every vector with its expected values.
-    Assert(PathBuf),
-    /// Write every vector's expected values.
-    Write(PathBuf),
-}
-
-/// Decides the corpus test mode. Write mode (`ZK_GAS_VECTORS_WRITE=1`) is refused when `CI` is
-/// set, and requires `ZK_GAS_VECTORS_DIR`; without write mode an unset directory skips, unless
-/// `ZK_GAS_VECTORS_REQUIRED=1` makes it an error.
-pub(super) fn corpus_mode(
-    write: Option<OsString>,
-    ci: Option<OsString>,
-    dir: Option<OsString>,
-    required: Option<OsString>,
-) -> Result<CorpusMode, String> {
-    let write = write.is_some_and(|value| value == "1");
-    if write && ci.is_some() {
-        return Err("ZK_GAS_VECTORS_WRITE=1 is refused because CI is set: expected values are \
-                    generated locally, never in CI"
-            .to_owned());
-    }
-    let required = required.is_some_and(|value| value == "1");
-    match (dir, write) {
-        (None, false) if required => {
-            Err("ZK_GAS_VECTORS_REQUIRED=1 needs ZK_GAS_VECTORS_DIR, the absolute path of the \
-                 vector corpus"
-                .to_owned())
-        }
-        (None, false) => Ok(CorpusMode::Skip),
-        (None, true) => Err("ZK_GAS_VECTORS_WRITE=1 needs ZK_GAS_VECTORS_DIR, the absolute path \
-                             of the vector corpus"
-            .to_owned()),
-        (Some(dir), false) => Ok(CorpusMode::Assert(dir.into())),
-        (Some(dir), true) => Ok(CorpusMode::Write(dir.into())),
-    }
-}
-
-/// The corpus directory and whether to write it, or `None` when no corpus is configured.
+/// The corpus directory and whether to write expected values into it, from `ZK_GAS_VECTORS_DIR`
+/// and `ZK_GAS_VECTORS_WRITE=1`. Without a directory the corpus tests skip, unless write mode or
+/// `ZK_GAS_VECTORS_REQUIRED=1` needs one. Values are generated locally, so write mode panics when
+/// `CI` is set.
 pub(super) fn corpus() -> Option<(PathBuf, bool)> {
-    match corpus_mode(
-        std::env::var_os("ZK_GAS_VECTORS_WRITE"),
-        std::env::var_os("CI"),
-        std::env::var_os("ZK_GAS_VECTORS_DIR"),
-        std::env::var_os("ZK_GAS_VECTORS_REQUIRED"),
-    )
-    .unwrap_or_else(|err| panic!("{err}"))
-    {
-        CorpusMode::Skip => {
-            eprintln!("skip: ZK_GAS_VECTORS_DIR unset");
-            None
-        }
-        CorpusMode::Assert(dir) => Some((dir, false)),
-        CorpusMode::Write(dir) => Some((dir, true)),
-    }
+    let flag = |name| std::env::var_os(name).is_some_and(|value| value == "1");
+    let write = flag("ZK_GAS_VECTORS_WRITE");
+    assert!(!write || std::env::var_os("CI").is_none(), "ZK_GAS_VECTORS_WRITE=1 is refused in CI");
+    let Some(dir) = std::env::var_os("ZK_GAS_VECTORS_DIR") else {
+        assert!(!write && !flag("ZK_GAS_VECTORS_REQUIRED"), "ZK_GAS_VECTORS_DIR is required");
+        eprintln!("skip: ZK_GAS_VECTORS_DIR unset");
+        return None;
+    };
+    Some((dir.into(), write))
 }
 
 /// Loads every vector of `layer` from `<dir>/cases/*.json`, sorted by path.
@@ -181,22 +133,31 @@ pub(super) fn for_each_vector<T: DeserializeOwned>(
     );
 }
 
-/// Writes `actual` into the vector file at `path` (`write`), or passes it to `compare` with the
+/// Writes `actual` into the vector file at `path` (`write`), or compares it field by field with the
 /// file's `expected` values, whose absence is an error.
 pub(super) fn check_expected<E: Serialize>(
     path: &Path,
     expected: Option<&E>,
     actual: &E,
     write: bool,
-    compare: impl Fn(&E, &E) -> Result<(), String>,
 ) -> Result<(), String> {
     if write {
         return write_expected(path, actual);
     }
-    match expected {
-        Some(expected) => compare(expected, actual),
-        None => Err("no expected values; generate them with ZK_GAS_VECTORS_WRITE=1".to_owned()),
-    }
+    let Some(expected) = expected else {
+        return Err("no expected values; generate them with ZK_GAS_VECTORS_WRITE=1".to_owned());
+    };
+    let fields = |value: &E| match serde_json::to_value(value) {
+        Ok(serde_json::Value::Object(fields)) => fields,
+        other => panic!("expected values serialize to a JSON object, got {other:?}"),
+    };
+    let got = fields(actual);
+    let differences: Vec<String> = fields(expected)
+        .iter()
+        .filter(|(field, want)| got.get(*field) != Some(*want))
+        .map(|(field, want)| format!("{field}: expected {want}, got {}", got[field]))
+        .collect();
+    if differences.is_empty() { Ok(()) } else { Err(differences.join("; ")) }
 }
 
 /// Replaces the top-level `expected` value in place, appending it when absent.

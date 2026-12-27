@@ -1,7 +1,6 @@
 //! Native evm2 type family and block-local state for Taiko execution.
 use std::ops::{Deref, DerefMut};
 
-use alloy_primitives::Address;
 use evm2::{Evm, EvmTypesHost, Inspector, ethereum::TxEnvelope};
 
 use crate::{factory::TaikoConfigSelector, spec::TaikoSpecId, zk_gas::meter::ZkGasMeter};
@@ -35,12 +34,10 @@ impl EvmTypesHost for TaikoEvmTypes {
 
 /// Taiko state shared by transaction handlers and inspectors for one block.
 pub struct TaikoExecutionState {
-    /// Set by the anchor marker, replay derivation, or the Etna factory.
+    /// Set by the block executor before Etna, or by the factory for Etna.
     pub(crate) context: Option<TaikoEvmExtraExecutionCtx>,
     /// Only Unzen uses a proving budget. The meter survives inspector replacement.
     pub meter: Option<ZkGasMeter<'static>>,
-    /// Replay may infer the legacy anchor nonce. Block execution requires the marker.
-    pub(crate) derive_anchor_ctx: bool,
     /// Raw RPC transactions start fresh. The block executor manages its own intrinsic charge.
     pub(crate) reset_zk_gas_per_transact: bool,
     /// One-shot request to execute an internal message without transaction-level side effects.
@@ -48,12 +45,11 @@ pub struct TaikoExecutionState {
 }
 
 impl Default for TaikoExecutionState {
-    /// Starts in replay mode until the block executor takes ownership of the meter and anchor.
+    /// Starts in RPC mode until the block executor takes ownership of the meter.
     fn default() -> Self {
         Self {
             context: None,
             meter: None,
-            derive_anchor_ctx: true,
             reset_zk_gas_per_transact: true,
             unmetered_system_call: false,
         }
@@ -88,131 +84,11 @@ impl DerefMut for TaikoEvm<'_> {
     }
 }
 
-/// Extra context for Taiko EVM execution, used to provide additional
-/// context for Anchor transaction pre-execution checks and base fee sharing.
-#[derive(Debug, Clone, Default)]
+/// Block-wide inputs for base fee sharing and the pre-Etna anchor fee exemption.
+#[derive(Debug, Clone)]
 pub struct TaikoEvmExtraExecutionCtx {
-    /// Base-fee share percentage paid to coinbase.
-    base_fee_share_pctg: u64,
-    /// Anchor caller address used to detect anchor transactions.
-    anchor_caller_address: Address,
-    /// Anchor caller nonce used to detect anchor transactions.
-    anchor_caller_nonce: u64,
-    /// Whether the fee percentage is authoritative: the legacy anchor system call's, or Etna's
-    /// fixed share. Derived legacy replay contexts have none and must not redistribute base fees.
-    authoritative_fee_context: bool,
-    /// Whether the stored caller identity is eligible for legacy anchor exemptions.
-    legacy_anchor_eligible: bool,
-}
-
-impl TaikoEvmExtraExecutionCtx {
-    /// Creates the authoritative context of a pre-Etna block from its fee share and anchor nonce.
-    pub fn new(
-        base_fee_share_pctg: u64,
-        anchor_caller_address: Address,
-        anchor_caller_nonce: u64,
-    ) -> Self {
-        Self {
-            base_fee_share_pctg,
-            anchor_caller_address,
-            anchor_caller_nonce,
-            authoritative_fee_context: true,
-            legacy_anchor_eligible: true,
-        }
-    }
-
-    /// Creates a context derived from database state for replay-style execution paths that
-    /// never issue the anchor system call (RPC tracing and transaction replay).
-    ///
-    /// The derived context carries the anchor caller identity needed for the anchor
-    /// exemptions, but no basefee-share percentage: that value comes from block extra data,
-    /// which replay paths do not have. [`Self::has_authoritative_fee_context`] returns `false` so
-    /// fee-sharing logic can tell the two apart.
-    pub fn derived(anchor_caller_address: Address, anchor_caller_nonce: u64) -> Self {
-        Self {
-            base_fee_share_pctg: 0,
-            anchor_caller_address,
-            anchor_caller_nonce,
-            authoritative_fee_context: false,
-            legacy_anchor_eligible: true,
-        }
-    }
-
-    /// Creates authoritative block fee context without granting legacy anchor exemptions.
-    pub fn for_anchorless_block(base_fee_share_pctg: u64) -> Self {
-        Self { base_fee_share_pctg, authoritative_fee_context: true, ..Self::default() }
-    }
-
-    /// Returns whether this transaction matches an eligible legacy anchor identity.
-    pub fn matches_legacy_anchor(
-        &self,
-        caller: Address,
-        nonce: u64,
-        to: Option<Address>,
-        treasury: Address,
-    ) -> bool {
-        self.legacy_anchor_eligible &&
-            self.anchor_caller_address == caller &&
-            self.anchor_caller_nonce == nonce &&
-            to == Some(treasury)
-    }
-
-    /// Returns whether the fee percentage is authoritative, including an explicit zero.
-    pub fn has_authoritative_fee_context(&self) -> bool {
-        self.authoritative_fee_context
-    }
-
-    /// Returns the base fee share percentage.
-    #[inline]
-    pub fn base_fee_share_pctg(&self) -> u64 {
-        self.base_fee_share_pctg
-    }
-}
-
-#[cfg(test)]
-mod test {
-    use alloy_consensus::{TxLegacy, transaction::Recovered};
-    use alloy_primitives::TxKind;
-    use evm2::{AccountInfo, evm::InMemoryDB, registry::HandlerError};
-
-    use super::*;
-    use crate::{
-        alloy::{TAIKO_GOLDEN_TOUCH_ADDRESS, TaikoAnchorEvm},
-        factory::TaikoEvmFactory,
-    };
-
-    #[test]
-    fn anchorless_context_is_not_legacy_anchor_eligible() {
-        // The default caller identity (ZERO, nonce 0) must not be treated as the anchor.
-        let treasury = Address::with_last_byte(9);
-        assert!(!TaikoEvmExtraExecutionCtx::for_anchorless_block(25).matches_legacy_anchor(
-            Address::ZERO,
-            0,
-            Some(treasury),
-            treasury,
-        ));
-    }
-
-    #[test]
-    fn test_transact_one_with_extra_execution_context() {
-        let golden = Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS);
-        let mut db = InMemoryDB::default();
-        db.insert_account_info(&golden, AccountInfo { nonce: 1, ..Default::default() });
-        let mut evm = TaikoEvmFactory.create_evm(db, Default::default());
-        evm.set_anchor_context(25).unwrap();
-        let tx = |nonce| {
-            Recovered::new_unchecked(
-                TxEnvelope::Legacy(TxLegacy {
-                    nonce,
-                    gas_limit: 1_000_000,
-                    gas_price: 1,
-                    to: TxKind::Call(golden),
-                    ..Default::default()
-                }),
-                golden,
-            )
-        };
-        assert!(matches!(evm.transact(&tx(0)), Err(HandlerError::InvalidNonce { .. })));
-        assert!(matches!(evm.transact(&tx(1)), Err(HandlerError::InsufficientFunds { .. })));
-    }
+    /// Percentage of the base fee paid to the coinbase. The treasury receives the rest.
+    pub base_fee_share_pctg: u64,
+    /// Golden Touch nonce of the block's anchor transaction, or `None` in anchorless blocks.
+    pub anchor_nonce: Option<u64>,
 }

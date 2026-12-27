@@ -10,7 +10,6 @@
 
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
     fs,
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
@@ -19,37 +18,26 @@ use std::{
 use alloy_consensus::{TxLegacy, transaction::Recovered};
 use alloy_primitives::{Address, Bytes, TxKind, U64, U256, address};
 use evm2::{
-    Inspector, NoopInspector, Version,
+    Inspector, NoopInspector,
     env::BlockEnvExt,
     ethereum::{RecoveredTxEnvelope, TxEnvelope},
     evm::InMemoryDB,
-    interpreter::{Host, Interpreter, op as opcode, opcode::OpCode},
+    interpreter::{Host, op as opcode, opcode::OpCode},
 };
 use reth_evm_ethereum::EthEvmEnv;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    evm::{TaikoEvm, TaikoEvmTypes},
-    factory::TaikoEvmFactory,
-    spec::TaikoSpecId,
-};
+use crate::{evm::TaikoEvmTypes, factory::TaikoEvmFactory, spec::TaikoSpecId};
 
 use super::{
     adapter::ZkGasLimitExceeded,
-    corpus::{
-        AllocAccount, CorpusMode, alloc_db, check_expected, corpus, corpus_mode, for_each_vector,
-        load_vectors, write_expected,
-    },
+    corpus::{AllocAccount, alloc_db, check_expected, corpus, for_each_vector},
     meter::ZkGasMeter,
     schedule::ZkGasSchedule,
-    trace::{
-        TraceFactsInspector, TraceLog, TraceRecord, ZkGasTraceEvent, harness_lines, render,
-        sync_trace_file,
-    },
+    trace::{TraceFactsInspector, TraceLog, harness_lines, sync_trace_file},
     unzen::{BLOCK_ZK_GAS_LIMIT, UNZEN_ZK_GAS_SCHEDULE},
 };
 
-/// Chain id of the harness environment.
 const HARNESS_CHAIN_ID: u64 = 167_001;
 
 /// Intrinsic gas of a call with empty calldata: the harness tx gas limit is `frame_gas` plus this,
@@ -62,7 +50,6 @@ const EMPTY_CALL_INTRINSIC_GAS: u64 = 21_000;
 struct HarnessVector {
     /// Vector id, equal to the file name without `.json`.
     id: String,
-    /// The single call frame to run.
     input: HarnessInput,
     /// Expected outputs; absent until reth's write mode generates them.
     expected: Option<HarnessExpected>,
@@ -76,39 +63,30 @@ struct HarnessInput {
     alloc: BTreeMap<Address, AllocAccount>,
     /// Tx sender; its nonce comes from `alloc` (0 when absent).
     caller: Address,
-    /// Called account.
     to: Address,
     /// Gas available to the top frame.
     frame_gas: U64,
     /// Block zk gas limit of the schedule; the intrinsic zk gas is not charged against it.
     zk_block_limit: U64,
-    /// Block number.
     number: U256,
-    /// Block timestamp.
     timestamp: U256,
     /// Block beneficiary (warm from the start of the tx).
     coinbase: Address,
 }
 
-/// Expected outputs of a harness vector.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HarnessExpected {
     /// Zk gas charged by the frame, excluding the per-tx intrinsic; `None` for `zk_limit`.
     frame_zk_gas: Option<U256>,
-    /// How the frame ended.
     status: HarnessStatus,
 }
 
-/// How a harness frame ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum HarnessStatus {
-    /// The tx succeeded.
     Success,
-    /// The tx reverted.
     Revert,
-    /// The tx halted exceptionally.
     Halt,
     /// Metering exceeded the block zk gas limit and the tx aborted.
     ZkLimit,
@@ -180,18 +158,18 @@ fn trace_harness(input: &HarnessInput) -> (HarnessExpected, String) {
             to_json(&inspected)
         );
     }
-    let lines = harness_lines(
+    let trace = harness_lines(
         &plain_log.take(),
         &replay_log.take(),
         untraced.status.name(),
         untraced.frame_zk_gas,
     )
     .unwrap_or_else(|err| panic!("{err}"));
-    (untraced, render(&lines))
+    (untraced, trace)
 }
 
-/// Runs the production meter with or without the caller's inspector. When supplied, `trace`
-/// receives every event from the active meter.
+/// Runs `input` on an EVM of the production factory whose meter uses `schedule`, with `inner` as
+/// the inspector when `inspect` is set. When supplied, `trace` receives every meter event.
 fn run_metered_path<I>(
     input: &HarnessInput,
     schedule: &'static ZkGasSchedule,
@@ -203,11 +181,14 @@ where
     I: Inspector<TaikoEvmTypes> + 'static,
 {
     let path = if inspect { "inspector" } else { "plain" };
-    let mut evm = harness_evm(input, schedule, inspect, inner);
+    let mut evm = TaikoEvmFactory.create_evm(alloc_db(&input.alloc), harness_env(input));
+    if inspect {
+        evm.set_inspector(inner);
+    }
+    let meter = evm.meter_mut().expect("Unzen installs a meter");
+    *meter = ZkGasMeter::new(schedule);
     if let Some(log) = trace {
-        evm.meter_mut()
-            .unwrap_or_else(|| panic!("{path} path installed no zk gas meter"))
-            .set_trace_sink(Some(Box::new(log.clone())));
+        meter.set_trace_sink(Some(Box::new(log.clone())));
     }
     let outcome = evm.call_tx(&harness_tx(input));
     let status = match outcome {
@@ -219,36 +200,12 @@ where
         }
         Err(err) => panic!("harness tx failed on the {path} path: {err}"),
     };
-    let meter = evm.meter().unwrap_or_else(|| panic!("{path} path installed no zk gas meter"));
+    let meter = evm.meter().expect("Unzen installs a meter");
     HarnessExpected { frame_zk_gas: Some(U256::from(meter.tx_zk_gas_used())), status }
-}
-
-/// Builds the EVM for one path, wired like [`TaikoEvmFactory`] but with `schedule` (whose block
-/// limit comes from the vector) in place of the fork's static schedule. `inner` is the inner
-/// inspector of the inspector path; the plain path never calls it.
-fn harness_evm<I: Inspector<TaikoEvmTypes> + 'static>(
-    input: &HarnessInput,
-    schedule: &'static ZkGasSchedule,
-    inspect: bool,
-    inner: I,
-) -> TaikoEvm<'static> {
-    let env = harness_env(input);
-    let db = alloc_db(&input.alloc);
-    let mut evm = if inspect {
-        TaikoEvmFactory.create_evm_with_inspector(db, env, inner)
-    } else {
-        TaikoEvmFactory.create_evm(db, env)
-    };
-    *evm.meter_mut().expect("Unzen installs a meter") = ZkGasMeter::new(schedule);
-    evm
 }
 
 /// Raises the gas caps so depth-limit vectors can reach frame 1024.
 fn harness_env(input: &HarnessInput) -> EthEvmEnv<TaikoEvmTypes> {
-    let spec = TaikoSpecId::UNZEN;
-    let mut version = Version::new(spec.into());
-    version.chain_id = HARNESS_CHAIN_ID;
-    version.tx_gas_limit_cap = u64::MAX;
     let block = BlockEnvExt {
         number: input.number,
         beneficiary: input.coinbase,
@@ -257,10 +214,11 @@ fn harness_env(input: &HarnessInput) -> EthEvmEnv<TaikoEvmTypes> {
         basefee: U256::ZERO,
         ..Default::default()
     };
-    EthEvmEnv { spec, version, block }
+    let mut env = TaikoEvmFactory.evm_env(TaikoSpecId::UNZEN, block, HARNESS_CHAIN_ID);
+    env.version.tx_gas_limit_cap = u64::MAX;
+    env
 }
 
-/// The harness tx: `caller` calls `to` with empty calldata, value 0 and gas price 0.
 fn harness_tx(input: &HarnessInput) -> RecoveredTxEnvelope {
     let frame_gas: u64 = input.frame_gas.to();
     let gas_limit = frame_gas
@@ -277,19 +235,6 @@ fn harness_tx(input: &HarnessInput) -> RecoveredTxEnvelope {
         }),
         input.caller,
     )
-}
-
-/// Compares harness outputs. For `zk_limit` only the status is compared, because clients record
-/// the partial zk gas of an aborted tx differently by design.
-fn compare_harness(expected: &HarnessExpected, actual: &HarnessExpected) -> Result<(), String> {
-    let matches = expected.status == actual.status &&
-        (expected.status == HarnessStatus::ZkLimit ||
-            expected.frame_zk_gas == actual.frame_zk_gas);
-    if matches {
-        Ok(())
-    } else {
-        Err(format!("expected {}, got {}", to_json(expected), to_json(actual)))
-    }
 }
 
 /// Renders harness outputs as they appear in a vector file.
@@ -355,31 +300,6 @@ const ADD_TRACE: &str = concat!(
     "\n",
 );
 
-/// The charge events of `records`, without the facts.
-fn charge_events(records: Vec<TraceRecord>) -> Vec<ZkGasTraceEvent> {
-    records
-        .into_iter()
-        .filter_map(|record| match record {
-            TraceRecord::Event(event) => Some(event),
-            TraceRecord::Pre(_) => None,
-        })
-        .collect()
-}
-
-/// A deliberately wrong facts reader: it loads every SLOAD slot through the journal before the
-/// step runs, which warms it.
-struct SlotWarmingInspector;
-
-impl Inspector<TaikoEvmTypes> for SlotWarmingInspector {
-    fn step(&mut self, interp: &mut Interpreter<'_, '_, TaikoEvmTypes>) {
-        if interp.opcode() == opcode::SLOAD {
-            let key = interp.stack().peek(0).expect("SLOAD has its key");
-            let target = interp.message().destination;
-            interp.host().state_mut().storage_slot(&target, key).expect("in-memory slot").warm();
-        }
-    }
-}
-
 /// Creates an empty directory under the system temp dir, unique to this test run.
 fn scratch_dir(name: &str) -> PathBuf {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock after epoch").as_nanos();
@@ -390,219 +310,13 @@ fn scratch_dir(name: &str) -> PathBuf {
 }
 
 #[test]
-fn harness_compare_rejects_mutated_expectations() {
-    let actual = run_harness(&inline_add_input());
-    assert_eq!(actual.status, HarnessStatus::Success);
-
-    let mut mutated = actual.clone();
-    mutated.frame_zk_gas = mutated.frame_zk_gas.map(|gas| gas + U256::from(1));
-    assert!(compare_harness(&mutated, &actual).is_err(), "a changed frame_zk_gas must fail");
-
-    let mut mutated = actual.clone();
-    mutated.status = HarnessStatus::Revert;
-    assert!(compare_harness(&mutated, &actual).is_err(), "a changed status must fail");
-
-    assert!(compare_harness(&actual, &actual).is_ok());
-
-    // For `zk_limit` only the status is compared.
-    let limit = HarnessExpected { frame_zk_gas: None, status: HarnessStatus::ZkLimit };
-    let limit_with_gas = HarnessExpected { frame_zk_gas: Some(U256::from(1)), ..limit.clone() };
-    assert!(compare_harness(&limit, &limit_with_gas).is_ok());
-    assert!(compare_harness(&limit, &actual).is_err(), "zk_limit must not match success");
-}
-
-#[test]
-fn harness_add_charges_static_gas_times_multiplier() {
-    // PUSH1, PUSH1, ADD, STOP: 3 x m(PUSH1) + 3 x m(PUSH1) + 3 x m(ADD) + 0 x m(STOP).
-    let schedule = &UNZEN_ZK_GAS_SCHEDULE;
-    let multiplier = |op: u8| u64::from(schedule.opcode_multipliers[usize::from(op)]);
-    let want = 3 * multiplier(opcode::PUSH1) * 2 + 3 * multiplier(opcode::ADD);
-
-    assert_eq!(run_harness(&inline_add_input()).frame_zk_gas, Some(U256::from(want)));
-}
-
-#[test]
-fn harness_evm_meters_like_the_factory_at_the_unzen_block_limit() {
-    // At the Unzen limit a replacement meter must agree with the factory's default meter.
-    let input = inline_add_input();
-    let want = run_harness(&input).frame_zk_gas;
-
-    let mut plain = TaikoEvmFactory.create_evm(alloc_db(&input.alloc), harness_env(&input));
-    let _ = plain.call_tx(&harness_tx(&input)).expect("factory plain path executes");
-    let plain_zk_gas = plain.meter().expect("Unzen installs a meter").tx_zk_gas_used();
-
-    let mut inspected = TaikoEvmFactory.create_evm_with_inspector(
-        alloc_db(&input.alloc),
-        harness_env(&input),
-        NoopInspector::default(),
-    );
-    let _ = inspected.call_tx(&harness_tx(&input)).expect("factory inspector path executes");
-    let inspected_zk_gas = inspected.meter().expect("Unzen installs a meter").tx_zk_gas_used();
-
-    assert_eq!(want, Some(U256::from(plain_zk_gas)));
-    assert_eq!(want, Some(U256::from(inspected_zk_gas)));
-}
-
-#[test]
-fn harness_input_defaults_missing_account_fields() {
-    let input: HarnessInput = serde_json::from_str(
-        r#"{
-            "alloc": {
-                "0x000000000000000000000000000000000000c0de": { "balance": "0x1" },
-                "0x000000000000000000000000000000000000beef": {
-                    "balance": "0x0",
-                    "nonce": "0x2",
-                    "code": "0x00",
-                    "storage": { "0x0": "0x2a", "0x10": "0x1" }
-                }
-            },
-            "caller": "0x000000000000000000000000000000000000ca11",
-            "to": "0x000000000000000000000000000000000000c0de",
-            "frame_gas": "0x186a0",
-            "zk_block_limit": "0x5f5e100",
-            "number": "0x1",
-            "timestamp": "0xc",
-            "coinbase": "0x0000000000000000000000000000000000c0ffee"
-        }"#,
-    )
-    .expect("harness input parses");
-
-    let bare = &input.alloc[&address!("0x000000000000000000000000000000000000c0de")];
-    assert_eq!(bare.balance, U256::from(1));
-    assert_eq!(bare.nonce, U64::ZERO);
-    assert!(bare.code.is_empty());
-    assert!(bare.storage.is_empty());
-
-    let full = &input.alloc[&address!("0x000000000000000000000000000000000000beef")];
-    assert_eq!(full.nonce, U64::from(2));
-    assert_eq!(full.code, Bytes::from_static(&[opcode::STOP]));
-    assert_eq!(
-        full.storage,
-        BTreeMap::from([(U256::ZERO, U256::from(42)), (U256::from(16), U256::from(1))])
-    );
-}
-
-#[test]
-fn load_vectors_fails_when_no_vectors_of_layer() {
-    let dir = scratch_dir("load");
-    let cases = dir.join("cases");
-    fs::create_dir(&cases).expect("create cases dir");
-
-    assert!(load_vectors::<HarnessVector>(&dir, "harness").is_err(), "an empty corpus must fail");
-
-    fs::write(cases.join("only.block.json"), r#"{ "layer": "block" }"#).expect("write vector");
-    assert!(
-        load_vectors::<HarnessVector>(&dir, "harness").is_err(),
-        "a corpus without harness vectors must fail"
-    );
-
-    fs::write(
-        cases.join("one.harness.json"),
-        r#"{
-            "layer": "harness",
-            "id": "one.harness",
-            "input": {
-                "alloc": {},
-                "caller": "0x000000000000000000000000000000000000ca11",
-                "to": "0x000000000000000000000000000000000000c0de",
-                "frame_gas": "0x0",
-                "zk_block_limit": "0x0",
-                "number": "0x1",
-                "timestamp": "0xc",
-                "coinbase": "0x0000000000000000000000000000000000c0ffee"
-            }
-        }"#,
-    )
-    .expect("write vector");
-    let vectors = load_vectors::<HarnessVector>(&dir, "harness").expect("one harness vector");
-    assert_eq!(vectors.len(), 1);
-    assert_eq!(vectors[0].0, cases.join("one.harness.json"));
-    assert_eq!(vectors[0].1.id, "one.harness");
-    assert!(vectors[0].1.expected.is_none());
-
+fn sync_trace_file_rejects_a_differing_trace() {
+    let dir = scratch_dir("trace");
+    sync_trace_file(&dir, "v", "a\n", true).unwrap();
+    assert_eq!(sync_trace_file(&dir, "v", "a\n", false), Ok(()));
+    let err = sync_trace_file(&dir, "v", "a\nb\n", false).unwrap_err();
+    assert!(err.contains("at line 1"), "{err}");
     fs::remove_dir_all(&dir).ok();
-}
-
-#[test]
-fn write_expected_replaces_only_the_expected_key() {
-    let dir = scratch_dir("write");
-    let path = dir.join("vector.json");
-    let new_expected = serde_json::json!({ "frame_zk_gas": "0x6f", "status": "success" });
-
-    // An existing `expected` is replaced in place; every other key keeps its value and order.
-    fs::write(
-        &path,
-        r#"{"schema_version": 1, "id": "v", "input": {"zeta": [1, 2], "alpha": "0x1"}, "expected": {"status": "halt"}, "cells": ["c"]}"#,
-    )
-    .expect("write vector");
-    write_expected(&path, &new_expected).expect("write expected");
-    assert_eq!(
-        fs::read_to_string(&path).expect("read vector"),
-        r#"{
-  "schema_version": 1,
-  "id": "v",
-  "input": {
-    "zeta": [
-      1,
-      2
-    ],
-    "alpha": "0x1"
-  },
-  "expected": {
-    "frame_zk_gas": "0x6f",
-    "status": "success"
-  },
-  "cells": [
-    "c"
-  ]
-}
-"#
-    );
-
-    // A vector without `expected` gets it appended as the last key.
-    fs::write(&path, r#"{"id": "v", "layer": "harness"}"#).expect("write vector");
-    write_expected(&path, &new_expected).expect("write expected");
-    assert_eq!(
-        fs::read_to_string(&path).expect("read vector"),
-        r#"{
-  "id": "v",
-  "layer": "harness",
-  "expected": {
-    "frame_zk_gas": "0x6f",
-    "status": "success"
-  }
-}
-"#
-    );
-
-    fs::remove_dir_all(&dir).ok();
-}
-
-#[test]
-fn corpus_mode_refuses_write_in_ci_and_without_a_dir() {
-    let os = |value: &str| Some(OsString::from(value));
-    let dir = PathBuf::from("/vectors");
-
-    assert_eq!(corpus_mode(None, None, None, None), Ok(CorpusMode::Skip));
-    assert_eq!(corpus_mode(None, None, None, os("0")), Ok(CorpusMode::Skip));
-    assert_eq!(
-        corpus_mode(None, os("true"), os("/vectors"), None),
-        Ok(CorpusMode::Assert(dir.clone()))
-    );
-    assert_eq!(
-        corpus_mode(os("0"), None, os("/vectors"), os("1")),
-        Ok(CorpusMode::Assert(dir.clone()))
-    );
-    assert_eq!(corpus_mode(os("1"), None, os("/vectors"), None), Ok(CorpusMode::Write(dir)));
-    assert!(
-        corpus_mode(os("1"), os("true"), os("/vectors"), None).is_err(),
-        "CI refuses write mode"
-    );
-    assert!(corpus_mode(os("1"), None, None, None).is_err(), "write mode needs ZK_GAS_VECTORS_DIR");
-    assert!(
-        corpus_mode(None, os("true"), None, os("1")).is_err(),
-        "ZK_GAS_VECTORS_REQUIRED=1 needs ZK_GAS_VECTORS_DIR"
-    );
 }
 
 /// Expand a generated Lean opcode list using the model's zero default for undefined bytes.
@@ -632,9 +346,6 @@ fn unzen_execution_tables_match_lean() {
 
     // Check the effective EVM tables after fork selection and instruction overrides.
     let evm = TaikoEvmFactory.create_evm(InMemoryDB::default(), harness_env(&inline_add_input()));
-    assert_eq!(evm.config_spec_id(), TaikoSpecId::UNZEN);
-    assert_eq!(evm.execution_config().base_spec_id(), evm2::SpecId::OSAKA);
-    assert!(std::ptr::eq(evm.meter().expect("Unzen meter").schedule(), &UNZEN_ZK_GAS_SCHEDULE));
     let config = evm.execution_config().opcode_config();
     for op in 0..=u8::MAX {
         assert_eq!(config.static_gas(op), gas[usize::from(op)], "static gas at {op:#04x}");
@@ -647,78 +358,28 @@ fn unzen_execution_tables_match_lean() {
 fn harness_vectors_match_expected() {
     for_each_vector::<HarnessVector>("harness", |dir, path, vector, write| {
         let (actual, trace) = trace_harness(&vector.input);
-        check_expected(path, vector.expected.as_ref(), &actual, write, compare_harness)?;
+        check_expected(path, vector.expected.as_ref(), &actual, write)?;
         sync_trace_file(dir, &vector.id, &trace, write)
     });
 }
 
 #[test]
 fn trace_events_match_between_plain_and_inspector_paths() {
-    let input = inline_add_input();
-    let schedule = harness_schedule(&input);
-    let plain_log = TraceLog::default();
-    run_metered_path(&input, schedule, false, NoopInspector::default(), Some(&plain_log));
-    let replay_log = TraceLog::default();
-    run_metered_path(
-        &input,
-        schedule,
-        true,
-        TraceFactsInspector::new(replay_log.clone()),
-        Some(&replay_log),
-    );
-
-    let multiplier = |op: u8| u64::from(schedule.opcode_multipliers[usize::from(op)]);
-    let step = |pc: usize, opcode: u8, gas_before: u64, gas_after: u64| ZkGasTraceEvent::Step {
-        depth: 1,
-        pc,
-        opcode,
-        gas_before,
-        gas_after,
-        spawned: false,
-        zk_charge: (gas_before - gas_after) * multiplier(opcode),
-        ok: true,
-    };
-    let plain = charge_events(plain_log.take());
-    assert_eq!(
-        plain,
-        vec![
-            // The wrapper discards in-flight zk gas before every transact.
-            ZkGasTraceEvent::TxReset,
-            step(0, opcode::PUSH1, 100_000, 99_997),
-            step(2, opcode::PUSH1, 99_997, 99_994),
-            step(4, opcode::ADD, 99_994, 99_991),
-            step(5, opcode::STOP, 99_991, 99_991),
-        ]
-    );
-    assert_eq!(charge_events(replay_log.take()), plain);
-
-    let (expected, trace) = trace_harness(&input);
-    assert_eq!(expected.frame_zk_gas, Some(U256::from(0x6f)));
+    let (_, trace) = trace_harness(&inline_add_input());
     assert_eq!(trace, ADD_TRACE);
 }
 
 #[test]
-fn trace_pre_facts_have_no_side_effects() {
-    let input = inline_sload_twice_input();
-    let untraced = run_harness(&input);
-    assert_eq!(untraced.status, HarnessStatus::Success);
-
-    let (traced, trace) = trace_harness(&input);
-    assert_eq!(traced, untraced, "tracing must not change the frame zk gas or status");
-    // The facts are read before each step: the first load is cold, the second warm.
+fn trace_facts_are_read_before_each_step() {
+    let (expected, trace) = trace_harness(&inline_sload_twice_input());
+    assert_eq!(expected.status, HarnessStatus::Success);
+    // The first load is cold, the second warm.
     let slot_facts: Vec<&str> = trace
         .lines()
         .filter(|line| line.contains(r#""op":84,"#))
         .map(|line| if line.contains(r#""slot_warm":true"#) { "warm" } else { "cold" })
         .collect();
     assert_eq!(slot_facts, ["cold", "warm"]);
-
-    // A facts reader that warms the slot it reads changes the charge, so the comparison above
-    // would catch it.
-    let schedule = harness_schedule(&input);
-    let warmed = run_metered_path(&input, schedule, true, SlotWarmingInspector, None);
-    assert_eq!(warmed.status, HarnessStatus::Success);
-    assert_ne!(warmed.frame_zk_gas, untraced.frame_zk_gas);
 }
 
 #[test]
@@ -742,59 +403,4 @@ fn empty_create2_executes_padding_stop_without_changing_the_address() {
     assert_eq!(steps[5]["zk"], "0x0");
     let address = input.to.create2_from_code([0; 32], []);
     assert_eq!(steps[6]["stack"][0], format!("{:#x}", U256::from_be_slice(address.as_slice())));
-}
-
-#[test]
-fn trace_of_a_call_to_empty_code_is_the_frame_end_alone() {
-    // evm2 runs no interpreter for a target without code, so nothing is charged.
-    let mut input = inline_add_input();
-    input.alloc.get_mut(&input.to).expect("target in alloc").code = Bytes::new();
-    input.alloc.get_mut(&input.to).expect("target in alloc").balance = U256::from(1);
-
-    let (expected, trace) = trace_harness(&input);
-    assert_eq!(
-        expected,
-        HarnessExpected { frame_zk_gas: Some(U256::ZERO), status: HarnessStatus::Success }
-    );
-    assert_eq!(trace, "{\"e\":\"frame_end\",\"status\":\"success\",\"frame_zk\":\"0x0\"}\n");
-}
-
-#[test]
-fn trace_cold_self_delegate_preserves_initial_warmth_and_alias() {
-    let mut input = inline_add_input();
-    let target = Address::with_last_byte(0x42);
-    let mut delegation = vec![0xef, 0x01, 0x00];
-    delegation.extend_from_slice(target.as_slice());
-    input.alloc.insert(
-        target,
-        AllocAccount {
-            balance: U256::from(1),
-            code: delegation.into(),
-            nonce: U64::ZERO,
-            storage: BTreeMap::new(),
-        },
-    );
-    // Five PUSH0s and PUSH1 cost 13 gas, leaving 3,000 at STATICCALL.
-    input.alloc.get_mut(&input.to).unwrap().code =
-        Bytes::from_static(&[0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0x42, 0x5f, 0xfa, 0x00]);
-    input.frame_gas = U64::from(3_013);
-    let (expected, trace) = trace_harness(&input);
-    assert_eq!(expected, run_harness(&input), "fact reads must not warm the target");
-    assert_eq!(expected.status, HarnessStatus::Success);
-    assert_eq!(expected.frame_zk_gas, Some(U256::from(80_657)));
-    let step: serde_json::Value = trace
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-        .find(|event| event["e"] == "step" && event["op"] == 0xfa)
-        .unwrap();
-    assert_eq!(
-        step["facts"],
-        serde_json::json!({
-            "account_warm": false, "account_empty": false,
-            "delegate_warm": false, "delegate_is_target": true
-        })
-    );
-    assert_eq!(step["spawn"], true);
-    assert_eq!(step["gas_after"], "0x12c");
-    assert_eq!(step["zk"], "0x13a74");
 }

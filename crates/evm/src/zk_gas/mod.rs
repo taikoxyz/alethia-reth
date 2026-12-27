@@ -2,7 +2,6 @@
 
 pub mod adapter;
 pub mod meter;
-/// Unzen instruction overrides and gas accounting for exceptional halts.
 pub(crate) mod operands;
 pub mod schedule;
 #[cfg(any(test, feature = "zk-gas-trace"))]

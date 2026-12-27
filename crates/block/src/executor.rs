@@ -38,10 +38,6 @@ use std::sync::Arc;
 
 use crate::factory::TaikoBlockExecutionCtx;
 pub use alethia_reth_evm::zk_gas::adapter::ZkGasLimitExceeded;
-use alethia_reth_evm::{
-    alloy::{TaikoAnchorEvm, TaikoSystemCallEvm, TaikoZkGasEvm},
-    zk_gas::meter::ZkGasOutcome,
-};
 use alethia_reth_primitives::{
     decode_shasta_basefee_sharing_pctg,
     etna::{
@@ -171,14 +167,13 @@ pub struct TaikoBlockExecutor<'a> {
 }
 
 impl<'a> TaikoBlockExecutor<'a> {
-    /// Takes over anchor initialization and transaction-level zk gas accounting from replay mode.
+    /// Takes over transaction-level zk gas accounting from the EVM.
     pub fn new(
         mut evm: TaikoEvm<'a>,
         ctx: TaikoBlockExecutionCtx,
         spec: Arc<TaikoChainSpec>,
         receipt_builder: RethReceiptBuilder,
     ) -> Self {
-        evm.set_anchor_ctx_derivation_enabled(false);
         evm.set_per_transact_zk_gas_reset_enabled(false);
         let state = evm.version().feature(EvmFeatures::EIP8037).then_some(0);
         Self {
@@ -194,50 +189,35 @@ impl<'a> TaikoBlockExecutor<'a> {
         }
     }
 
-    /// Synchronizes the finalized zk gas total from the EVM meter into the execution
-    /// context that the assembler later reads.
-    fn sync_finalized_block_zk_gas(&self) {
-        if let Some(zk_gas) = self.evm.block_zk_gas_used() {
-            self.ctx.set_finalized_block_zk_gas(zk_gas);
-        }
-    }
-
     /// Reserves finalized block zk gas without executing or committing a transaction.
     ///
     /// This supports simulations that need to preserve budget for a mandatory transaction they
     /// cannot execute. Only Unzen EVMs have a meter; elsewhere the reservation is a successful
     /// no-op.
     pub fn reserve_block_zk_gas(&mut self, amount: u64) -> Result<(), BlockExecutionError> {
-        match self.evm.reserve_block_zk_gas(amount) {
-            Ok(Some(zk_gas)) => self.ctx.set_finalized_block_zk_gas(zk_gas),
-            Ok(None) => {}
-            Err(ZkGasOutcome::LimitExceeded) => {
-                return Err(BlockExecutionError::other(ZkGasLimitExceeded));
-            }
+        if let Some(meter) = self.evm.meter_mut() {
+            meter
+                .reserve_block_budget(amount)
+                .map_err(|_| BlockExecutionError::other(ZkGasLimitExceeded))?;
+            self.ctx.set_finalized_block_zk_gas(meter.block_zk_gas_used());
         }
         Ok(())
     }
 
-    /// Discards any in-flight zk gas for the current transaction while preserving the committed
-    /// block total.
-    fn reset_current_transaction_zk_gas(&mut self) {
-        self.evm.reset_transaction_zk_gas();
-        self.sync_finalized_block_zk_gas();
-    }
-
     /// Commits the current transaction's zk gas before publishing any of its state.
     fn commit_current_transaction_zk_gas(&mut self) -> Result<(), BlockExecutionError> {
-        match self.evm.commit_transaction_zk_gas() {
-            Ok(Some(zk_gas)) => self.ctx.set_finalized_block_zk_gas(zk_gas),
-            Ok(None) => {}
-            Err(ZkGasOutcome::LimitExceeded) => return Err(self.exhaust_zk_gas()),
+        if let Some(meter) = self.evm.meter_mut() {
+            if meter.commit_transaction().is_err() {
+                return Err(self.exhaust_zk_gas());
+            }
+            self.ctx.set_finalized_block_zk_gas(meter.block_zk_gas_used());
         }
         Ok(())
     }
 
     /// Discards this transaction's zk gas and returns the overflow error.
     fn exhaust_zk_gas(&mut self) -> BlockExecutionError {
-        self.reset_current_transaction_zk_gas();
+        self.evm.reset_transaction_zk_gas();
         BlockExecutionError::other(ZkGasLimitExceeded)
     }
 
@@ -467,7 +447,7 @@ impl TxSelectionExecutor for TaikoBlockExecutor<'_> {
 
     /// Asks the EVM meter whether the finalized block budget covers one more intrinsic charge.
     fn can_fit_another_transaction_zk_gas(&self) -> bool {
-        self.evm.can_fit_tx_intrinsic_zk_gas()
+        self.evm.meter().is_none_or(|meter| meter.can_fit_tx_intrinsic())
     }
 }
 
@@ -581,11 +561,13 @@ impl<'a> BlockExecutor for TaikoBlockExecutor<'a> {
         self.validate_transaction_gas_limit(tx.tx().gas_limit())?;
         self.set_transaction_block_access_index();
 
-        self.reset_current_transaction_zk_gas();
+        self.evm.reset_transaction_zk_gas();
 
         // Unzen charges the intrinsic for every included transaction, even on REVERT or halt
         // (taikoxyz/taiko-mono#21669). Discarded candidates pay nothing.
-        if let Err(ZkGasOutcome::LimitExceeded) = self.evm.charge_tx_intrinsic_zk_gas() {
+        if let Some(meter) = self.evm.meter_mut() &&
+            meter.charge_tx_intrinsic().is_err()
+        {
             return Err(self.exhaust_zk_gas());
         }
 
@@ -595,15 +577,10 @@ impl<'a> BlockExecutor for TaikoBlockExecutor<'a> {
                 return Err(self.exhaust_zk_gas());
             }
             Err(err) => {
-                self.reset_current_transaction_zk_gas();
+                self.evm.reset_transaction_zk_gas();
                 return Err(map_transaction_error(err, tx.tx().trie_hash()));
             }
         };
-
-        // Report overflow before any selection callback sees a result it cannot commit.
-        if self.evm.transaction_zk_gas_commit_would_exceed() {
-            return Err(self.exhaust_zk_gas());
-        }
 
         Ok(EthTransactionResultWithState::new(
             result,
@@ -657,7 +634,6 @@ impl<'a> BlockExecutor for TaikoBlockExecutor<'a> {
     fn finish_with_prepared_block_access_list(
         mut self,
     ) -> Result<(BlockExecutionOutput<Receipt>, Option<Bal>), BlockExecutionError> {
-        self.sync_finalized_block_zk_gas();
         self.validate_expected_zk_gas_difficulty()?;
         let bal = self.evm.state_mut().take_bal_builder();
         let result = BlockExecutionResult {
@@ -1512,7 +1488,6 @@ mod test {
     fn executor_discards_limit_exceeded_tx() {
         let ctx = unzen_execution_ctx();
         let mut executor = unzen_executor(db_with_contracts(&[(BENCH_CALLER, 0)]), ctx.clone());
-        assert_eq!(executor.evm().block_zk_gas_used(), Some(0));
 
         let gas_used = executor
             .execute_transaction(recovered_tx(BENCH_CALLER, BENCH_SUCCESS_TARGET, 0, 1))

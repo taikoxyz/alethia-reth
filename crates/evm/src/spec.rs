@@ -1,11 +1,8 @@
 //! Taiko hardfork spec identifiers for EVM feature gating.
-use core::str::FromStr;
-use evm2::{ParseSpecIdError, SpecId};
+use evm2::SpecId;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[allow(non_camel_case_types)]
 /// Taiko network hardfork identifiers ordered by activation.
 pub enum TaikoSpecId {
     /// Genesis chain spec for the Taiko network (pre-Ontake fork)
@@ -46,117 +43,25 @@ impl From<TaikoSpecId> for SpecId {
     }
 }
 
-impl FromStr for TaikoSpecId {
-    /// Unrecognized fork name.
-    type Err = ParseSpecIdError;
-
-    /// Resolves the canonical, case-sensitive Taiko fork names.
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            name::GENESIS => Ok(TaikoSpecId::GENESIS),
-            name::ONTAKE => Ok(TaikoSpecId::ONTAKE),
-            name::PACAYA => Ok(TaikoSpecId::PACAYA),
-            name::SHASTA => Ok(TaikoSpecId::SHASTA),
-            name::UNZEN => Ok(TaikoSpecId::UNZEN),
-            name::ETNA => Ok(TaikoSpecId::ETNA),
-            _ => Err(ParseSpecIdError),
-        }
-    }
-}
-
-impl From<TaikoSpecId> for &'static str {
-    /// Converts a Taiko hardfork spec id into its canonical string identifier.
-    fn from(spec_id: TaikoSpecId) -> Self {
-        match spec_id {
-            TaikoSpecId::GENESIS => name::GENESIS,
-            TaikoSpecId::ONTAKE => name::ONTAKE,
-            TaikoSpecId::PACAYA => name::PACAYA,
-            TaikoSpecId::SHASTA => name::SHASTA,
-            TaikoSpecId::UNZEN => name::UNZEN,
-            TaikoSpecId::ETNA => name::ETNA,
-        }
-    }
-}
-
-/// String identifiers for Taiko hardforks
-pub mod name {
-    /// String name for `TaikoSpecId::GENESIS`.
-    pub const GENESIS: &str = "Genesis";
-    /// String name for `TaikoSpecId::ONTAKE`.
-    pub const ONTAKE: &str = "Ontake";
-    /// String name for `TaikoSpecId::PACAYA`.
-    pub const PACAYA: &str = "Pacaya";
-    /// String name for `TaikoSpecId::SHASTA`.
-    pub const SHASTA: &str = "Shasta";
-    /// String name for `TaikoSpecId::UNZEN`.
-    pub const UNZEN: &str = "Unzen";
-    /// String name for `TaikoSpecId::ETNA`.
-    pub const ETNA: &str = "Etna";
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::vec;
 
     #[test]
-    fn test_taiko_spec_id_eth_spec_compatibility() {
-        // Define test cases: (TaikoSpecId, enabled in ETH specs, enabled in Taiko specs)
-        let test_cases = [(
-            TaikoSpecId::PACAYA,
-            vec![
-                (SpecId::MERGE, true),
-                (SpecId::SHANGHAI, true),
-                (SpecId::CANCUN, false),
-                (SpecId::default(), false),
-            ],
-            vec![
-                (TaikoSpecId::GENESIS, true),
-                (TaikoSpecId::ONTAKE, true),
-                (TaikoSpecId::PACAYA, true),
-                (TaikoSpecId::SHASTA, false),
-                (TaikoSpecId::UNZEN, false),
-            ],
-        )];
-
-        for (taiko_spec, eth_tests, taiko_tests) in test_cases {
-            // Test ETH spec compatibility
-            for (eth_spec, expected) in eth_tests {
-                assert_eq!(
-                    taiko_spec.into_eth_spec().enables(eth_spec),
-                    expected,
-                    "{:?} should {} be enabled in ETH {:?}",
-                    taiko_spec,
-                    if expected { "" } else { "not " },
-                    eth_spec
-                );
-            }
-
-            // Test Taiko spec compatibility
-            for (other_taiko_spec, expected) in taiko_tests {
-                assert_eq!(
-                    taiko_spec.is_enabled_in(other_taiko_spec),
-                    expected,
-                    "{:?} should {} be enabled in TAIKO {:?}",
-                    taiko_spec,
-                    if expected { "" } else { "not " },
-                    other_taiko_spec
-                );
+    fn forks_are_ordered_and_map_to_their_ethereum_spec() {
+        let forks = [
+            (TaikoSpecId::GENESIS, SpecId::SHANGHAI),
+            (TaikoSpecId::ONTAKE, SpecId::SHANGHAI),
+            (TaikoSpecId::PACAYA, SpecId::SHANGHAI),
+            (TaikoSpecId::SHASTA, SpecId::SHANGHAI),
+            (TaikoSpecId::UNZEN, SpecId::OSAKA),
+            (TaikoSpecId::ETNA, SpecId::AMSTERDAM),
+        ];
+        for (i, (fork, eth_spec)) in forks.into_iter().enumerate() {
+            assert_eq!(SpecId::from(fork), eth_spec, "{fork:?}");
+            for (j, (other, _)) in forks.into_iter().enumerate() {
+                assert_eq!(fork.is_enabled_in(other), j <= i, "{fork:?} {other:?}");
             }
         }
-    }
-
-    #[test]
-    fn test_unzen_spec_id_mappings() {
-        assert_eq!(TaikoSpecId::from_str(name::UNZEN).unwrap(), TaikoSpecId::UNZEN);
-        assert_eq!(<&str>::from(TaikoSpecId::UNZEN), name::UNZEN);
-        assert_eq!(SpecId::from(TaikoSpecId::UNZEN), SpecId::OSAKA);
-    }
-
-    #[test]
-    fn test_etna_spec_id_mappings() {
-        assert_eq!(TaikoSpecId::from_str(name::ETNA).unwrap(), TaikoSpecId::ETNA);
-        assert_eq!(<&str>::from(TaikoSpecId::ETNA), name::ETNA);
-        assert_eq!(SpecId::from(TaikoSpecId::ETNA), SpecId::AMSTERDAM);
     }
 }

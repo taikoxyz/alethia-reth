@@ -51,11 +51,7 @@ use alethia_reth_consensus::validation::{
 use alethia_reth_evm::{
     evm::TaikoEvmTypes,
     zk_gas::{
-        adapter::ZK_GAS_LIMIT_ERR,
-        trace::{
-            TraceFactsInspector, TraceLog, TraceRecord, TxEndStatus, block_tx_lines, render,
-            sync_trace_file,
-        },
+        trace::{TraceFactsInspector, TraceLog, TraceRecord, block_tx_lines, sync_trace_file},
         unzen::TX_INTRINSIC_ZK_GAS,
     },
 };
@@ -224,7 +220,7 @@ fn run_block_traced(input: &BlockInput) -> (BlockExpected, String) {
     let import_extended = built.truncated_at.map(|index| {
         match import(input, &parent, &state, &with_extra_tx(&built.block, &txs[index])) {
             Ok(()) => panic!("reth import accepted the built block plus truncated tx {index}"),
-            Err(err) if err.ends_with(ZK_GAS_LIMIT_ERR) => REJECT.to_owned(),
+            Err(err) if err.ends_with("zk gas limit exceeded") => REJECT.to_owned(),
             Err(err) => panic!(
                 "reth import rejected the built block plus truncated tx {index} for a reason \
                  other than the zk gas limit: {err}"
@@ -260,17 +256,10 @@ fn run_block_traced(input: &BlockInput) -> (BlockExpected, String) {
             built.outcomes
         );
     }
-    let mut lines = Vec::new();
-    for (index, outcome) in built.outcomes.iter().enumerate() {
-        let status = match outcome {
-            TxOutcome::Committed { .. } => TxEndStatus::Committed,
-            TxOutcome::Skipped(_) => TxEndStatus::Skipped,
-            TxOutcome::ZkGasLimit => TxEndStatus::Aborted,
-        };
-        let tx_lines =
-            block_tx_lines(index, status, &built.tx_records[index], &replay_records[index])
-                .unwrap_or_else(|err| panic!("tx {index}: {err}"));
-        lines.extend(tx_lines);
+    let mut trace = String::new();
+    for (index, (plain, inspected)) in built.tx_records.iter().zip(&replay_records).enumerate() {
+        trace += &block_tx_lines(index, plain, inspected)
+            .unwrap_or_else(|err| panic!("tx {index}: {err}"));
     }
 
     let expected = BlockExpected {
@@ -284,7 +273,7 @@ fn run_block_traced(input: &BlockInput) -> (BlockExpected, String) {
         import_extended,
         import_wrong_difficulty: REJECT.to_owned(),
     };
-    (expected, render(&lines))
+    (expected, trace)
 }
 
 fn check_env(env: &VectorEnv) {
@@ -666,25 +655,6 @@ where
     }
 }
 
-/// Compares block outputs field by field; the error names every field that differs.
-fn compare_block(expected: &BlockExpected, actual: &BlockExpected) -> Result<(), String> {
-    if expected == actual {
-        return Ok(());
-    }
-    let (serde_json::Value::Object(want), serde_json::Value::Object(got)) = (
-        serde_json::to_value(expected).expect("block expectations serialize"),
-        serde_json::to_value(actual).expect("block expectations serialize"),
-    ) else {
-        unreachable!("block expectations serialize to JSON objects")
-    };
-    let differences: Vec<String> = want
-        .iter()
-        .filter(|(field, value)| got.get(*field) != Some(*value))
-        .map(|(field, value)| format!("{field}: expected {value}, got {}", got[field]))
-        .collect();
-    Err(differences.join("; "))
-}
-
 /// Base fee of every block vector (25,000,000 wei, the Shasta initial base fee).
 const VECTOR_BASE_FEE: u64 = 25_000_000;
 
@@ -851,7 +821,7 @@ fn block_transfer_post_state_holds_only_the_tx_effects() {
 fn block_vectors_match_expected() {
     for_each_vector::<BlockVector>("block", |dir, path, vector, write| {
         let (actual, trace) = run_block_traced(&vector.input);
-        check_expected(path, vector.expected.as_ref(), &actual, write, compare_block)?;
+        check_expected(path, vector.expected.as_ref(), &actual, write)?;
         sync_trace_file(dir, &vector.id, &trace, write)
     });
 }

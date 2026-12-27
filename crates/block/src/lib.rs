@@ -7,7 +7,6 @@ pub mod derived_block;
 pub mod executor;
 /// Executor factory wiring for Taiko block execution.
 pub mod factory;
-/// Executor adapter for prover hooks and builds without reth's standard-library executor.
 #[cfg(any(feature = "prover", not(feature = "std")))]
 mod guest_executor;
 #[cfg(any(test, feature = "test-utils"))]

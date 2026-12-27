@@ -1,6 +1,6 @@
 //! Taiko transaction registration, anchor validation and fee settlement.
 use alloy_consensus::{Transaction, TxLegacy};
-use alloy_primitives::{Address, TxKind, U256};
+use alloy_primitives::{Address, U256};
 use evm2::{
     Evm, EvmFeatures, TxResult,
     env::TxEnvExt,
@@ -10,11 +10,7 @@ use evm2::{
     registry::{HandlerResult, TxRegistry, TxRequest, handler},
 };
 
-use crate::{
-    alloy::TAIKO_GOLDEN_TOUCH_ADDRESS,
-    evm::{TaikoEvmExtraExecutionCtx, TaikoEvmTypes},
-    spec::TaikoSpecId,
-};
+use crate::{alloy::TAIKO_GOLDEN_TOUCH_ADDRESS, evm::TaikoEvmTypes, spec::TaikoSpecId};
 pub use alethia_reth_primitives::addresses::get_treasury_address;
 
 /// Native host used by the typed transaction handlers.
@@ -63,22 +59,17 @@ pub(crate) fn taiko_tx_registry(
     registry
 }
 
-/// Returns whether the snapshotted identity is eligible for fee exemption on this transaction.
+/// Returns whether this is the block's anchor, the only transaction exempt from fees. Only the
+/// nonce snapshotted at block start qualifies, so a later Golden Touch transaction pays.
 fn is_anchor(host: &Host<'_>, caller: Address, tx: &TxEnvelope) -> bool {
     host.ext().context.as_ref().is_some_and(|ctx| {
-        ctx.matches_legacy_anchor(
-            caller,
-            tx.nonce(),
-            tx.to(),
-            get_treasury_address(host.version().chain_id),
-        )
+        ctx.anchor_nonce == Some(tx.nonce()) &&
+            caller == Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS) &&
+            tx.to() == Some(get_treasury_address(host.version().chain_id))
     })
 }
 
 /// Runs Ethereum transaction preparation with Taiko's anchor fee exemption.
-///
-/// Replay has no marker. Snapshot the golden-touch nonce once on the first matching call,
-/// without guessing the fee percentage recorded in the block's extra data.
 fn prepare<Tx>(
     req: &mut TxRequest<'_, '_, TaikoEvmTypes, Tx>,
     prepare_eth: impl FnOnce(&mut TxRequest<'_, '_, TaikoEvmTypes, Tx>) -> HandlerResult<PreparedTx>,
@@ -89,15 +80,6 @@ fn prepare<Tx>(
         let Some(meter) = host.ext_mut().meter.as_mut()
     {
         meter.reset_transaction();
-    }
-    if host.ext().derive_anchor_ctx &&
-        host.ext().context.is_none() &&
-        caller == Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS) &&
-        req.envelope.to() == Some(get_treasury_address(host.version().chain_id))
-    {
-        let nonce = host.read_account_info(&caller)?.map_or(0, |account| account.nonce);
-        tracing::debug!(target: "taiko_evm", %caller, nonce, "Derived replay anchor identity");
-        host.ext_mut().context = Some(TaikoEvmExtraExecutionCtx::derived(caller, nonce));
     }
     if !is_anchor(host, caller, req.envelope) {
         return prepare_eth(req);
@@ -156,12 +138,11 @@ impl TxHandlerHooks<TaikoEvmTypes> for TaikoEvmHandler {
 
         let result = ethereum::default_settle_gas(host, gas)?;
         if host.feature(EvmFeatures::FEE_CHARGE) &&
-            let Some(context) = &host.ext().context &&
-            context.has_authoritative_fee_context()
+            let Some(context) = &host.ext().context
         {
             let fee = host.block().basefee * U256::from(result.tx_gas_used());
             let share =
-                fee.saturating_mul(U256::from(context.base_fee_share_pctg())) / U256::from(100);
+                fee.saturating_mul(U256::from(context.base_fee_share_pctg)) / U256::from(100);
             let remainder = fee.saturating_sub(share);
             tracing::debug!(target: "taiko_evm", block = %host.block().number, coinbase = %share, treasury = %remainder, "Sharing base fee");
             let beneficiary = host.block().beneficiary;
@@ -177,15 +158,13 @@ impl TxHandlerHooks<TaikoEvmTypes> for TaikoEvmHandler {
 }
 
 /// Executes the Etna block-start message inside evm2's transaction lifecycle so that finalization
-/// and rollback include all reads. Taiko supplies exactly the requested execution gas and no
-/// additional state-gas reservoir. Ethereum's ordinary system call adds a reservoir on Amsterdam.
+/// and rollback include all reads, without the reservoir evm2's ordinary system calls add.
 fn execute_unmetered_call(
     req: TxRequest<'_, '_, TaikoEvmTypes, TxLegacy>,
 ) -> HandlerResult<TxResult<TaikoEvmTypes>> {
     let host = req.host;
     let caller = req.tx.signer();
     let tx = req.tx.inner();
-    debug_assert!(matches!(tx.to, TxKind::Call(_)));
     ethereum::warm_base_accounts(host, tx.to);
     host.state_mut().prewarm(&caller);
     *host.tx_env_mut() = TxEnvExt {

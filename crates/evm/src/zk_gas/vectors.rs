@@ -9,27 +9,24 @@
 //! reads the same checkout's `packages/formal/zk-gas/ZkGasModel/Tables.lean`.
 
 use std::{
-    any::Any,
     collections::BTreeMap,
     ffi::OsString,
-    fmt, fs,
-    panic::{AssertUnwindSafe, catch_unwind},
-    path::{Path, PathBuf},
+    fs,
+    path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use alloy_consensus::{TxLegacy, transaction::Recovered};
 use alloy_primitives::{Address, Bytes, TxKind, U64, U256, address};
 use evm2::{
-    AccountInfo, Inspector, NoopInspector, Version,
-    bytecode::Bytecode,
+    Inspector, NoopInspector, Version,
     env::BlockEnvExt,
     ethereum::{RecoveredTxEnvelope, TxEnvelope},
     evm::InMemoryDB,
     interpreter::{Host, Interpreter, op as opcode, opcode::OpCode},
 };
 use reth_evm_ethereum::EthEvmEnv;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     evm::{TaikoEvm, TaikoEvmTypes},
@@ -39,6 +36,10 @@ use crate::{
 
 use super::{
     adapter::ZkGasLimitExceeded,
+    corpus::{
+        AllocAccount, CorpusMode, alloc_db, check_expected, corpus, corpus_mode, for_each_vector,
+        load_vectors, write_expected,
+    },
     meter::ZkGasMeter,
     schedule::ZkGasSchedule,
     trace::{
@@ -89,23 +90,6 @@ struct HarnessInput {
     coinbase: Address,
 }
 
-/// Pre-state of one account. Only `balance` is required.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AllocAccount {
-    /// Balance in wei.
-    balance: U256,
-    /// Account nonce.
-    #[serde(default)]
-    nonce: U64,
-    /// Runtime bytecode; empty for an account without code.
-    #[serde(default)]
-    code: Bytes,
-    /// Storage slot to value.
-    #[serde(default)]
-    storage: BTreeMap<U256, U256>,
-}
-
 /// Expected outputs of a harness vector.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -140,101 +124,6 @@ impl HarnessStatus {
             Self::ZkLimit => "zk_limit",
         }
     }
-}
-
-/// What the corpus test does, from `ZK_GAS_VECTORS_WRITE`, `CI`, `ZK_GAS_VECTORS_DIR` and
-/// `ZK_GAS_VECTORS_REQUIRED`.
-#[derive(Debug, PartialEq, Eq)]
-enum CorpusMode {
-    /// No corpus configured.
-    Skip,
-    /// Compare every vector with its expected values.
-    Assert(PathBuf),
-    /// Write every vector's expected values.
-    Write(PathBuf),
-}
-
-/// Decides the corpus test mode. Write mode (`ZK_GAS_VECTORS_WRITE=1`) is refused when `CI` is
-/// set, and requires `ZK_GAS_VECTORS_DIR`; without write mode an unset directory skips, unless
-/// `ZK_GAS_VECTORS_REQUIRED=1` makes it an error.
-fn corpus_mode(
-    write: Option<OsString>,
-    ci: Option<OsString>,
-    dir: Option<OsString>,
-    required: Option<OsString>,
-) -> Result<CorpusMode, String> {
-    let write = write.is_some_and(|value| value == "1");
-    if write && ci.is_some() {
-        return Err("ZK_GAS_VECTORS_WRITE=1 is refused because CI is set: expected values are \
-                    generated locally, never in CI"
-            .to_owned());
-    }
-    let required = required.is_some_and(|value| value == "1");
-    match (dir, write) {
-        (None, false) if required => {
-            Err("ZK_GAS_VECTORS_REQUIRED=1 needs ZK_GAS_VECTORS_DIR, the absolute path of the \
-                 vector corpus"
-                .to_owned())
-        }
-        (None, false) => Ok(CorpusMode::Skip),
-        (None, true) => Err("ZK_GAS_VECTORS_WRITE=1 needs ZK_GAS_VECTORS_DIR, the absolute path \
-                             of the vector corpus"
-            .to_owned()),
-        (Some(dir), false) => Ok(CorpusMode::Assert(dir.into())),
-        (Some(dir), true) => Ok(CorpusMode::Write(dir.into())),
-    }
-}
-
-/// Tests share the same opt-in and fail-closed CI settings.
-fn harness_corpus() -> Option<(PathBuf, bool)> {
-    match corpus_mode(
-        std::env::var_os("ZK_GAS_VECTORS_WRITE"),
-        std::env::var_os("CI"),
-        std::env::var_os("ZK_GAS_VECTORS_DIR"),
-        std::env::var_os("ZK_GAS_VECTORS_REQUIRED"),
-    )
-    .unwrap_or_else(|err| panic!("{err}"))
-    {
-        CorpusMode::Skip => None,
-        CorpusMode::Assert(dir) => Some((dir, false)),
-        CorpusMode::Write(dir) => Some((dir, true)),
-    }
-}
-
-/// Loads every vector of `layer` from `<dir>/cases/*.json`, sorted by path.
-///
-/// Fails when a file cannot be read or parsed, or when no vector of `layer` exists.
-fn load_vectors<T: DeserializeOwned>(dir: &Path, layer: &str) -> Result<Vec<(PathBuf, T)>, String> {
-    let cases = dir.join("cases");
-    let list_error = |err: std::io::Error| format!("{}: {err}", cases.display());
-    let mut paths = Vec::new();
-    for entry in fs::read_dir(&cases).map_err(list_error)? {
-        let path = entry.map_err(list_error)?.path();
-        if path.extension().is_some_and(|ext| ext == "json") {
-            paths.push(path);
-        }
-    }
-    paths.sort();
-
-    let mut vectors = Vec::new();
-    for path in paths {
-        let text = fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
-        let value: serde_json::Value =
-            serde_json::from_str(&text).map_err(|err| format!("{}: {err}", path.display()))?;
-        let Some(file_layer) = value.get("layer").and_then(serde_json::Value::as_str) else {
-            return Err(format!("{}: missing string field `layer`", path.display()));
-        };
-        if file_layer != layer {
-            continue;
-        }
-        let vector =
-            serde_json::from_str(&text).map_err(|err| format!("{}: {err}", path.display()))?;
-        vectors.push((path, vector));
-    }
-    if vectors.is_empty() {
-        return Err(format!("no {layer} vectors in {}", cases.display()));
-    }
-    Ok(vectors)
 }
 
 /// Runs `input` on the plain and the inspector metered path and returns their common result.
@@ -344,7 +233,7 @@ fn harness_evm<I: Inspector<TaikoEvmTypes> + 'static>(
     inner: I,
 ) -> TaikoEvm<'static> {
     let env = harness_env(input);
-    let db = harness_db(&input.alloc);
+    let db = alloc_db(&input.alloc);
     let mut evm = if inspect {
         TaikoEvmFactory.create_evm_with_inspector(db, env, inner)
     } else {
@@ -369,29 +258,6 @@ fn harness_env(input: &HarnessInput) -> EthEvmEnv<TaikoEvmTypes> {
         ..Default::default()
     };
     EthEvmEnv { spec, version, block }
-}
-
-/// In-memory pre-state holding every `alloc` account.
-fn harness_db(alloc: &BTreeMap<Address, AllocAccount>) -> InMemoryDB {
-    let mut db = InMemoryDB::default();
-    for (address, account) in alloc {
-        let mut info = AccountInfo {
-            balance: account.balance,
-            nonce: account.nonce.to(),
-            ..Default::default()
-        };
-        if !account.code.is_empty() {
-            let bytecode = Bytecode::new_raw_checked(account.code.clone())
-                .unwrap_or_else(|err| panic!("invalid code at {address}: {err:?}"));
-            info.code_hash = bytecode.hash_slow();
-            info.code = Some(bytecode);
-        }
-        db.insert_account_info(address, info);
-        for (slot, value) in &account.storage {
-            db.insert_account_storage(address, slot, value);
-        }
-    }
-    db
 }
 
 /// The harness tx: `caller` calls `to` with empty calldata, value 0 and gas price 0.
@@ -429,29 +295,6 @@ fn compare_harness(expected: &HarnessExpected, actual: &HarnessExpected) -> Resu
 /// Renders harness outputs as they appear in a vector file.
 fn to_json(expected: &HarnessExpected) -> String {
     serde_json::to_string(expected).expect("harness expectations serialize")
-}
-
-/// Replaces the top-level `expected` value in place, appending it when absent.
-/// The dev-dependency's `preserve_order` feature retains every other key's position.
-fn write_expected(path: &Path, expected: &impl Serialize) -> Result<(), String> {
-    let error = |err: &dyn fmt::Display| format!("{}: {err}", path.display());
-    let text = fs::read_to_string(path).map_err(|err| error(&err))?;
-    let mut vector: serde_json::Value = serde_json::from_str(&text).map_err(|err| error(&err))?;
-    let entries = vector.as_object_mut().ok_or_else(|| error(&"top level is not a JSON object"))?;
-    let expected = serde_json::to_value(expected).map_err(|err| error(&err))?;
-    entries.insert("expected".to_owned(), expected);
-    let mut out = serde_json::to_string_pretty(&vector).map_err(|err| error(&err))?;
-    out.push('\n');
-    fs::write(path, out).map_err(|err| error(&err))
-}
-
-/// Extracts the message of a caught panic.
-fn panic_message(payload: &(dyn Any + Send)) -> String {
-    payload
-        .downcast_ref::<String>()
-        .cloned()
-        .or_else(|| payload.downcast_ref::<&str>().map(|message| (*message).to_owned()))
-        .unwrap_or_else(|| "panic with a non-string payload".to_owned())
 }
 
 /// Inline copy of the `smoke.harness.add` vector input: `PUSH1 1, PUSH1 2, ADD, STOP`.
@@ -584,12 +427,12 @@ fn harness_evm_meters_like_the_factory_at_the_unzen_block_limit() {
     let input = inline_add_input();
     let want = run_harness(&input).frame_zk_gas;
 
-    let mut plain = TaikoEvmFactory.create_evm(harness_db(&input.alloc), harness_env(&input));
+    let mut plain = TaikoEvmFactory.create_evm(alloc_db(&input.alloc), harness_env(&input));
     let _ = plain.call_tx(&harness_tx(&input)).expect("factory plain path executes");
     let plain_zk_gas = plain.meter().expect("Unzen installs a meter").tx_zk_gas_used();
 
     let mut inspected = TaikoEvmFactory.create_evm_with_inspector(
-        harness_db(&input.alloc),
+        alloc_db(&input.alloc),
         harness_env(&input),
         NoopInspector::default(),
     );
@@ -780,7 +623,7 @@ fn lean_opcode_table(source: &str, name: &str) -> [u16; 256] {
 
 #[test]
 fn unzen_execution_tables_match_lean() {
-    let Some((dir, _)) = harness_corpus() else { return };
+    let Some((dir, _)) = corpus() else { return };
     let path = dir.join("../../packages/formal/zk-gas/ZkGasModel/Tables.lean");
     let source =
         fs::read_to_string(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
@@ -802,47 +645,11 @@ fn unzen_execution_tables_match_lean() {
 
 #[test]
 fn harness_vectors_match_expected() {
-    let Some((dir, write)) = harness_corpus() else { return };
-
-    let vectors =
-        load_vectors::<HarnessVector>(&dir, "harness").unwrap_or_else(|err| panic!("{err}"));
-    let mut failures = Vec::new();
-    for (path, vector) in &vectors {
-        let actual = match catch_unwind(AssertUnwindSafe(|| run_harness(&vector.input))) {
-            Ok(actual) => actual,
-            Err(payload) => {
-                failures.push(format!("{}: {}", vector.id, panic_message(payload.as_ref())));
-                continue;
-            }
-        };
-        if write {
-            let value = serde_json::to_value(&actual).expect("harness expectations serialize");
-            match write_expected(path, &value) {
-                Ok(()) => eprintln!("wrote {}: {value}", vector.id),
-                Err(err) => failures.push(format!("{}: {err}", vector.id)),
-            }
-            continue;
-        }
-        match &vector.expected {
-            Some(expected) => {
-                if let Err(err) = compare_harness(expected, &actual) {
-                    failures.push(format!("{}: {err}", vector.id));
-                }
-            }
-            None => failures.push(format!(
-                "{}: no expected values; generate them with ZK_GAS_VECTORS_WRITE=1",
-                vector.id
-            )),
-        }
-    }
-
-    assert!(
-        failures.is_empty(),
-        "{} of {} harness vectors failed:\n{}",
-        failures.len(),
-        vectors.len(),
-        failures.join("\n")
-    );
+    for_each_vector::<HarnessVector>("harness", |dir, path, vector, write| {
+        let (actual, trace) = trace_harness(&vector.input);
+        check_expected(path, vector.expected.as_ref(), &actual, write, compare_harness)?;
+        sync_trace_file(dir, &vector.id, &trace, write)
+    });
 }
 
 #[test]
@@ -950,35 +757,6 @@ fn trace_of_a_call_to_empty_code_is_the_frame_end_alone() {
         HarnessExpected { frame_zk_gas: Some(U256::ZERO), status: HarnessStatus::Success }
     );
     assert_eq!(trace, "{\"e\":\"frame_end\",\"status\":\"success\",\"frame_zk\":\"0x0\"}\n");
-}
-
-#[test]
-fn harness_trace_matches_committed() {
-    let Some((dir, write)) = harness_corpus() else { return };
-
-    let vectors =
-        load_vectors::<HarnessVector>(&dir, "harness").unwrap_or_else(|err| panic!("{err}"));
-    let mut failures = Vec::new();
-    for (_, vector) in &vectors {
-        let trace = match catch_unwind(AssertUnwindSafe(|| trace_harness(&vector.input))) {
-            Ok((_, trace)) => trace,
-            Err(payload) => {
-                failures.push(format!("{}: {}", vector.id, panic_message(payload.as_ref())));
-                continue;
-            }
-        };
-        if let Err(err) = sync_trace_file(&dir, &vector.id, &trace, write) {
-            failures.push(format!("{}: {err}", vector.id));
-        }
-    }
-
-    assert!(
-        failures.is_empty(),
-        "{} of {} harness traces failed:\n{}",
-        failures.len(),
-        vectors.len(),
-        failures.join("\n")
-    );
 }
 
 #[test]

@@ -141,8 +141,7 @@ impl ConfigureEvm for TaikoEvmConfig {
     /// Contains values that can't be derived from the parent block.
     type NextBlockEnvCtx = TaikoNextBlockEnvAttributes;
     /// Configured [`reth_evm::BlockExecutorFactory`], contains [`TaikoEvmFactory`] internally.
-    type BlockExecutorFactory =
-        TaikoBlockExecutorFactory<RethReceiptBuilder, Arc<TaikoChainSpec>, TaikoEvmFactory>;
+    type BlockExecutorFactory = TaikoBlockExecutorFactory;
     /// The assembler to build a Taiko block.
     #[cfg(feature = "reth-std")]
     type BlockAssembler = TaikoBlockAssembler;

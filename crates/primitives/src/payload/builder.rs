@@ -117,8 +117,8 @@ impl TaikoPayloadBuilderAttributes {
     /// Normalizes payload attributes under the rules of the target fork and rejects those that
     /// break them. Every job requires `blockMetadata.timestamp` to equal the attributes' timestamp.
     /// An Etna job requires a slot number and a `targetGasLimit` equal to `blockMetadata.gasLimit`;
-    /// an earlier job allows neither. Only the caller knows the parent, so it checks that the slot
-    /// is the parent's number plus one.
+    /// an earlier job allows neither. Engine attribute validation knows the parent, and checks that
+    /// the slot is the parent's number plus one.
     pub fn try_new_for_fork(
         parent: B256,
         attributes: TaikoPayloadAttributes,

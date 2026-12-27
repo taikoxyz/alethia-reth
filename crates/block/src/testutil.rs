@@ -412,6 +412,8 @@ pub struct ExecutorBackedBuilder<E> {
     pub executor: E,
     /// Environment snapshot used to check gas and fee limits during selection.
     env: EthEvmEnv<TaikoEvmTypes>,
+    /// Error the next transaction fails with, before it reaches the executor.
+    pub next_error: Option<BlockExecutionError>,
 }
 
 impl<'a, E: BlockExecutor<Evm = TaikoEvm<'a>>> ExecutorBackedBuilder<E> {
@@ -419,7 +421,7 @@ impl<'a, E: BlockExecutor<Evm = TaikoEvm<'a>>> ExecutorBackedBuilder<E> {
     pub fn new(executor: E) -> Self {
         let evm = executor.evm();
         let env = EthEvmEnv::new_with_version(evm.config_spec_id(), *evm.block(), *evm.version());
-        Self { executor, env }
+        Self { executor, env, next_error: None }
     }
 }
 
@@ -457,18 +459,19 @@ where
             evm2::TxStateChanges<'_>,
         ) -> CommitChanges,
     ) -> Result<Option<GasOutput>, BlockExecutionError> {
+        if let Some(err) = self.next_error.take() {
+            return Err(err);
+        }
         self.executor.execute_transaction_with_commit_condition(tx, f)
     }
 
-    /// Exposes the detached output before committing the test transaction.
+    /// Selection executes transactions only through the commit condition.
     fn execute_transaction_with_result_closure(
         &mut self,
-        tx: impl ExecutorTx<Self::Executor>,
-        f: impl FnOnce(&E::TransactionResultWithState),
+        _tx: impl ExecutorTx<Self::Executor>,
+        _f: impl FnOnce(&E::TransactionResultWithState),
     ) -> Result<GasOutput, BlockExecutionError> {
-        let output = self.executor.execute_transaction_without_commit(tx)?;
-        f(&output);
-        self.executor.commit_transaction(output)
+        unreachable!("the result closure is not used in these unit tests")
     }
 
     /// This selection-only adapter has no parent header or assembler.

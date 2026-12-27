@@ -34,11 +34,9 @@ where
         + 'static,
 {
     /// Payload builder implementation.
-    type PayloadBuilder = TaikoPayloadBuilder<Node::Provider, Pool, TaikoEvmConfig>;
+    type PayloadBuilder = TaikoPayloadBuilder<Node::Provider, Pool>;
 
-    /// Spawns the payload service and returns the handle to it.
-    ///
-    /// The [`BuilderContext`] is provided to allow access to the node's configuration.
+    /// Creates the payload builder from the node's provider, pool and EVM config.
     async fn build_payload_builder(
         self,
         ctx: &BuilderContext<Node>,

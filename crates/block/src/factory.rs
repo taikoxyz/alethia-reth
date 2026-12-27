@@ -11,13 +11,12 @@ use alethia_reth_evm::evm::{TaikoEvm, TaikoEvmTypes};
 use alloy_consensus::Header;
 use alloy_primitives::{B256, Bytes, U256};
 use alloy_rpc_types_eth::Withdrawals;
-use reth_chainspec::EthChainSpec;
 use reth_ethereum_primitives::{Receipt, TransactionSigned};
 use reth_evm::{BlockExecutorFactory, DynDatabase};
 use reth_evm_ethereum::{EthEvmEnv, RethReceiptBuilder};
 
 use crate::executor::TaikoBlockExecutor;
-use alethia_reth_chainspec::spec::{TaikoChainSpec, TaikoExecutorSpec};
+use alethia_reth_chainspec::spec::TaikoChainSpec;
 use alethia_reth_evm::factory::TaikoEvmFactory;
 
 /// Context for Taiko block execution.
@@ -63,47 +62,42 @@ impl<'a> TaikoBlockExecutionCtx<'a> {
 
 /// Taiko block executor factory.
 #[derive(Debug, Clone, Default)]
-pub struct TaikoBlockExecutorFactory<
-    R = RethReceiptBuilder,
-    Spec = Arc<TaikoChainSpec>,
-    EvmFactory = TaikoEvmFactory,
-> {
+pub struct TaikoBlockExecutorFactory {
     /// Receipt builder.
-    receipt_builder: R,
+    receipt_builder: RethReceiptBuilder,
     /// Chain specification.
-    spec: Spec,
+    spec: Arc<TaikoChainSpec>,
     /// EVM factory.
-    evm_factory: EvmFactory,
+    evm_factory: TaikoEvmFactory,
 }
 
-impl<R, Spec, EvmFactory> TaikoBlockExecutorFactory<R, Spec, EvmFactory> {
+impl TaikoBlockExecutorFactory {
     /// Binds the chain rules and receipt builder to the EVM factory.
-    pub const fn new(receipt_builder: R, spec: Spec, evm_factory: EvmFactory) -> Self {
+    pub const fn new(
+        receipt_builder: RethReceiptBuilder,
+        spec: Arc<TaikoChainSpec>,
+        evm_factory: TaikoEvmFactory,
+    ) -> Self {
         Self { receipt_builder, spec, evm_factory }
     }
 
     /// Exposes the receipt builder.
-    pub const fn receipt_builder(&self) -> &R {
+    pub const fn receipt_builder(&self) -> &RethReceiptBuilder {
         &self.receipt_builder
     }
 
     /// Exposes the chain specification.
-    pub const fn spec(&self) -> &Spec {
+    pub const fn spec(&self) -> &Arc<TaikoChainSpec> {
         &self.spec
     }
 
     /// Exposes the EVM factory.
-    pub const fn evm_factory(&self) -> &EvmFactory {
+    pub const fn evm_factory(&self) -> &TaikoEvmFactory {
         &self.evm_factory
     }
 }
 
-impl<Spec> BlockExecutorFactory
-    for TaikoBlockExecutorFactory<RethReceiptBuilder, Spec, TaikoEvmFactory>
-where
-    Spec: TaikoExecutorSpec + EthChainSpec + Clone,
-    Self: 'static,
-{
+impl BlockExecutorFactory for TaikoBlockExecutorFactory {
     /// The EVM factory used by the executor.
     type EvmFactory = TaikoEvmFactory;
     /// Execution rules and transaction format used by the Taiko EVM.
@@ -119,7 +113,7 @@ where
     /// Canonical typed receipt for a committed transaction.
     type Receipt = Receipt;
     /// Executor tracking this block's gas and state.
-    type Executor<'a> = TaikoBlockExecutor<'a, Spec>;
+    type Executor<'a> = TaikoBlockExecutor<'a>;
 
     /// Reference to the EVM factory used by the executor.
     fn evm_factory(&self) -> &Self::EvmFactory {

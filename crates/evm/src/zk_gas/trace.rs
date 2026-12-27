@@ -392,8 +392,23 @@ fn charge_lines(charges: &[&ZkGasTraceEvent], replay: &[TraceRecord]) -> Result<
     let mut lines = String::new();
     for charge in charges {
         match charge {
-            ZkGasTraceEvent::Step { gas_after, spawned, zk_charge, ok, .. } => {
-                let pre = pres.next().expect("one recorded state per step");
+            ZkGasTraceEvent::Step {
+                depth,
+                pc,
+                opcode,
+                gas_before,
+                gas_after,
+                spawned,
+                zk_charge,
+                ok,
+            } => {
+                let pre = pres
+                    .next()
+                    .filter(|pre| {
+                        (pre.depth, pre.pc, pre.opcode, pre.gas) ==
+                            (*depth, *pc, *opcode, *gas_before)
+                    })
+                    .ok_or_else(|| format!("no recorded state matches {charge:?}"))?;
                 let stack: Vec<String> =
                     pre.stack.iter().map(|item| format!(r#""{item:#x}""#)).collect();
                 lines += &format!(
@@ -417,6 +432,9 @@ fn charge_lines(charges: &[&ZkGasTraceEvent], replay: &[TraceRecord]) -> Result<
             other => return Err(format!("unexpected zk gas event {other:?} inside a tx")),
         }
         lines.push('\n');
+    }
+    if let Some(pre) = pres.next() {
+        return Err(format!("no charged step matches {pre:?}"));
     }
     Ok(lines)
 }
@@ -522,6 +540,43 @@ pub fn sync_trace_file(dir: &Path, id: &str, trace: &str, write: bool) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn harness_lines_reject_a_step_joined_with_the_state_of_another() {
+        let step = ZkGasTraceEvent::Step {
+            depth: 1,
+            pc: 5,
+            opcode: 0x5b,
+            gas_before: 100,
+            gas_after: 99,
+            spawned: false,
+            zk_charge: 1,
+            ok: true,
+        };
+        let state = |pc| {
+            TraceRecord::Pre(StepPre {
+                depth: 1,
+                pc,
+                opcode: 0x5b,
+                gas: 100,
+                is_static: false,
+                stack_len: 0,
+                stack: Vec::new(),
+                memory_size: 0,
+                facts: StepFacts::None,
+            })
+        };
+        let plain = [ZkGasTraceEvent::TxReset, step].map(TraceRecord::Event);
+        let lines = |states: &[usize]| {
+            let states = states.iter().map(|pc| state(*pc));
+            let replay: Vec<_> = plain.iter().cloned().chain(states).collect();
+            harness_lines(&plain, &replay, "success", None)
+        };
+        assert!(lines(&[5]).is_ok());
+        for states in [&[6][..], &[], &[5, 6]] {
+            assert!(lines(states).is_err(), "states at {states:?}");
+        }
+    }
 
     #[test]
     fn block_tx_lines_reject_diverging_runs_and_a_commit_after_a_refused_charge() {

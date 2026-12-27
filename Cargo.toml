@@ -121,6 +121,7 @@ reth-rpc-server-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2
 reth-storage-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
 reth-storage-errors = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
 reth-storage-overlay = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-tasks = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-transaction-pool = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-trie = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
 reth-trie-common = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
@@ -128,7 +129,7 @@ reth-trie-common = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1
 # Proof storage and the node use the same reth types.
 reth-execution-errors = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-metrics = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
-reth-optimism-trie = { path = "vendor/reth-optimism-trie" }
+reth-optimism-trie = { path = "vendor/reth-optimism-trie", default-features = false, features = ["serde-bincode-compat"] }
 reth-stages-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-trie-db = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 

@@ -5,7 +5,7 @@ use super::{
     cursor::{MdbxAccountCursor, MdbxAccountTrieCursor, MdbxStorageCursor, MdbxStorageTrieCursor},
 };
 use crate::{
-    OpProofsStorageResult,
+    BlockStateDiff, OpProofsStorageResult,
     api::{OpProofsProviderRO, ProofWindowRange},
     db::{
         ProofWindowKey,
@@ -148,5 +148,13 @@ impl<TX: DbTx + Send + Sync + Debug + 'static> OpProofsProviderRO for MdbxProofs
             max_block_number,
             is_latest,
         ))
+    }
+
+    /// Reconstruct the state and trie changes for one retained block.
+    fn fetch_trie_updates(&self, block_number: u64) -> OpProofsStorageResult<BlockStateDiff> {
+        Ok(BlockStateDiff {
+            sorted_trie_updates: self.fetch_block_trie_updates(block_number)?.into_sorted(),
+            sorted_post_state: self.fetch_block_post_state(block_number)?.into_sorted(),
+        })
     }
 }

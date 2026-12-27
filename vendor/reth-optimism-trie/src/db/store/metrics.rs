@@ -5,7 +5,7 @@
 
 use super::{MdbxProofsStorage, Tables, table_size_bytes};
 use eyre::WrapErr;
-use metrics::Label;
+use metrics::{Label, gauge};
 use reth_db::Database;
 use tracing::error;
 
@@ -14,6 +14,13 @@ use tracing::error;
 ///
 /// Mirrors the implementation for `DatabaseEnv`, which hard-codes reth's own table names.
 impl reth_db::database_metrics::DatabaseMetrics for MdbxProofsStorage {
+    /// Export observations from the underlying database environment.
+    fn report_metrics(&self) {
+        for (name, value, labels) in self.gauge_metrics() {
+            gauge!(name, labels).set(value);
+        }
+    }
+
     /// Sample current storage usage for each monitored table.
     fn gauge_metrics(&self) -> Vec<(&'static str, f64, Vec<Label>)> {
         let mut metrics = Vec::new();

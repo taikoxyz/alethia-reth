@@ -9016,12 +9016,14 @@ dependencies = [
  "alloy-primitives",
  "auto_impl",
  "bytes",
+ "crossbeam-channel",
  "derive_more",
  "evm2",
  "eyre",
  "metrics",
  "metrics-util",
  "mockall",
+ "parking_lot",
  "reth-chain-state",
  "reth-chainspec",
  "reth-codecs",
@@ -9034,16 +9036,19 @@ dependencies = [
  "reth-execution-errors",
  "reth-metrics",
  "reth-node-api",
+ "reth-optimism-trie",
  "reth-primitives-traits",
  "reth-provider",
  "reth-stages-types",
  "reth-storage-api",
  "reth-storage-errors",
+ "reth-tasks",
  "reth-trie",
  "reth-trie-common",
  "reth-trie-db",
  "secp256k1 0.33.1",
  "serde",
+ "serial_test",
  "strum 0.27.2",
  "tempfile",
  "test-case",
@@ -10680,6 +10685,31 @@ checksum = "66cf8fedced2fcf12406bcb34223dffb92eaf34908ede12fed414c82b7f00b3e"
 dependencies = [
  "base16ct 1.0.0",
  "serde",
+]
+
+[[package]]
+name = "serial_test"
+version = "3.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "699f4197115b8a7e7ff19c9a315a4bd6fffec26cc4626ef45ecaea389e081c6d"
+dependencies = [
+ "futures-executor",
+ "futures-util",
+ "log",
+ "once_cell",
+ "parking_lot",
+ "serial_test_derive",
+]
+
+[[package]]
+name = "serial_test_derive"
+version = "3.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94e153fc76e1c6a068703d6d29c508a0b15c061c4b7e43da59cc097bc342673c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
 ]
 
 [[package]]

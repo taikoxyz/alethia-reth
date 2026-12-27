@@ -106,6 +106,7 @@ impl Encode for HashedStorageShardedKey {
     fn encode(self) -> Self::Encoded {
         let mut buf = Vec::with_capacity(32 + 32 + 8);
         buf.extend_from_slice(self.hashed_address.as_slice());
+        // ShardedKey<B256>: Key (32 bytes) + BlockNumber (8 bytes BE)
         buf.extend_from_slice(self.sharded_key.key.as_slice());
         buf.extend_from_slice(&self.sharded_key.highest_block_number.to_be_bytes());
         buf
@@ -115,6 +116,7 @@ impl Encode for HashedStorageShardedKey {
 impl Decode for HashedStorageShardedKey {
     /// Decode a persisted key and reject malformed input.
     fn decode(value: &[u8]) -> Result<Self, DatabaseError> {
+        // 32 (Addr) + 32 (Key) + 8 (Block) = 72 bytes
         if value.len() < 72 {
             return Err(DatabaseError::Decode);
         }
@@ -281,6 +283,8 @@ impl Decode for BlockNumberHashedAddress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reth_db::table::{Decode, Encode};
+    use reth_trie_common::Nibbles;
 
     #[test]
     fn hashed_account_sharded_key_roundtrip() {
@@ -371,7 +375,28 @@ mod tests {
         );
     }
 
-    /// A length byte ahead of the path would sort `[0x05]` before `[0x01, 0x05]`.
+    #[test]
+    fn account_trie_nibbles_resembling_block_bytes_are_unambiguous() {
+        let key_a = AccountTrieShardedKey::new(
+            StoredNibbles::from(Nibbles::from_nibbles_unchecked([
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05,
+            ])),
+            1,
+        );
+        let key_b = AccountTrieShardedKey::new(StoredNibbles::from(Nibbles::default()), 5);
+
+        let enc_a = key_a.encode();
+        let enc_b = key_b.encode();
+        assert_ne!(enc_a, enc_b, "different logical keys must never produce identical encodings");
+        // Empty nibbles (all-zero padded path) must sort before non-empty paths whose first
+        // non-zero nibble is greater than zero.
+        assert!(enc_b < enc_a, "empty nibbles must sort before non-empty nibbles");
+    }
+
+    /// Regression: under the old length-prefixed encoding, the length byte at position 0
+    /// dominated MDBX's byte-wise sort, so `[0x05]` (len=1) would have sorted before
+    /// `[0x01, 0x05]` (len=2) — opposite of the logical nibble lex order. The fixed-size
+    /// layout places nibble bytes first, so the actual path content drives ordering.
     #[test]
     fn account_trie_sort_follows_nibble_lex_order_not_length() {
         let key_short = AccountTrieShardedKey::new(
@@ -389,6 +414,7 @@ mod tests {
         );
     }
 
+    /// Storage-trie variant of the same regression.
     #[test]
     fn storage_trie_sort_follows_nibble_lex_order_not_length() {
         let addr = B256::repeat_byte(0x44);
@@ -442,5 +468,24 @@ mod tests {
             lo.encode() < hi.encode(),
             "same nibbles: lower block must sort before higher block"
         );
+    }
+
+    #[test]
+    fn storage_trie_nibbles_resembling_block_bytes_are_unambiguous() {
+        let addr = B256::repeat_byte(0x33);
+
+        let key_a = StorageTrieShardedKey::new(
+            addr,
+            StoredNibbles::from(Nibbles::from_nibbles_unchecked([
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05,
+            ])),
+            1,
+        );
+        let key_b = StorageTrieShardedKey::new(addr, StoredNibbles::from(Nibbles::default()), 5);
+
+        let enc_a = key_a.encode();
+        let enc_b = key_b.encode();
+        assert_ne!(enc_a, enc_b, "different logical keys must never produce identical encodings");
+        assert!(enc_b < enc_a, "empty nibbles must sort before non-empty nibbles");
     }
 }

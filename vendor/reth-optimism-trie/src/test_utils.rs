@@ -1,19 +1,19 @@
-//! Shared test fixtures for proofs storage tests.
+//! Shared test fixtures for OP-reth proofs storage tests.
 //!
 //! Builds real reth-side chains (genesis + EVM-executed blocks) and
 //! initializes an MDBX proofs storage on top, so downstream tests
-//! (backfill, initialization, …) can exercise end-to-end pipelines without
+//! (backfill, snapshot, …) can exercise end-to-end pipelines without
 //! duplicating the chain-construction boilerplate.
+//!
+//! Gated on `#[cfg(test)]` and re-exported via `pub(crate)`; not part of the
+//! crate's public surface.
 
-use crate::{MdbxProofsStorage, db::Tables, initialize::InitializationJob};
+use crate::{MdbxProofsStorage, RethTrieStorageLayout, initialize::InitializationJob};
 use alloy_consensus::{Header, TxEip2930, constants::ETH_TO_WEI};
 use alloy_genesis::{Genesis, GenesisAccount};
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
-use reth_chainspec::{ChainSpec, ChainSpecBuilder, MAINNET, MIN_TRANSACTION_GAS};
-use reth_db::{
-    Database, DatabaseEnv,
-    mdbx::{DatabaseArguments, init_db_for},
-};
+use reth_chainspec::{ChainSpec, ChainSpecBuilder, EthereumHardfork, MAINNET, MIN_TRANSACTION_GAS};
+use reth_db::Database;
 use reth_db_common::init::init_genesis;
 use reth_ethereum_primitives::{Block, BlockBody, Receipt, Transaction, TransactionSigned};
 use reth_evm::{ConfigureEvm, database::StateProviderDatabase, execute::Executor};
@@ -23,8 +23,7 @@ use reth_primitives_traits::{AlloyBlockHeader, Block as _, RecoveredBlock};
 use reth_provider::{
     BlockWriter as _, ExecutionOutcome, HashedPostStateProvider, LatestStateProviderRef,
     ProviderFactory, StateProvider, StateRootProvider, StorageSettingsCache,
-    providers::ProviderNodeTypes,
-    test_utils::{MockNodeTypesWithDB, create_test_provider_factory_with_chain_spec},
+    providers::ProviderNodeTypes, test_utils::create_test_provider_factory_with_chain_spec,
 };
 use secp256k1::{Keypair, SecretKey};
 use std::sync::Arc;
@@ -34,26 +33,6 @@ use tempfile::TempDir;
 pub(crate) fn create_storage() -> Arc<MdbxProofsStorage> {
     let path = TempDir::new().unwrap();
     Arc::new(MdbxProofsStorage::new(path.path()).unwrap())
-}
-
-/// Open a bare MDBX environment holding the proofs tables.
-pub(crate) fn setup_db() -> DatabaseEnv {
-    let tmp = TempDir::new().expect("create tmpdir");
-    init_db_for::<_, Tables>(tmp, DatabaseArguments::default()).expect("init db")
-}
-
-/// Create a proofs storage initialized from the current state of `factory`, which is at block
-/// `number` with hash `hash`.
-pub(crate) fn initialize_storage_at(
-    factory: &ProviderFactory<MockNodeTypesWithDB>,
-    number: u64,
-    hash: B256,
-) -> Arc<MdbxProofsStorage> {
-    let storage = create_storage();
-    let trie_layout = factory.cached_storage_settings().into();
-    let tx = factory.db_ref().tx().unwrap();
-    InitializationJob::new(storage.clone(), tx, trie_layout).run(number, hash).unwrap();
-    storage
 }
 
 pub(crate) fn public_key_to_address(pubkey: secp256k1::PublicKey) -> Address {
@@ -142,6 +121,10 @@ pub(crate) fn build_transfer_block(
     Block {
         header: Header {
             parent_hash,
+            receipts_root: alloy_primitives::b256!(
+                "0xd3a6acf9a244d78b33831df95d472c4128ea85bf079a1d41e32ed0b7d2244c9e"
+            ),
+            difficulty: chain_spec.fork(EthereumHardfork::Paris).ttd().expect("Paris TTD"),
             number: block_number,
             gas_limit: MIN_TRANSACTION_GAS,
             gas_used: MIN_TRANSACTION_GAS,
@@ -242,6 +225,10 @@ fn build_storage_call_block(
     Block {
         header: Header {
             parent_hash,
+            receipts_root: alloy_primitives::b256!(
+                "0xd3a6acf9a244d78b33831df95d472c4128ea85bf079a1d41e32ed0b7d2244c9e"
+            ),
+            difficulty: chain_spec.fork(EthereumHardfork::Paris).ttd().expect("Paris TTD"),
             number: block_number,
             gas_limit: CALL_GAS_LIMIT,
             gas_used: CALL_GAS_LIMIT,
@@ -254,16 +241,63 @@ fn build_storage_call_block(
     .unwrap()
 }
 
-/// Provider factory, proofs storage, and the latest block's number and hash.
-type InitializedChain = (ProviderFactory<MockNodeTypesWithDB>, Arc<MdbxProofsStorage>, u64, B256);
-
-/// Build a chain of `num_blocks` blocks from `build_block`, called with (number, parent hash,
-/// chain spec, key pair), on top of a freshly initialized genesis, then initialize the proofs
-/// storage at the latest block.
-fn build_and_initialize(
+/// Build a chain of `num_blocks` simple transfer blocks on top of a freshly
+/// initialized genesis, then initialize the proofs storage at the latest
+/// block. Returns the provider factory, the storage, and the latest
+/// (number, hash) pair.
+pub(crate) fn build_chain_and_initialize_storage(
     num_blocks: u64,
-    build_block: impl Fn(u64, B256, &Arc<ChainSpec>, Keypair) -> RecoveredBlock<Block>,
-) -> InitializedChain {
+) -> (
+    ProviderFactory<reth_provider::test_utils::MockNodeTypesWithDB>,
+    Arc<MdbxProofsStorage>,
+    u64,
+    B256,
+) {
+    let key_pair = deterministic_keypair();
+    let sender = public_key_to_address(key_pair.public_key());
+
+    let chain_spec = chain_spec_with_address(sender);
+    let provider_factory = create_test_provider_factory_with_chain_spec(chain_spec.clone());
+    init_genesis(&provider_factory).unwrap();
+
+    let recipient = Address::repeat_byte(0x42);
+    let mut last_hash = chain_spec.genesis_hash();
+    let mut last_number = 0u64;
+    for n in 1..=num_blocks {
+        let mut block = build_transfer_block(n, last_hash, &chain_spec, key_pair, n - 1, recipient);
+        let exec = execute_block(&mut block, &provider_factory, &chain_spec);
+        commit_block_to_database(&block, &exec, &provider_factory);
+        last_hash = block.hash();
+        last_number = n;
+    }
+
+    let storage = create_storage();
+    {
+        let trie_layout = if provider_factory.cached_storage_settings().is_v2() {
+            RethTrieStorageLayout::Packed
+        } else {
+            RethTrieStorageLayout::Legacy
+        };
+        let tx = provider_factory.db_ref().tx().unwrap();
+        InitializationJob::new(storage.clone(), tx, trie_layout)
+            .run(last_number, last_hash)
+            .unwrap();
+    }
+
+    (provider_factory, storage, last_number, last_hash)
+}
+
+/// Like [`build_chain_and_initialize_storage`] but every block calls
+/// [`STORAGE_CONTRACT`], so each block produces hashed-storage changesets in
+/// addition to the account-level ones.
+pub(crate) fn build_chain_with_storage_writes_and_initialize_storage(
+    num_blocks: u64,
+) -> (
+    ProviderFactory<reth_provider::test_utils::MockNodeTypesWithDB>,
+    Arc<MdbxProofsStorage>,
+    u64,
+    B256,
+) {
     let key_pair = deterministic_keypair();
     let sender = public_key_to_address(key_pair.public_key());
 
@@ -272,34 +306,29 @@ fn build_and_initialize(
     init_genesis(&provider_factory).unwrap();
 
     let mut last_hash = chain_spec.genesis_hash();
+    let mut last_number = 0u64;
     for n in 1..=num_blocks {
-        let mut block = build_block(n, last_hash, &chain_spec, key_pair);
+        let mut block = build_storage_call_block(n, last_hash, &chain_spec, key_pair, n - 1);
         let exec = execute_block(&mut block, &provider_factory, &chain_spec);
         commit_block_to_database(&block, &exec, &provider_factory);
         last_hash = block.hash();
+        last_number = n;
     }
 
-    let storage = initialize_storage_at(&provider_factory, num_blocks, last_hash);
-    (provider_factory, storage, num_blocks, last_hash)
-}
+    let storage = create_storage();
+    {
+        let trie_layout = if provider_factory.cached_storage_settings().is_v2() {
+            RethTrieStorageLayout::Packed
+        } else {
+            RethTrieStorageLayout::Legacy
+        };
+        let tx = provider_factory.db_ref().tx().unwrap();
+        InitializationJob::new(storage.clone(), tx, trie_layout)
+            .run(last_number, last_hash)
+            .unwrap();
+    }
 
-/// Build and initialize a chain of `num_blocks` simple transfer blocks.
-pub(crate) fn build_chain_and_initialize_storage(num_blocks: u64) -> InitializedChain {
-    build_and_initialize(num_blocks, |n, parent_hash, chain_spec, key_pair| {
-        let recipient = Address::repeat_byte(0x42);
-        build_transfer_block(n, parent_hash, chain_spec, key_pair, n - 1, recipient)
-    })
-}
-
-/// Like [`build_chain_and_initialize_storage`] but every block calls
-/// [`STORAGE_CONTRACT`], so each block produces hashed-storage changesets in
-/// addition to the account-level ones.
-pub(crate) fn build_chain_with_storage_writes_and_initialize_storage(
-    num_blocks: u64,
-) -> InitializedChain {
-    build_and_initialize(num_blocks, |n, parent_hash, chain_spec, key_pair| {
-        build_storage_call_block(n, parent_hash, chain_spec, key_pair, n - 1)
-    })
+    (provider_factory, storage, last_number, last_hash)
 }
 
 /// Slot of [`STORAGE_CONTRACT`] that each storage-call block sets to its block number.
@@ -318,7 +347,7 @@ pub(crate) fn storage_contract_slot0() -> (B256, B256) {
 pub(crate) fn build_chain_with_partial_state_trie(
     num_blocks: u64,
     partial_state_trie: u64,
-) -> (ProviderFactory<MockNodeTypesWithDB>, u64, B256) {
+) -> (ProviderFactory<reth_provider::test_utils::MockNodeTypesWithDB>, u64, B256) {
     use reth_chain_state::ExecutedBlock;
     use reth_provider::SaveBlocksInput;
     use reth_trie::SortedTrieData;
@@ -374,18 +403,23 @@ pub(crate) fn build_chain_with_partial_state_trie(
 pub(crate) mod destroyed_accounts {
     use crate::{
         OpProofsStorageError, OpProofsStorageResult,
-        api::{OpProofsInitProvider, OpProofsProviderRO, OpProofsStore, ProofWindowRange},
+        api::{
+            BlockStateDiff, OpProofsInitProvider, OpProofsProviderRO, OpProofsStore,
+            ProofWindowRange,
+        },
+        in_memory::{
+            InMemoryAccountCursor, InMemoryProofsProvider, InMemoryProofsStorage,
+            InMemoryTrieCursor,
+        },
     };
     use alloy_eips::{BlockNumHash, NumHash};
     use alloy_primitives::{Address, B256, U256, keccak256};
     use evm2::evm::AccountInfo;
     use reth_db::DatabaseError;
-    use reth_primitives_traits::Account;
     use reth_provider::{ProviderError, ProviderResult};
     use reth_trie::{
         HashedPostState, HashedStorage,
-        hashed_cursor::{HashedCursor, HashedStorageCursor, noop::NoopHashedCursor},
-        trie_cursor::noop::{NoopAccountTrieCursor, NoopStorageTrieCursor},
+        hashed_cursor::{HashedCursor, HashedStorageCursor},
     };
     use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, BundleState, StorageSlot};
 
@@ -418,6 +452,7 @@ pub(crate) mod destroyed_accounts {
         OpProofsInitProvider::commit(provider).unwrap();
     }
 
+    /// Bundle holding `accounts`.
     pub(crate) fn bundle(
         accounts: impl IntoIterator<Item = (Address, BundleAccount)>,
     ) -> BundleState {
@@ -488,18 +523,24 @@ pub(crate) mod destroyed_accounts {
     /// Stage at which [`FailingStorageProvider`] fails a hashed storage read.
     #[derive(Debug, Clone, Copy)]
     pub(crate) enum StorageFailure {
+        /// Opening the storage cursor fails.
         Open,
+        /// Seeking the opened storage cursor fails.
         Seek,
     }
 
+    /// [`OpProofsProviderRO`] delegating to an [`InMemoryProofsProvider`], except that every
+    /// hashed storage read fails with [`injected_error`].
     #[derive(Debug, Clone)]
     pub(crate) struct FailingStorageProvider {
+        inner: InMemoryProofsProvider,
         failure: StorageFailure,
     }
 
     impl FailingStorageProvider {
-        pub(crate) const fn new(failure: StorageFailure) -> Self {
-            Self { failure }
+        /// Creates a provider over an empty in-memory store that fails at `failure`.
+        pub(crate) fn new(failure: StorageFailure) -> Self {
+            Self { inner: InMemoryProofsStorage::new().provider_ro().unwrap(), failure }
         }
     }
 
@@ -530,36 +571,36 @@ pub(crate) mod destroyed_accounts {
     }
 
     impl OpProofsProviderRO for FailingStorageProvider {
-        type StorageTrieCursor<'tx> = NoopStorageTrieCursor;
-        type AccountTrieCursor<'tx> = NoopAccountTrieCursor;
+        type StorageTrieCursor<'tx> = InMemoryTrieCursor;
+        type AccountTrieCursor<'tx> = InMemoryTrieCursor;
         type StorageCursor<'tx> = FailingStorageCursor;
-        type AccountHashedCursor<'tx> = NoopHashedCursor<Account>;
+        type AccountHashedCursor<'tx> = InMemoryAccountCursor;
 
         fn get_earliest_block(&self) -> OpProofsStorageResult<NumHash> {
-            unimplemented!()
+            self.inner.get_earliest_block()
         }
 
         fn get_latest_block(&self) -> OpProofsStorageResult<NumHash> {
-            unimplemented!()
+            self.inner.get_latest_block()
         }
 
         fn get_proof_window(&self) -> OpProofsStorageResult<ProofWindowRange> {
-            unimplemented!()
+            self.inner.get_proof_window()
         }
 
         fn storage_trie_cursor<'tx>(
             &self,
-            _hashed_address: B256,
-            _max_block_number: u64,
+            hashed_address: B256,
+            max_block_number: u64,
         ) -> OpProofsStorageResult<Self::StorageTrieCursor<'tx>> {
-            unimplemented!()
+            self.inner.storage_trie_cursor(hashed_address, max_block_number)
         }
 
         fn account_trie_cursor<'tx>(
             &self,
-            _max_block_number: u64,
+            max_block_number: u64,
         ) -> OpProofsStorageResult<Self::AccountTrieCursor<'tx>> {
-            unimplemented!()
+            self.inner.account_trie_cursor(max_block_number)
         }
 
         fn storage_hashed_cursor<'tx>(
@@ -575,9 +616,13 @@ pub(crate) mod destroyed_accounts {
 
         fn account_hashed_cursor<'tx>(
             &self,
-            _max_block_number: u64,
+            max_block_number: u64,
         ) -> OpProofsStorageResult<Self::AccountHashedCursor<'tx>> {
-            unimplemented!()
+            self.inner.account_hashed_cursor(max_block_number)
+        }
+
+        fn fetch_trie_updates(&self, block_number: u64) -> OpProofsStorageResult<BlockStateDiff> {
+            self.inner.fetch_trie_updates(block_number)
         }
     }
 }

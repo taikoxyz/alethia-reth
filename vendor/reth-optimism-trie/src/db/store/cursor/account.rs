@@ -122,9 +122,11 @@ where
         self.state.seeked = true;
 
         if self.is_latest {
+            // Fast path: current state is authoritative, no history needed.
             return self.cursor.seek(key);
         }
 
+        // Initialize both merge cursors at the target key.
         self.state.cs_next = self.cursor.seek(key)?;
         self.state.hist_next_key = self
             .history_walk_cursor

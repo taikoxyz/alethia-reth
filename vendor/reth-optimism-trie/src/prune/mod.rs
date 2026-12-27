@@ -6,5 +6,10 @@ pub use error::{OpProofStoragePrunerResult, PrunerError, PrunerOutput};
 mod pruner;
 pub use pruner::OpProofStoragePruner;
 
+#[cfg(feature = "metrics")]
 /// Counters for completed prune passes.
 mod metrics;
+
+/// Periodic scheduling and graceful shutdown.
+mod task;
+pub use task::OpProofStoragePrunerTask;

@@ -4,9 +4,11 @@ use alloy_eips::BlockNumHash;
 use eyre::{WrapErr, eyre};
 use reth::providers::{
     BlockHashReader, BlockNumReader, DBProvider, DatabaseProviderFactory, HeaderProvider,
+    StageCheckpointReader,
 };
 use reth_optimism_trie::{
     BackfillError, BackfillJob, InitializationJob, OpProofsBackfillStore, OpProofsStore,
+    RethTrieStorageLayout,
     api::{InitialStateStatus, OpProofsInitProvider, OpProofsProviderRO, ProofWindowRange},
     db::MdbxProofsStorage,
 };
@@ -170,7 +172,11 @@ where
         "initializing proof-history storage from current canonical state"
     );
 
-    let layout = db_provider.cached_storage_settings().into();
+    let layout = if db_provider.cached_storage_settings().is_v2() {
+        RethTrieStorageLayout::Packed
+    } else {
+        RethTrieStorageLayout::Legacy
+    };
     InitializationJob::new(storage, db_provider.into_tx(), layout)
         .run(anchor.number, anchor.hash)?;
 
@@ -234,7 +240,10 @@ where
         + BlockNumReader
         + ChangeSetReader
         + HeaderProvider
-        + StorageChangeSetReader,
+        + StageCheckpointReader
+        + StorageChangeSetReader
+        + StorageSettingsCache
+        + Send,
     Storage: OpProofsBackfillStore + Clone + Send,
 {
     loop {

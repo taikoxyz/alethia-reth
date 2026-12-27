@@ -9,4 +9,8 @@ mod models;
 pub use models::*;
 
 mod store;
-pub use store::MdbxProofsStorage;
+pub use store::{
+    MdbxAccountCursor, MdbxAccountTrieCursor, MdbxAccountTrieSnapshotCursor,
+    MdbxHashedAccountSnapshotCursor, MdbxHashedStorageSnapshotCursor, MdbxProofsProvider,
+    MdbxProofsStorage, MdbxStorageCursor, MdbxStorageTrieCursor, MdbxStorageTrieSnapshotCursor,
+};

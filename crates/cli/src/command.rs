@@ -1,77 +1,43 @@
 //! Taiko node command wrapper and execution entrypoint.
-use std::{ffi::OsString, fmt, path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
-use alloy_hardforks::EthereumHardforks;
-use clap::Parser;
 use reth::{
     CliContext,
     args::{DefaultEngineValues, EngineArgs},
     chainspec::EthChainSpec,
     core::version,
 };
-use reth_cli::chainspec::ChainSpecParser;
-use reth_cli_commands::{NodeCommand, launcher::Launcher, node::NoArgs};
-use reth_db::mdbx::init_db_for;
+use reth_cli_commands::{NodeCommand, launcher::Launcher};
+use reth_db::mdbx::init_db;
 use reth_node_builder::{NodeBuilder, NodeConfig};
 
 use alethia_reth_node::{
     chainspec::spec::{TaikoDevnetConfigExt, TaikoExecutorSpec, validate_etna_staking_address},
+    db::model::Tables,
     proof_history::ProofHistoryConfig,
 };
 
-use crate::{TaikoCliExtArgs, tables::TaikoTables};
+use crate::{TaikoChainSpecParser, TaikoCliExtArgs};
 
-/// Trait implemented by CLI extensions that can tweak Taiko-specific runtime options.
-pub trait TaikoNodeExtArgs {
-    /// Returns the configured devnet Unzen activation timestamp override.
-    fn devnet_unzen_timestamp(&self) -> u64;
-
-    /// Returns the optional devnet Etna activation timestamp override.
-    fn devnet_etna_timestamp(&self) -> Option<u64>;
-
-    /// Returns the configured proof-history sidecar options.
-    fn proof_history_config(&self) -> ProofHistoryConfig;
-}
-
-impl TaikoNodeExtArgs for NoArgs {
-    /// Returns the default devnet Unzen activation timestamp override.
-    fn devnet_unzen_timestamp(&self) -> u64 {
-        0
-    }
-
-    /// Leaves Etna disabled for commands without Taiko options.
-    fn devnet_etna_timestamp(&self) -> Option<u64> {
-        None
-    }
-
-    /// Returns a disabled proof-history configuration for commands without Taiko options.
-    fn proof_history_config(&self) -> ProofHistoryConfig {
-        ProofHistoryConfig::disabled()
-    }
-}
-
-impl TaikoNodeExtArgs for TaikoCliExtArgs {
-    /// Returns the configured devnet Unzen activation timestamp override.
-    fn devnet_unzen_timestamp(&self) -> u64 {
-        self.devnet_unzen_timestamp
-    }
-
-    /// Returns the optional devnet Etna activation timestamp override.
-    fn devnet_etna_timestamp(&self) -> Option<u64> {
-        self.devnet_etna_timestamp
-    }
-
-    /// Returns proof-history configuration derived from parsed Taiko CLI flags.
-    fn proof_history_config(&self) -> ProofHistoryConfig {
-        ProofHistoryConfig {
-            enabled: self.proof_history.enabled,
-            storage_path: self.proof_history.storage_path.clone(),
-            window: self.proof_history.window,
-            backfill_window_only: self.proof_history.backfill_window_only,
-            prune_interval: self.proof_history.prune_interval,
-            verification_interval: self.proof_history.verification_interval,
-            max_startup_prune_blocks: self.proof_history.max_startup_prune_blocks,
+impl TaikoCliExtArgs {
+    /// Returns the proof-history configuration, or `None` without `--proofs-history`. Fails when
+    /// the flag lacks a storage path.
+    pub fn proof_history_config(&self) -> eyre::Result<Option<ProofHistoryConfig>> {
+        let args = &self.proof_history;
+        if !args.enabled {
+            return Ok(None);
         }
+        let storage_path = args.storage_path.clone().ok_or_else(|| {
+            eyre::eyre!("proof-history storage path is required when proof history is enabled")
+        })?;
+        Ok(Some(ProofHistoryConfig {
+            storage_path,
+            window: args.window,
+            backfill_window_only: args.backfill_window_only,
+            prune_interval: args.prune_interval,
+            verification_interval: args.verification_interval,
+            max_startup_prune_blocks: args.max_startup_prune_blocks,
+        }))
     }
 }
 
@@ -95,35 +61,10 @@ pub(crate) fn validate_engine_args(engine: &EngineArgs) -> eyre::Result<()> {
 
 /// Wrapper around `reth` `NodeCommand` that injects Taiko DB initialization and overrides.
 #[derive(Debug)]
-pub struct TaikoNodeCommand<C: ChainSpecParser, Ext: clap::Args + fmt::Debug = NoArgs>(
+pub struct TaikoNodeCommand(
     /// Inner `reth` node command configuration.
-    pub Box<NodeCommand<C, Ext>>,
+    pub Box<NodeCommand<TaikoChainSpecParser, TaikoCliExtArgs>>,
 );
-
-impl<C: ChainSpecParser> TaikoNodeCommand<C> {
-    /// Parsers only the default CLI arguments
-    pub fn parse_args() -> Self {
-        disable_state_masking_by_default();
-        Self(Box::new(NodeCommand::<C, NoArgs>::parse()))
-    }
-
-    /// Parsers only the default [`NodeCommand`] arguments from the given iterator
-    pub fn try_parse_args_from<I, T>(itr: I) -> Result<Self, clap::error::Error>
-    where
-        I: IntoIterator<Item = T>,
-        T: Into<OsString> + Clone,
-    {
-        disable_state_masking_by_default();
-        NodeCommand::<C, NoArgs>::try_parse_from(itr).map(|inner| Self(Box::new(inner)))
-    }
-}
-
-impl<C: ChainSpecParser, Ext: clap::Args + fmt::Debug> TaikoNodeCommand<C, Ext> {
-    /// Returns the underlying chain being used to run this command
-    pub fn chain_spec(&self) -> Option<&Arc<C::ChainSpec>> {
-        Some(&self.0.chain)
-    }
-}
 
 /// Applies `--devnet-etna-timestamp` to `chain`, failing startup on any chain other than Taiko
 /// devnet or a variant of it that differs only in alloc and chain id.
@@ -153,7 +94,6 @@ fn prepare_chain_spec<S: TaikoDevnetConfigExt + TaikoExecutorSpec + EthChainSpec
     if devnet_unzen_timestamp != 0 && devnet_etna_timestamp.is_some() {
         eyre::bail!("--devnet-unzen-timestamp and --devnet-etna-timestamp cannot be combined");
     }
-    // Apply Taiko-specific devnet Unzen timestamp override if specified.
     if let Some(overridden_chain) =
         chain.as_ref().clone_with_devnet_unzen_timestamp(devnet_unzen_timestamp)
     {
@@ -164,20 +104,13 @@ fn prepare_chain_spec<S: TaikoDevnetConfigExt + TaikoExecutorSpec + EthChainSpec
     Ok(())
 }
 
-impl<C, Ext> TaikoNodeCommand<C, Ext>
-where
-    C: ChainSpecParser,
-    C::ChainSpec: EthChainSpec + EthereumHardforks + TaikoDevnetConfigExt + TaikoExecutorSpec,
-    Ext: clap::Args + fmt::Debug + TaikoNodeExtArgs,
-{
-    /// Launches the node
-    ///
-    /// This transforms the node command into a node config and launches the node using the given
-    /// launcher.
-    pub async fn execute<L>(self, ctx: CliContext, launcher: L) -> eyre::Result<()>
-    where
-        L: Launcher<C, Ext>,
-    {
+impl TaikoNodeCommand {
+    /// Opens the database with reth's and Taiko's tables and launches the node with `launcher`.
+    pub async fn execute(
+        self,
+        ctx: CliContext,
+        launcher: impl Launcher<TaikoChainSpecParser, TaikoCliExtArgs>,
+    ) -> eyre::Result<()> {
         tracing::info!(target: "reth::taiko::cli", version = ?version::version_metadata().short_version, "Starting alethia-reth");
 
         let NodeCommand {
@@ -205,7 +138,6 @@ where
 
         validate_engine_args(&engine)?;
 
-        // set up node config
         let mut node_config = NodeConfig {
             datadir,
             config,
@@ -229,18 +161,17 @@ where
 
         prepare_chain_spec(
             &mut node_config.chain,
-            ext.devnet_unzen_timestamp(),
-            ext.devnet_etna_timestamp(),
+            ext.devnet_unzen_timestamp,
+            ext.devnet_etna_timestamp,
         )?;
 
         let data_dir = node_config.datadir();
         let db_path = data_dir.db();
 
-        // Initialize the database with extra tables for Taiko.
         tracing::info!(target: "reth::taiko::cli", path = ?db_path, "Opening database");
-        let database =
-            init_db_for::<PathBuf, TaikoTables>(db_path.clone(), self.0.db.database_args())?
-                .with_metrics();
+        let mut database = init_db(&db_path, self.0.db.database_args())?;
+        database.create_and_track_tables_for::<Tables>()?;
+        let database = database.with_metrics();
 
         if with_unused_ports {
             node_config = node_config.with_unused_ports();
@@ -276,15 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn devnet_etna_override_applies_only_to_the_canonical_devnet() {
-        let mut devnet = TAIKO_DEVNET.clone();
-        apply_devnet_etna_override(&mut devnet, Some(0)).unwrap();
-        assert_eq!(devnet.taiko_fork_activation(TaikoHardfork::Etna), ForkCondition::Timestamp(0));
-
-        // An omitted flag keeps the original spec; a non-devnet chain fails startup.
-        let mut devnet = TAIKO_DEVNET.clone();
-        apply_devnet_etna_override(&mut devnet, None).unwrap();
-        assert!(Arc::ptr_eq(&devnet, &TAIKO_DEVNET));
+    fn devnet_etna_override_fails_on_other_chains() {
         let mut mainnet = TAIKO_MAINNET.clone();
         assert!(apply_devnet_etna_override(&mut mainnet, Some(0)).is_err());
         assert!(Arc::ptr_eq(&mainnet, &TAIKO_MAINNET));

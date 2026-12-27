@@ -10,9 +10,8 @@ use alloy_consensus::{BlockBody, Header, TxLegacy};
 use alloy_primitives::{Address, Bytes, Signature, TxKind, U256};
 use evm2::evm::InMemoryDB;
 use reth_db::{
-    ClientVersion, TableSet, Tables,
-    mdbx::{DatabaseArguments, init_db_for},
-    table::TableInfo,
+    ClientVersion,
+    mdbx::{DatabaseArguments, init_db},
     test_utils::{
         TempDatabase, create_test_rocksdb_dir, create_test_static_files_dir, tempdir_path,
     },
@@ -26,7 +25,7 @@ use reth_provider::{
     providers::{BlockchainProvider, RocksDBBuilder, StaticFileProvider},
     test_utils::MockNodeTypesWithDB,
 };
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
 use alethia_reth_evm::{factory::TaikoEvmFactory, spec::TaikoSpecId};
 use alloy_hardforks::ForkCondition;
@@ -59,28 +58,11 @@ pub(crate) fn create_taiko_test_provider_factory() -> ProviderFactory<MockNodeTy
 fn create_taiko_test_provider_factory_with_chain_spec(
     chain_spec: Arc<reth_ethereum::chainspec::ChainSpec>,
 ) -> ProviderFactory<MockNodeTypesWithDB> {
-    struct TaikoTables;
-
-    impl TableSet for TaikoTables {
-        fn tables() -> Box<dyn Iterator<Item = Box<dyn TableInfo>>> {
-            Box::new(
-                Tables::ALL.iter().map(|table| Box::new(*table) as Box<dyn TableInfo>).chain(
-                    alethia_reth_db::model::Tables::ALL
-                        .iter()
-                        .map(|table| Box::new(*table) as Box<dyn TableInfo>),
-                ),
-            )
-        }
-    }
-
     let (static_dir, _) = create_test_static_files_dir();
     let (rocksdb_dir, _) = create_test_rocksdb_dir();
     let path = tempdir_path();
-    let db = init_db_for::<PathBuf, TaikoTables>(
-        path.clone(),
-        DatabaseArguments::new(ClientVersion::default()),
-    )
-    .expect("init db");
+    let mut db = init_db(&path, DatabaseArguments::new(ClientVersion::default())).expect("init db");
+    db.create_and_track_tables_for::<alethia_reth_db::model::Tables>().expect("Taiko tables");
     let db = Arc::new(TempDatabase::new(db, path));
     ProviderFactory::new(
         db,

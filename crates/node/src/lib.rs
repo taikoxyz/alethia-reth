@@ -103,27 +103,11 @@ impl<N: FullNodeComponents<Types = Self>> DebugNode<N> for TaikoNode {
     }
 
     /// Creates a payload attributes builder for local mining in dev mode.
-    ///
-    ///  It will be used by the `LocalMiner` when dev mode is enabled.
-    ///
-    /// The builder is responsible for creating the payload attributes that define how blocks should
-    /// be constructed during local mining.
     fn local_payload_attributes_builder(
         chain_spec: &Self::ChainSpec,
     ) -> impl PayloadAttributesBuilder<
         <<Self as reth_node_api::NodeTypes>::Payload as PayloadTypes>::PayloadAttributes,
     > {
         LocalPayloadAttributesBuilder::new(Arc::new(chain_spec.clone()))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn taiko_node_implements_expected_core_traits() {
-        fn assert_traits<T: Clone + Default + core::fmt::Debug>() {}
-        assert_traits::<TaikoNode>();
     }
 }

@@ -232,7 +232,7 @@ where
             let timestamp = payload.payload_attributes.timestamp;
             let chain_spec = self.inner.chain_spec();
             let is_etna_build = chain_spec.is_etna_active(timestamp);
-            // Etna extraData bytes 1..6 hold the recovery generation, not a proposal ID.
+            // Etna extraData bytes 1..7 hold the recovery generation, not a proposal ID.
             let batch_id = (chain_spec.is_shasta_active(timestamp) && !is_etna_build)
                 .then(|| decode_shasta_proposal_id(payload.block_metadata.extra_data.as_ref()))
                 .flatten();
@@ -765,7 +765,7 @@ pub(crate) mod tests {
                     db.tx_ref().get::<StoredL1HeadOriginTable>(STORED_L1_HEAD_ORIGIN_KEY).unwrap(),
                     (legacy_build && !preconf).then_some(timestamp)
                 );
-                // Etna (100) bytes 1..6 are the generation, which never indexes a proposal.
+                // Etna (100) bytes 1..7 are the generation, which never indexes a proposal.
                 assert_eq!(
                     db.tx_ref().get::<BatchToLastBlock>(9).unwrap(),
                     (legacy_build && !preconf).then_some(timestamp)

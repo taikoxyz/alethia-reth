@@ -1,8 +1,6 @@
 #![cfg_attr(not(test), deny(missing_docs, clippy::missing_docs_in_private_items))]
 //! Rust Taiko node (alethia-reth) binary executable.
-use alethia_reth_cli::{
-    TaikoChainSpecParser, TaikoCli, TaikoCliExtArgs, command::TaikoNodeExtArgs,
-};
+use alethia_reth_cli::TaikoCli;
 use alethia_reth_node::{
     TaikoNode,
     proof_history::{install_proof_history, install_proof_history_rpc},
@@ -20,46 +18,41 @@ use tracing::info;
 static ALLOC: reth_cli_util::allocator::Allocator = reth_cli_util::allocator::new_allocator();
 
 fn main() {
-    // Enable backtraces unless a RUST_BACKTRACE value has already been explicitly provided.
     if std::env::var_os("RUST_BACKTRACE").is_none() {
         unsafe { std::env::set_var("RUST_BACKTRACE", "1") };
     }
 
-    if let Err(err) = TaikoCli::<TaikoChainSpecParser, TaikoCliExtArgs>::parse_args().run(
-        async move |builder, ext_args| {
-            info!(target: "reth::taiko::cli", "Launching Taiko node");
-            let node_builder = builder.node(TaikoNode);
-            let (node_builder, proof_history_handles) =
-                install_proof_history(node_builder, ext_args.proof_history_config())?;
-            let handle = node_builder
-                .extend_rpc_modules(move |mut ctx| {
-                    let provider = ctx.node().provider().clone();
+    if let Err(err) = TaikoCli::parse_args().run(async move |builder, ext_args| {
+        info!(target: "reth::taiko::cli", "Launching Taiko node");
+        let node_builder = builder.node(TaikoNode);
+        let (node_builder, proof_history_handles) =
+            install_proof_history(node_builder, ext_args.proof_history_config()?)?;
+        let handle = node_builder
+            .extend_rpc_modules(move |mut ctx| {
+                let provider = ctx.node().provider().clone();
 
-                    // Extend the RPC modules with `taiko_` namespace RPCs extensions.
-                    let taiko_rpc_ext = TaikoExt::new(provider.clone());
-                    ctx.modules.merge_configured(taiko_rpc_ext.into_rpc())?;
+                let taiko_rpc_ext = TaikoExt::new(provider.clone());
+                ctx.modules.merge_configured(taiko_rpc_ext.into_rpc())?;
 
-                    // Extend the RPC modules with `taikoAuth_` namespace RPCs extensions.
-                    let taiko_auth_rpc_ext = TaikoAuthExt::new(
-                        provider,
-                        ctx.node().pool().clone(),
-                        ctx.registry.eth_api().converter().clone(),
-                        ctx.node().evm_config().clone(),
-                    );
-                    ctx.auth_module.merge_auth_methods(taiko_auth_rpc_ext.into_rpc())?;
+                let taiko_auth_rpc_ext = TaikoAuthExt::new(
+                    provider,
+                    ctx.node().pool().clone(),
+                    ctx.registry.eth_api().converter().clone(),
+                    ctx.node().evm_config().clone(),
+                );
+                ctx.auth_module.merge_auth_methods(taiko_auth_rpc_ext.into_rpc())?;
 
-                    if let Some(handles) = proof_history_handles {
-                        install_proof_history_rpc(&mut ctx, handles)?;
-                    }
+                if let Some(handles) = proof_history_handles {
+                    install_proof_history_rpc(&mut ctx, handles)?;
+                }
 
-                    Ok(())
-                })
-                .launch_with_debug_capabilities()
-                .await?;
+                Ok(())
+            })
+            .launch_with_debug_capabilities()
+            .await?;
 
-            handle.wait_for_node_exit().await
-        },
-    ) {
+        handle.wait_for_node_exit().await
+    }) {
         eprintln!("Error: {err:?}");
         std::process::exit(1);
     }

@@ -58,9 +58,6 @@ impl Hardforks for TaikoChainSpec {
     }
 
     /// Returns the [`ForkId`] for the last fork.
-    ///
-    /// NOTE: This returns the latest implemented [`ForkId`]. In many cases this will be the future
-    /// [`ForkId`] on given network.
     fn latest_fork_id(&self) -> ForkId {
         self.inner.latest_fork_id()
     }
@@ -293,7 +290,7 @@ impl TaikoDevnetConfigExt for TaikoChainSpec {
     }
 }
 
-/// Helper methods for Ethereum forks.
+/// Taiko fork conditions and the `EtnaStaking` address of a chain.
 #[auto_impl::auto_impl(&, Arc)]
 pub trait TaikoExecutorSpec: EthereumHardforks {
     /// Retrieves [`ForkCondition`] by an [`TaikoHardfork`]. If `fork` is not present, returns

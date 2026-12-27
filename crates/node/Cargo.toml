@@ -8,13 +8,6 @@ license.workspace = true
 [lib]
 path = "src/lib.rs"
 
-[features]
-default = ["serde"]
-arbitrary = []
-client = []
-prover = []
-serde = ["dep:serde", "alethia-reth-chainspec/serde", "alethia-reth-primitives/serde"]
-
 [dependencies]
 alethia-reth-block = { path = "../block" }
 alethia-reth-chainspec = { path = "../chainspec" }
@@ -28,14 +21,11 @@ alloy-consensus = { workspace = true }
 alloy-eips = { workspace = true }
 alloy-primitives = { workspace = true }
 alloy-rpc-types-eth = { workspace = true }
-derive_more = { workspace = true }
-evm2 = { workspace = true }
 eyre = { workspace = true }
 futures-util = { workspace = true }
 reth = { workspace = true }
 reth-db = { workspace = true }
 reth-engine-local = { workspace = true }
-reth-engine-primitives = { workspace = true }
 reth-ethereum = { workspace = true }
 reth-ethereum-primitives = { workspace = true }
 reth-evm = { workspace = true }
@@ -46,12 +36,10 @@ reth-node-ethereum = { workspace = true }
 reth-optimism-trie = { workspace = true, features = ["metrics"] }
 reth-primitives-traits = { workspace = true }
 reth-provider = { workspace = true }
-reth-rpc = { workspace = true }
 reth-rpc-builder = { workspace = true }
 reth-rpc-eth-api = { workspace = true }
 reth-storage-api = { workspace = true }
 reth-trie-common = { workspace = true }
-serde = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["time"] }
 tracing = { workspace = true }
 
@@ -67,10 +55,12 @@ alloy-signer = { workspace = true }
 alloy-signer-local = { workspace = true }
 alloy-transport = { workspace = true }
 base64 = { workspace = true }
+evm2 = { workspace = true }
 reth-chainspec = { workspace = true }
 reth-db-common = { workspace = true }
 reth-evm-ethereum = { workspace = true }
 reth-provider = { workspace = true, features = ["test-utils"] }
+reth-rpc = { workspace = true }
 reth-trie = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

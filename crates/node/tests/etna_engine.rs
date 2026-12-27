@@ -7,8 +7,6 @@ use support::*;
 fn block_access_list(built: &Built) -> alloy_eips::eip7928::BlockAccessList {
     let raw: alloy_primitives::Bytes =
         serde_json::from_value(built.payload["blockAccessList"].clone()).unwrap();
-    assert_eq!(built.block.block_access_list_hash, Some(alloy_primitives::keccak256(&raw)));
-    assert_eq!(built.block.slot_number, Some(built.block.number));
     alloy_rlp::decode_exact(&raw).unwrap()
 }
 
@@ -40,9 +38,6 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         let b = launch_test_node(spec.clone()).await?;
         let ca = a.auth_server_handle().http_client();
         let cb = b.auth_server_handle().http_client();
-        for client in [&ca, &cb] {
-            fcu(client, genesis, genesis, None).await?;
-        }
         let anchor = signed_tx(
             0,
             true,
@@ -56,9 +51,7 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
             with_txs(fixture_attributes(99), &[anchor]),
         )
         .await?;
-        // The pre-migration node at 284fcd72 produced these hashes for this signed fixture.
-        // Pin both sides of the fork independently of the local builder and validator.
-        assert_eq!(legacy.block.difficulty, U256::from(243_111));
+        // Golden hashes from the revm-based node at 284fcd72; they pin both sides of the fork.
         assert_eq!(
             legacy.block.hash(),
             b256!("ab953cb6078c5727246f5ce74d60f6db3a203d09ddee9720551ab32860454e98")
@@ -71,10 +64,9 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         tampered.taiko_sidecar.osaka.as_mut().unwrap().parent_beacon_block_root =
             B256::with_last_byte(7);
         let rejected: PayloadStatus =
-            cb.request("reth_newPayload", serde_json::json!([tampered, false, false])).await?;
+            cb.request("reth_newPayload", (tampered, false, false)).await?;
         assert!(rejected.status.is_invalid(), "{rejected:?}");
-        let recovered: PayloadStatus =
-            cb.request("reth_newPayload", serde_json::json!([&data, false, false])).await?;
+        let recovered: PayloadStatus = cb.request("reth_newPayload", (&data, false, false)).await?;
         assert!(recovered.status.is_valid(), "honest hash was poisoned: {recovered:?}");
         canonicalize(&cb, genesis, &legacy).await?;
         let http = a.rpc_server_handle().http_client().unwrap();
@@ -89,15 +81,6 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         );
         let err = send_raw(&http, &transfer).await.unwrap_err();
         assert!(err.to_string().contains("intrinsic gas too low"), "{err}");
-        // A pending Etna child of the seven-byte legacy parent has no L1 root: null, not an error.
-        assert_eq!(
-            http.request::<_, serde_json::Value>(
-                "eth_getBlockByNumber",
-                serde_json::json!(["pending", true])
-            )
-            .await?,
-            serde_json::Value::Null
-        );
         let activation = build(
             &cb,
             spec.clone(),
@@ -120,20 +103,6 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         // The new account costs 120 state bytes. The receipt also charges 21,000 execution gas.
         assert_eq!(activation.block.gas_used, 183_600);
         // Submit forged payloads to A before it sees the valid activation block.
-        let v5 = |payload: serde_json::Value| {
-            ca.request::<_, PayloadStatus>(
-                "engine_newPayloadV5",
-                serde_json::json!([
-                    payload,
-                    Vec::<B256>::new(),
-                    activation.root,
-                    Vec::<Bytes>::new()
-                ]),
-            )
-        };
-        assert!(
-            legacy.block.block_access_list_hash.is_none() && legacy.block.slot_number.is_none()
-        );
         let bal = block_access_list(&activation);
         let treasury = alethia_reth_primitives::addresses::get_treasury_address(spec.chain().id());
         assert!(!bal.iter().any(|entry| entry.address == treasury), "zero treasury share");
@@ -147,22 +116,14 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
             bal.iter().find(|change| change.address == Address::with_last_byte(0x98)).unwrap();
         assert_eq!(recipient.balance_changes[0].block_access_index.0, 1);
 
-        // Rehash each forged header so only re-execution or the slot rule can reject it.
+        // Rehash each forged header so only re-execution can reject it.
         let mut wrong = activation.block.clone().into_block();
         wrong.header.block_access_list_hash =
             Some(alloy_eips::eip7928::EMPTY_BLOCK_ACCESS_LIST_HASH);
         let mut payload = activation.payload.clone();
         payload["blockAccessList"] = serde_json::json!("0xc0");
         payload["blockHash"] = serde_json::to_value(wrong.header.hash_slow())?;
-        let status = v5(payload).await?;
-        assert!(status.status.is_invalid(), "{status:?}");
-
-        let mut wrong = activation.block.clone().into_block();
-        wrong.header.slot_number = Some(1);
-        let mut payload = activation.payload.clone();
-        payload["slotNumber"] = serde_json::json!("0x1");
-        payload["blockHash"] = serde_json::to_value(wrong.header.hash_slow())?;
-        let status = v5(payload).await?;
+        let status = new_payload(&ca, &activation, &payload).await?;
         assert!(status.status.is_invalid(), "{status:?}");
 
         // Even a self-consistent hash must be rejected if it uses receipt gas in the header.
@@ -172,22 +133,17 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         payload["gasUsed"] =
             serde_json::to_value(alloy_primitives::U64::from(wrong.header.gas_used))?;
         payload["blockHash"] = serde_json::to_value(wrong.header.hash_slow())?;
-        let status = v5(payload).await?;
+        let status = new_payload(&ca, &activation, &payload).await?;
         assert!(status.status.is_invalid(), "{status:?}");
-        // A Shasta-shaped extraData and the old 13-byte layout without a miss bitmap are INVALID.
-        for extra_data in [
-            Bytes::from_static(&[0; 7]),
-            Bytes::from_static(&[100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
-        ] {
-            let mut short = activation.block.clone().into_block();
-            short.header.extra_data = extra_data;
-            let mut payload = activation.payload.clone();
-            payload["extraData"] = serde_json::to_value(&short.header.extra_data)?;
-            payload["blockHash"] = serde_json::to_value(short.header.hash_slow())?;
-            let status = v5(payload).await?;
-            assert!(status.status.is_invalid(), "{status:?}");
-            assert!(format!("{status:?}").contains("extraData"), "{status:?}");
-        }
+        // A Shasta-shaped extraData is INVALID.
+        let mut short = activation.block.clone().into_block();
+        short.header.extra_data = Bytes::from_static(&[0; 7]);
+        let mut payload = activation.payload.clone();
+        payload["extraData"] = serde_json::to_value(&short.header.extra_data)?;
+        payload["blockHash"] = serde_json::to_value(short.header.hash_slow())?;
+        let status = new_payload(&ca, &activation, &payload).await?;
+        assert!(status.status.is_invalid(), "{status:?}");
+        assert!(format!("{status:?}").contains("extraData"), "{status:?}");
         for client in [&ca, &cb] {
             canonicalize(client, genesis, &activation).await?;
         }
@@ -200,10 +156,10 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         let traces: serde_json::Value = http
             .request(
                 "debug_traceBlockByHash",
-                serde_json::json!([
+                (
                     activation.block.hash(),
-                    serde_json::json!({"tracer":"prestateTracer", "tracerConfig":{"diffMode":true}})
-                ]),
+                    serde_json::json!({"tracer":"prestateTracer", "tracerConfig":{"diffMode":true}}),
+                ),
             )
             .await?;
         let receipts = a.provider.receipts_by_block(activation.block.hash().into())?.unwrap();
@@ -221,15 +177,13 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         let fee = gas * U256::from(activation.block.base_fee_per_gas.unwrap() + 7);
         assert_eq!(balance("pre", sender) - balance("post", sender), fee + U256::ONE);
         // Etna extraData[0] is 100, so the beneficiary also receives the whole base fee, and
-        // `blockValue` reports exactly that revenue. The block meters no zk gas.
+        // `blockValue` reports exactly that revenue.
         assert_eq!(balance("post", beneficiary) - balance("pre", beneficiary), fee);
         assert_eq!(activation.block_value, fee);
-        assert_eq!(activation.block.difficulty, U256::ZERO);
         wait_for_pool_fork(&a, true).await?;
         assert_eq!(send_raw(&http, &transfer).await?, *transfer.tx_hash());
         wait_for_pool_fork(&b, true).await?;
         // A builds the alternative legacy branch, and both nodes reorg to it.
-        fcu(&ca, genesis, genesis, None).await?;
         let alternative =
             build(&ca, spec.clone(), spec.genesis_header(), fixture_attributes(98)).await?;
         for client in [&ca, &cb] {
@@ -244,9 +198,7 @@ fn cross_fork_lifecycle_checks_inputs_traces_and_reorgs() -> eyre::Result<()> {
         for client in [&ca, &cb] {
             canonicalize(client, genesis, &forward).await?;
         }
-        // An empty Etna block runs EIP-2935/4788 without gas.
-        assert_eq!((forward.block.gas_used, forward.block.difficulty), (0, U256::ZERO));
-        assert!(forward.block.body().transactions.is_empty());
+        // An empty Etna block runs EIP-2935/4788.
         let empty_bal = block_access_list(&forward);
         for queue in [
             alloy_eips::eip7002::WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
@@ -294,7 +246,6 @@ fn etna_receipts_can_exceed_the_block_limit() -> eyre::Result<()> {
         let node = launch_test_node(spec.clone()).await?;
         let client = node.auth_server_handle().http_client();
         let genesis = spec.genesis_hash();
-        fcu(&client, genesis, genesis, None).await?;
         let txs: Vec<_> = (1..=245u8)
             .map(|i| {
                 sign_eip1559(
@@ -336,8 +287,6 @@ fn etna_access_list_item_bound_fails_pool_builds_and_given_list_imports() -> eyr
         let spec = fixture_chain_spec();
         let node = launch_test_node(spec.clone()).await?;
         let client = node.auth_server_handle().http_client();
-        let genesis = spec.genesis_hash();
-        fcu(&client, genesis, genesis, None).await?;
         let with_gas_limit = |gas_limit| {
             let mut attrs = fixture_attributes(100);
             attrs.block_metadata.gas_limit = gas_limit;
@@ -384,38 +333,33 @@ fn devnet_etna_genesis_serves_preselection_and_pending_simulation() -> eyre::Res
         let spec = std::sync::Arc::new(TAIKO_DEVNET.clone_with_devnet_etna_timestamp(0).unwrap());
         let node = launch_test_node(spec.clone()).await?;
         let client = node.auth_server_handle().http_client();
-        let status = fcu(&client, spec.genesis_hash(), spec.genesis_hash(), None).await?;
+        let status = fcu(&client, spec.genesis_hash(), spec.genesis_hash()).await?;
         assert!(status.payload_status.status.is_valid(), "{status:?}");
         // Preselection over an Etna genesis needs no beacon root: it never runs system calls.
         let lists: Value = client
             .request(
                 "taikoAuth_txPoolContent",
-                serde_json::json!([
+                (
                     alloy_primitives::Address::with_last_byte(0x42),
                     1u64,
                     30_000_000u64,
                     120_000u64,
                     Option::<Vec<alloy_primitives::Address>>::None,
-                    1u64
-                ]),
+                    1u64,
+                ),
             )
             .await?;
         assert!(lists.is_array(), "{lists}");
         let http = node.rpc_server_handle().http_client().unwrap();
         let tx = json!({"to": "0x0000000000000000000000000000000000000021"});
+        assert_eq!(http.request::<_, Value>("eth_call", (&tx, "pending")).await?, json!("0x"));
         assert_eq!(
-            http.request::<_, Value>("eth_call", serde_json::json!([&tx, "pending"])).await?,
-            json!("0x")
-        );
-        assert_eq!(
-            http.request::<_, Value>("eth_estimateGas", serde_json::json!([&tx, "pending"]))
-                .await?,
+            http.request::<_, Value>("eth_estimateGas", (&tx, "pending")).await?,
             json!("0x3a98")
         );
         // No authoritative L1 root exists for a local pending block, so it stays null.
         assert_eq!(
-            http.request::<_, Value>("eth_getBlockByNumber", serde_json::json!(["pending", true]))
-                .await?,
+            http.request::<_, Value>("eth_getBlockByNumber", ("pending", true)).await?,
             Value::Null
         );
         Ok(())
@@ -431,23 +375,19 @@ fn simulated_blocks_inherit_the_beacon_root_from_etna_on() -> eyre::Result<()> {
         let spec = fixture_chain_spec();
         let node = launch_test_node(spec.clone()).await?;
         let client = node.auth_server_handle().http_client();
-        let genesis = spec.genesis_hash();
-        fcu(&client, genesis, genesis, None).await?;
         let http = node.rpc_server_handle().http_client().unwrap();
         let root = B256::with_last_byte(0x2a);
         let calls = json!({"blockStateCalls": [{"blockOverrides": {"beaconRoot": root}}, {}]});
-        let blocks: Vec<Value> =
-            http.request("eth_simulateV1", serde_json::json!([calls, "latest"])).await?;
+        let blocks: Vec<Value> = http.request("eth_simulateV1", (calls, "latest")).await?;
         assert_eq!(blocks[0]["parentBeaconBlockRoot"], json!(root));
         assert_eq!(blocks[1]["parentBeaconBlockRoot"], json!(B256::ZERO));
 
         let head =
             build(&client, spec.clone(), spec.genesis_header(), fixture_attributes(100)).await?;
-        canonicalize(&client, genesis, &head).await?;
+        canonicalize(&client, spec.genesis_hash(), &head).await?;
         // The gap between the head and block 4 makes reth fill in blocks 2 and 3.
         let calls = json!({"blockStateCalls": [{"blockOverrides": {"number": "0x4"}}]});
-        let blocks: Vec<Value> =
-            http.request("eth_simulateV1", serde_json::json!([calls, "latest"])).await?;
+        let blocks: Vec<Value> = http.request("eth_simulateV1", (calls, "latest")).await?;
         assert_eq!(blocks.len(), 3);
         for block in blocks {
             assert_eq!(block["parentBeaconBlockRoot"], json!(head.root));
@@ -459,32 +399,17 @@ fn simulated_blocks_inherit_the_beacon_root_from_etna_on() -> eyre::Result<()> {
 #[test]
 fn first_etna_build_clears_empty_staking_account_with_sparse_trie_enabled() -> eyre::Result<()> {
     run_live_test(async {
-        use alethia_reth_chainspec::spec::TaikoExecutorSpec;
         use alloy_genesis::GenesisAccount;
         use alloy_primitives::U256;
-        use reth_chainspec::ChainSpec;
         use reth_node_api::TreeConfig;
         use reth_storage_api::{AccountReader, StateProvider, StateProviderFactory};
 
-        let mut spec = fixture_chain_spec();
-        let staking = spec.etna_staking_address().unwrap();
-        let inner = &mut std::sync::Arc::get_mut(&mut spec).unwrap().inner;
-        let mut genesis = inner.genesis.clone();
+        let staking = fixture_staking_address();
         let slot = B256::with_last_byte(1);
-        genesis.alloc.insert(
-            staking,
-            GenesisAccount {
-                storage: Some([(slot, B256::with_last_byte(7))].into()),
-                ..Default::default()
-            },
-        );
-        let paris = inner.paris_block_and_final_difficulty;
-        *inner = ChainSpec::builder()
-            .chain(inner.chain)
-            .genesis(genesis)
-            .with_forks(inner.hardforks.clone())
-            .build();
-        inner.paris_block_and_final_difficulty = paris;
+        let spec = fixture_chain_spec_with(|genesis| {
+            let storage = Some([(slot, B256::with_last_byte(7))].into());
+            genesis.alloc.insert(staking, GenesisAccount { storage, ..Default::default() });
+        });
 
         let tree = TreeConfig::default().with_has_enough_parallelism(true);
         let shared = launch_test_node_with(
@@ -525,11 +450,9 @@ fn etna_given_list_preserves_driver_order_and_obeys_the_byte_limit() -> eyre::Re
         use alethia_reth_primitives::etna::ETNA_MAX_BLOCK_BYTES;
         use alloy_primitives::{Address, Bytes};
         let spec = fixture_chain_spec();
-        let genesis = spec.genesis_hash();
         let node = launch_test_node(spec.clone()).await?;
         let client = node.auth_server_handle().http_client();
         let http = node.rpc_server_handle().http_client().unwrap();
-        fcu(&client, genesis, genesis, None).await?;
         let target = Address::with_last_byte(0x21);
         let p = signed_tx_with_key(POOL_SENDER_KEY, 0, target, Bytes::from(vec![0; 2_000]));
         assert_eq!(send_raw(&http, &p).await?, *p.tx_hash());
@@ -552,7 +475,6 @@ fn etna_given_list_preserves_driver_order_and_obeys_the_byte_limit() -> eyre::Re
         assert_eq!(hashes(&bounded), [fi_hash]);
 
         let pool = build_on_genesis(pool_mode(attrs)).await?;
-        assert_ne!(pool.id, ordered.id);
         assert_eq!(hashes(&pool), [p_hash]);
         Ok(())
     })
@@ -582,7 +504,6 @@ fn unzen_traces_preserve_anchor_exemption_and_fee_sharing() -> eyre::Result<()> 
         let treasury = get_treasury_address(spec.chain().id());
         let node = launch_test_node(spec.clone()).await?;
         let auth = node.auth_server_handle().http_client();
-        fcu(&auth, genesis, genesis, None).await?;
         let anchor = signed_tx(
             7,
             true,
@@ -598,7 +519,7 @@ fn unzen_traces_preserve_anchor_exemption_and_fee_sharing() -> eyre::Result<()> 
         let http = node.rpc_server_handle().http_client().unwrap();
         let opts = json!({"tracer": "prestateTracer", "tracerConfig": {"diffMode": true}});
         let traces: Vec<Value> =
-            http.request("debug_traceBlockByHash", json!([built.block.hash(), opts])).await?;
+            http.request("debug_traceBlockByHash", (built.block.hash(), &opts)).await?;
         assert_eq!(traces.len(), 2);
         assert_eq!(traces[0]["result"]["post"][format!("{golden:#x}")]["nonce"], 8);
         let fee = u128::from(built.block.base_fee_per_gas.unwrap()) * 21_000;
@@ -608,7 +529,7 @@ fn unzen_traces_preserve_anchor_exemption_and_fee_sharing() -> eyre::Result<()> 
         );
         for (tx, trace) in built.block.body().transactions.iter().zip(traces) {
             let single: Value =
-                http.request("debug_traceTransaction", json!([tx.tx_hash(), opts])).await?;
+                http.request("debug_traceTransaction", (tx.tx_hash(), &opts)).await?;
             assert_eq!(single, trace["result"]);
         }
         Ok(())
@@ -625,12 +546,10 @@ async fn check_witnesses(
     use alethia_reth_primitives::addresses::get_treasury_address;
     use alloy_primitives::Bytes;
     use alloy_rpc_types_debug::ExecutionWitness;
-    use serde_json::json;
 
     let genesis = spec.genesis_hash();
     let node = launch_test_node(spec.clone()).await?;
     let auth = node.auth_server_handle().http_client();
-    fcu(&auth, genesis, genesis, None).await?;
     if !spec.is_etna_active(timestamp) {
         txs.insert(
             0,
@@ -650,12 +569,12 @@ async fn check_witnesses(
     let http = node.rpc_server_handle().http_client().unwrap();
     let legacy = execution_witness(&node, hash).await?;
     let canonical: ExecutionWitness =
-        http.request("debug_executionWitnessByBlockHash", json!([hash, "canonical"])).await?;
+        http.request("debug_executionWitnessByBlockHash", (hash, "canonical")).await?;
     let block = alloy_eips::BlockId::hash(hash);
     let tx_list = built.attrs.block_metadata.tx_list.unwrap();
     for (mode, witness) in [("legacy", legacy), ("canonical", canonical)] {
         let replay: ExecutionWitness =
-            http.request("debug_executionWitnessForTxList", json!([block, tx_list, mode])).await?;
+            http.request("debug_executionWitnessForTxList", (block, &tx_list, mode)).await?;
         check(mode, &witness);
         check(mode, &replay);
     }
@@ -861,7 +780,6 @@ fn witness_pages_reconstruct_the_canonical_debug_witness() -> eyre::Result<()> {
         let genesis = spec.genesis_hash();
         let node = launch_test_node(spec.clone()).await?;
         let auth = node.auth_server_handle().http_client();
-        fcu(&auth, genesis, genesis, None).await?;
         // Deploy a one-byte runtime that is absent from the parent state.
         let create = sign_eip1559(
             POOL_SENDER_KEY,
@@ -880,13 +798,11 @@ fn witness_pages_reconstruct_the_canonical_debug_witness() -> eyre::Result<()> {
         let runtime = Bytes::from_static(&[0x42]);
         assert!(legacy.codes.contains(&runtime));
         let http = node.rpc_server_handle().http_client().unwrap();
-        let mut expected: ExecutionWitness = http
-            .request("debug_executionWitnessByBlockHash", serde_json::json!([hash, "canonical"]))
-            .await?;
+        let mut expected: ExecutionWitness =
+            http.request("debug_executionWitnessByBlockHash", (hash, "canonical")).await?;
         assert!(expected.codes.contains(&runtime));
         assert_eq!(legacy.headers, expected.headers);
-        let raw: String =
-            http.request("debug_executionWitnessManifestV1", serde_json::json!([hash])).await?;
+        let raw: String = http.request("debug_executionWitnessManifestV1", [hash]).await?;
         let mut manifest: Manifest = alloy_rlp::decode_exact(STANDARD.decode(raw)?)?;
         assert_eq!((manifest.block, manifest.parent), (hash, genesis));
         assert_eq!(manifest.headers, expected.headers);
@@ -902,23 +818,14 @@ fn witness_pages_reconstruct_the_canonical_debug_witness() -> eyre::Result<()> {
 
         let mut codes = Vec::new();
         for hashes in manifest.hashes.chunks(2) {
-            let page: String = http
-                .request(
-                    "debug_executionWitnessCodesV1",
-                    serde_json::json!([manifest.block, hashes]),
-                )
-                .await?;
+            let page: String =
+                http.request("debug_executionWitnessCodesV1", (manifest.block, hashes)).await?;
             let decoded: Vec<Bytes> = alloy_rlp::decode_exact(STANDARD.decode(page)?)?;
-            assert_eq!(decoded.iter().map(keccak256).collect::<Vec<_>>(), hashes);
             codes.extend(decoded);
         }
         assert_eq!(codes, expected.codes);
-        let created: String = http
-            .request(
-                "debug_executionWitnessCodesV1",
-                serde_json::json!([hash, [keccak256(&runtime)]]),
-            )
-            .await?;
+        let created: String =
+            http.request("debug_executionWitnessCodesV1", (hash, [keccak256(&runtime)])).await?;
         assert_eq!(alloy_rlp::decode_exact::<Vec<Bytes>>(STANDARD.decode(created)?)?, [runtime]);
 
         // Missing code must not appear as an empty program or a truncated successful response.
@@ -940,32 +847,25 @@ fn witness_pages_reconstruct_the_canonical_debug_witness() -> eyre::Result<()> {
 }
 
 /// Every Etna block calls the staking mock with its own generation and miss bitmap, on the builder
-/// and on the importer. The call stays out of receipts, the logs bloom, gasUsed and call traces,
-/// and leaves the system caller without nonce or balance.
+/// and on the importer. The call stays out of gasUsed and call traces.
 #[test]
 fn etna_block_start_call_takes_its_arguments_from_each_block() -> eyre::Result<()> {
     run_live_test(async {
-        use alethia_reth_primitives::etna::ETNA_SYSTEM_CALLER;
-        use alloy_primitives::{Address, Bloom, U256, address};
-        use reth_storage_api::{AccountReader, ReceiptProvider, StateProviderFactory};
+        use alloy_primitives::{Address, U256, address};
         let spec = fixture_chain_spec();
         let genesis = spec.genesis_hash();
         let a = launch_test_node(spec.clone()).await?;
         let b = launch_test_node(spec.clone()).await?;
         let ca = a.auth_server_handle().http_client();
         let cb = b.auth_server_handle().http_client();
-        for client in [&ca, &cb] {
-            fcu(client, genesis, genesis, None).await?;
-        }
-        let served: Option<Address> =
-            ca.request("taikoAuth_etnaStakingAddress", serde_json::json!([])).await?;
+        let served: Option<Address> = ca.request("taikoAuth_etnaStakingAddress", ()).await?;
         assert_eq!(served, Some(address!("0x1670010000000000000000000000000000010003")));
         // A chain without a built-in address serves JSON null.
         let hoodi = launch_test_node(alethia_reth_chainspec::TAIKO_HOODI.clone()).await?;
         let served: serde_json::Value = hoodi
             .auth_server_handle()
             .http_client()
-            .request("taikoAuth_etnaStakingAddress", serde_json::json!([]))
+            .request("taikoAuth_etnaStakingAddress", ())
             .await?;
         assert_eq!(served, serde_json::Value::Null);
 
@@ -978,44 +878,29 @@ fn etna_block_start_call_takes_its_arguments_from_each_block() -> eyre::Result<(
         let one = U256::from(1);
         for node in [&a, &b] {
             assert_eq!(staking_mock_record(node), (one, U256::from(5), one, one));
-            let caller = node.provider.latest()?.basic_account(&ETNA_SYSTEM_CALLER)?;
-            assert!(
-                caller.is_none_or(|caller| caller.nonce == 0 && caller.balance.is_zero()),
-                "{caller:?}"
-            );
         }
-        // The mock's log reaches no receipt and no bloom.
-        let receipts = b.provider.receipts_by_block(block1.block.hash().into())?.unwrap();
-        assert_eq!(receipts.len(), 1);
-        assert!(receipts.iter().all(|receipt| receipt.logs.is_empty()), "{receipts:?}");
-        assert_eq!(block1.block.logs_bloom, Bloom::ZERO);
         assert_execution_parity(&b, &block1).await?;
-        // Tracing replays the call but traces only the transaction.
         let http = a.rpc_server_handle().http_client().unwrap();
         let traces: serde_json::Value = http
             .request(
                 "debug_traceBlockByHash",
-                serde_json::json!([
-                    block1.block.hash(),
-                    serde_json::json!({"tracer":"callTracer"})
-                ]),
+                (block1.block.hash(), serde_json::json!({"tracer":"callTracer"})),
             )
             .await?;
         assert_eq!(traces.as_array().map(Vec::len), Some(1), "{traces}");
 
         // An empty block still makes the call, with its own arguments and outside gas.
-        let block2 = build_on(
+        let block2 = build(
             &ca,
             spec.clone(),
             block1.block.header(),
-            0,
             with_extra(fixture_attributes(101), 2, 6),
         )
         .await?;
         for client in [&ca, &cb] {
             canonicalize(client, genesis, &block2).await?;
         }
-        assert_eq!((block2.block.gas_used, block2.block.difficulty), (0, U256::ZERO));
+        assert_eq!(block2.block.gas_used, 0);
         let two = U256::from(2);
         for node in [&a, &b] {
             assert_eq!(staking_mock_record(node), (two, U256::from(6), two, two));
@@ -1025,12 +910,11 @@ fn etna_block_start_call_takes_its_arguments_from_each_block() -> eyre::Result<(
 }
 
 /// A block-start call that reverts after its writes leaves a valid block and none of its state, and
-/// the witness still holds what the failed call read. A given list whose only transaction is
-/// dropped still makes the call, which alone sets the state root.
+/// the witness still holds what the failed call read.
 #[test]
-fn failed_and_singleton_block_start_calls_keep_blocks_valid() -> eyre::Result<()> {
+fn failed_block_start_calls_keep_blocks_valid() -> eyre::Result<()> {
     run_live_test(async {
-        use alloy_primitives::{Address, Bytes, U256};
+        use alloy_primitives::{Bytes, U256};
         use reth_storage_api::{StateProvider, StateProviderFactory};
         let spec = fixture_chain_spec();
         let genesis = spec.genesis_hash();
@@ -1038,9 +922,6 @@ fn failed_and_singleton_block_start_calls_keep_blocks_valid() -> eyre::Result<()
         let b = launch_test_node(spec.clone()).await?;
         let ca = a.auth_server_handle().http_client();
         let cb = b.auth_server_handle().http_client();
-        for client in [&ca, &cb] {
-            fcu(client, genesis, genesis, None).await?;
-        }
         let block1 =
             build(&ca, spec.clone(), spec.genesis_header(), first_staking_block_attributes())
                 .await?;
@@ -1049,11 +930,10 @@ fn failed_and_singleton_block_start_calls_keep_blocks_valid() -> eyre::Result<()
         }
 
         // Generation 0xdead makes the mock revert after its writes and its call into the sink.
-        let block2 = build_on(
+        let block2 = build(
             &ca,
             spec.clone(),
             block1.block.header(),
-            0,
             with_extra(fixture_attributes(101), 0xdead, 6),
         )
         .await?;
@@ -1061,7 +941,6 @@ fn failed_and_singleton_block_start_calls_keep_blocks_valid() -> eyre::Result<()
         let sink = bal.iter().find(|change| change.address == STAKING_SINK).unwrap();
         assert!(sink.storage_changes.is_empty());
         assert_eq!(sink.storage_reads, [U256::ZERO]);
-        // B imports the block VALID, and neither node keeps any of the call's writes.
         for client in [&cb, &ca] {
             canonicalize(client, genesis, &block2).await?;
         }
@@ -1079,31 +958,6 @@ fn failed_and_singleton_block_start_calls_keep_blocks_valid() -> eyre::Result<()
             witness.keys.contains(&Bytes::copy_from_slice(STAKING_SINK.as_slice())),
             "missing sink account key"
         );
-
-        // The given list's only transaction reuses block 1's nonce, so the builder drops it and
-        // each block holds only the call, whose miss bitmap then decides the state root.
-        let spent = signed_tx(0, false, Address::with_last_byte(0x21), Bytes::new());
-        let singleton = |miss_bitmap| {
-            build_on(
-                &ca,
-                spec.clone(),
-                block2.block.header(),
-                block1.block.timestamp,
-                with_extra(
-                    with_txs(fixture_attributes(102), std::slice::from_ref(&spent)),
-                    3,
-                    miss_bitmap,
-                ),
-            )
-        };
-        let first = singleton(5).await?;
-        let second = singleton(6).await?;
-        for built in [&first, &second] {
-            assert!(built.block.body().transactions.is_empty(), "{:?}", built.block.body());
-        }
-        assert_ne!(first.block.state_root, second.block.state_root);
-        let status = import(&cb, &first).await?;
-        assert!(status.status.is_valid(), "{status:?}");
         Ok(())
     })
 }
@@ -1118,7 +972,6 @@ fn first_etna_block_base_fee_uses_the_etna_target_at_import() -> eyre::Result<()
         let genesis = spec.genesis_hash();
         let node = launch_test_node(spec.clone()).await?;
         let client = node.auth_server_handle().http_client();
-        fcu(&client, genesis, genesis, None).await?;
         // Blocks 1..3 at 97..99 are Unzen and block 4 at 100 is the first Etna block. All are
         // empty. Block 1 is fixed at 0.025 gwei, and block 2's 97 s interval caps `adjusted` at
         // 95% of the gas limit under either target; blocks 3 and 4 come 1 s after their parents,

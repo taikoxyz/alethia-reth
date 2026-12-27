@@ -12,7 +12,6 @@ hardfork!(
     ///
     /// When building a list of hardforks for a chain, it's still expected to zip with
     /// [`EthereumHardfork`].
-    #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     TaikoHardfork {
         /// Ontake protocol upgrade.
         Ontake,

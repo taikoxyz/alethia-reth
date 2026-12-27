@@ -39,16 +39,13 @@ fn test_validate_against_parent_eip4396_base_fee() {
 
 #[test]
 fn test_validate_input_selector() {
-    // Valid selector
     let input = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc];
     let expected_selector = [0x12, 0x34, 0x56, 0x78];
     assert!(validate_input_selector(&input, &expected_selector).is_ok());
 
-    // Invalid selector
     let wrong_selector = [0x11, 0x22, 0x33, 0x44];
     assert!(validate_input_selector(&input, &wrong_selector).is_err());
 
-    // Empty input
     let empty_input = [];
     assert!(validate_input_selector(&empty_input, &expected_selector).is_err());
 }
@@ -673,7 +670,6 @@ fn base_fee_spec(etna_time: u64) -> TaikoChainSpec {
     spec
 }
 
-/// A parent header with a 30,000,000 gas limit.
 fn fee_parent(number: u64, timestamp: u64, base_fee: u64, gas_used: u64) -> Header {
     Header {
         number,

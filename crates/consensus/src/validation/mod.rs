@@ -71,10 +71,7 @@ impl<N> FullConsensus<N> for TaikoBeaconConsensus
 where
     N: NodePrimitives,
 {
-    /// Validate a block with regard to execution results:
-    ///
-    /// - Compares the receipts root in the block header to the block body
-    /// - Compares the gas used in the block header to the actual gas usage after execution
+    /// Runs reth's post-execution checks, then the Taiko zk gas and anchor checks.
     fn validate_block_post_execution(
         &self,
         block: &RecoveredBlock<N::Block>,

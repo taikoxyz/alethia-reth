@@ -109,13 +109,11 @@ reth-node-ethereum = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12
 reth-payload-builder = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-payload-builder-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-payload-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
-reth-primitives = { git = "https://github.com/paradigmxyz/reth", package = "reth-ethereum-primitives", tag = "v2.12.1", default-features = false }
 reth-primitives-traits = { version = "0.9.0", default-features = false }
 reth-provider = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-prune-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-rpc = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-rpc-builder = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
-reth-rpc-convert = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-rpc-engine-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-rpc-eth-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-rpc-eth-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
@@ -124,7 +122,6 @@ reth-storage-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1
 reth-storage-errors = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
 reth-storage-overlay = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-tasks = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
-reth-tracing = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-transaction-pool = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-trie = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
 reth-trie-common = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }

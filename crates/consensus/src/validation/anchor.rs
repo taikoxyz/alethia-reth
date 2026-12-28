@@ -6,7 +6,7 @@ use reth_consensus::ConsensusError;
 use reth_primitives_traits::{Block, BlockBody, RecoveredBlock, SignedTransaction};
 
 use alethia_reth_chainspec::{hardfork::TaikoHardforks, spec::TaikoChainSpec};
-use alethia_reth_evm::alloy::TAIKO_GOLDEN_TOUCH_ADDRESS;
+use alethia_reth_primitives::addresses::TAIKO_GOLDEN_TOUCH_ADDRESS;
 
 pub use crate::anchor_constants::{
     ANCHOR_V1_SELECTOR, ANCHOR_V1_V2_GAS_LIMIT, ANCHOR_V2_SELECTOR, ANCHOR_V3_SELECTOR,
@@ -29,7 +29,6 @@ pub fn validate_anchor_transaction(
     chain_spec: &TaikoChainSpec,
     ctx: AnchorValidationContext,
 ) -> Result<(), ConsensusError> {
-    // Ensure the input data starts with one of the anchor selectors.
     if chain_spec.is_shasta_active(ctx.timestamp) {
         validate_input_selector(anchor_transaction.input(), ANCHOR_V4_SELECTOR)?;
     } else if chain_spec.is_pacaya_active_at_block(ctx.block_number) {
@@ -40,12 +39,10 @@ pub fn validate_anchor_transaction(
         validate_input_selector(anchor_transaction.input(), ANCHOR_V1_SELECTOR)?;
     }
 
-    // Ensure the value is zero.
     if anchor_transaction.value() != U256::ZERO {
         return Err(ConsensusError::msg("Anchor transaction value must be zero"));
     }
 
-    // Ensure the gas limit is correct.
     let gas_limit = if chain_spec.is_pacaya_active_at_block(ctx.block_number) {
         ANCHOR_V3_V4_GAS_LIMIT
     } else {
@@ -58,7 +55,6 @@ pub fn validate_anchor_transaction(
         )));
     }
 
-    // Ensure the tip is equal to zero.
     let anchor_transaction_tip = anchor_transaction
         .effective_tip_per_gas(ctx.base_fee_per_gas)
         .ok_or_else(|| ConsensusError::msg("Anchor transaction tip must be set to zero"))?;
@@ -69,13 +65,12 @@ pub fn validate_anchor_transaction(
         )));
     }
 
-    // Ensure the sender is the treasury address.
     let sender = anchor_transaction.try_recover().map_err(|err| {
         ConsensusError::msg(format!("Anchor transaction sender must be recoverable: {err}"))
     })?;
     if sender != Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS) {
         return Err(ConsensusError::msg(format!(
-            "Anchor transaction sender must be the treasury address, got {sender}"
+            "Anchor transaction sender must be the golden touch address, got {sender}"
         )));
     }
 

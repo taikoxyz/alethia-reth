@@ -1,4 +1,3 @@
-//! reth execution boundaries for the native Taiko host.
 use alloy_primitives::Address;
 use evm2::{
     AccountInfo, Evm, ExecutedTx, Inspector, TxResult, TxResultWithState,

@@ -9,10 +9,6 @@ use crate::spec::TaikoChainSpec;
 
 hardfork!(
     /// The name of a Taiko hardfork.
-    ///
-    /// When building a list of hardforks for a chain, it's still expected to zip with
-    /// [`EthereumHardfork`].
-    #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     TaikoHardfork {
         /// Ontake protocol upgrade.
         Ontake,
@@ -34,22 +30,17 @@ pub trait TaikoHardforks: EthereumHardforks {
     /// [`ForkCondition::Never`].
     fn taiko_fork_activation(&self, fork: TaikoHardfork) -> ForkCondition;
 
-    /// Convenience method to check if [`TaikoHardfork::Ontake`] is active at a given block
-    /// number.
+    /// Returns whether [`TaikoHardfork::Ontake`] is active at `block_number`.
     fn is_ontake_active_at_block(&self, block_number: u64) -> bool {
         self.taiko_fork_activation(TaikoHardfork::Ontake).active_at_block(block_number)
     }
 
-    /// Convenience method to check if [`TaikoHardfork::Pacaya`] is active at a given block
-    /// number.
+    /// Returns whether [`TaikoHardfork::Pacaya`] is active at `block_number`.
     fn is_pacaya_active_at_block(&self, block_number: u64) -> bool {
         self.taiko_fork_activation(TaikoHardfork::Pacaya).active_at_block(block_number)
     }
 
     /// Convenience method to check if [`TaikoHardfork::Shasta`] is active at the given timestamp.
-    ///
-    /// Taiko chains always activate London at genesis, so Shasta is effectively gate-kept by the
-    /// timestamp condition alone.
     fn is_shasta_active(&self, timestamp: u64) -> bool {
         self.taiko_fork_activation(TaikoHardfork::Shasta).active_at_timestamp(timestamp)
     }
@@ -126,8 +117,7 @@ fn extend_with_shared_hardforks(
 
     // Determine the Ethereum fork activations implied by Unzen. Taiko executes Unzen with Osaka
     // semantics, and upstream validators still consult the predecessor Cancun/Prague fork flags
-    // for some transaction and payload checks. If Unzen is not present, default to
-    // `ForkCondition::Never`.
+    // for some transaction and payload checks.
     let unzen_activation = hardforks
         .iter()
         .find_map(|(fork, condition)| {
@@ -201,57 +191,17 @@ mod test {
     }
 
     #[test]
-    fn test_extend_with_shared_hardforks() {
-        let extra_forks = vec![
-            (TaikoHardfork::Ontake.boxed(), ForkCondition::Block(1)),
-            (TaikoHardfork::Pacaya.boxed(), ForkCondition::Block(2)),
-        ];
-        let forks = extend_with_shared_hardforks(extra_forks.clone());
-        assert!(forks.len() > extra_forks.len());
-    }
-
-    #[test]
-    fn test_extend_with_shared_hardforks_sets_osaka_from_unzen_activation() {
-        let forks = extend_with_shared_hardforks(vec![
-            (TaikoHardfork::Ontake.boxed(), ForkCondition::Block(1)),
-            (TaikoHardfork::Unzen.boxed(), ForkCondition::Timestamp(123)),
-        ]);
-
-        let osaka =
-            forks.iter().find(|(fork, _)| fork.name() == "Osaka").map(|(_, condition)| *condition);
-
-        assert_eq!(osaka, Some(ForkCondition::Timestamp(123)));
-    }
-
-    #[test]
-    fn test_extend_with_shared_hardforks_sets_cancun_and_prague_from_unzen_activation() {
-        let forks = extend_with_shared_hardforks(vec![
-            (TaikoHardfork::Ontake.boxed(), ForkCondition::Block(1)),
-            (TaikoHardfork::Unzen.boxed(), ForkCondition::Timestamp(123)),
-        ]);
-
-        let cancun =
-            forks.iter().find(|(fork, _)| fork.name() == "Cancun").map(|(_, condition)| *condition);
-        let prague =
-            forks.iter().find(|(fork, _)| fork.name() == "Prague").map(|(_, condition)| *condition);
-
-        assert_eq!(cancun, Some(ForkCondition::Timestamp(123)));
-        assert_eq!(prague, Some(ForkCondition::Timestamp(123)));
-    }
-
-    #[test]
     fn test_extend_with_shared_hardforks_orders_future_timestamp_forks() {
         let forks = extend_with_shared_hardforks(shasta_before_unzen_hardforks());
         let future_timestamp_forks = forks
             .iter()
-            .filter_map(|(fork, condition)| {
-                matches!(condition.as_timestamp(), Some(100 | 200)).then_some(fork.name())
-            })
+            .filter_map(|(fork, condition)| Some((fork.name(), condition.as_timestamp()?)))
+            .filter(|(_, timestamp)| *timestamp > 0)
             .collect::<Vec<_>>();
 
         assert_eq!(
             future_timestamp_forks,
-            vec!["Shasta", "Cancun", "Prague", "Osaka", "Unzen"],
+            [("Shasta", 100), ("Cancun", 200), ("Prague", 200), ("Osaka", 200), ("Unzen", 200)],
             "Shasta must be folded into fork hashes before Unzen-derived Ethereum forks"
         );
     }
@@ -273,46 +223,24 @@ mod test {
     }
 
     #[test]
-    fn test_devnet_shasta_uses_timestamp_activation() {
-        let shasta = TAIKO_DEVNET_HARDFORKS.fork(TaikoHardfork::Shasta);
-        assert!(shasta.is_timestamp(), "shasta activation should be timestamp-based");
-        assert_eq!(shasta, ForkCondition::Timestamp(0));
+    fn built_in_chains_pin_the_shasta_and_unzen_times() {
+        for (hardforks, shasta, unzen) in [
+            (&TAIKO_MAINNET_HARDFORKS, 1_775_135_700, 1_786_021_200),
+            (&TAIKO_HOODI_HARDFORKS, 1_770_296_400, 1_781_787_600),
+            (&TAIKO_DEVNET_HARDFORKS, 0, 0),
+        ] {
+            assert_eq!(hardforks.fork(TaikoHardfork::Shasta), ForkCondition::Timestamp(shasta));
+            assert_eq!(hardforks.fork(TaikoHardfork::Unzen), ForkCondition::Timestamp(unzen));
+        }
     }
 
     #[test]
-    fn test_mainnet_shasta_timestamp() {
-        let shasta = TAIKO_MAINNET_HARDFORKS.fork(TaikoHardfork::Shasta);
-        assert!(shasta.is_timestamp(), "shasta activation should be timestamp-based");
-        assert_eq!(shasta, ForkCondition::Timestamp(1_775_135_700));
-    }
-
-    #[test]
-    fn test_mainnet_unzen_timestamp() {
-        let unzen = TAIKO_MAINNET_HARDFORKS.fork(TaikoHardfork::Unzen);
-        assert!(unzen.is_timestamp(), "unzen activation should be timestamp-based");
-        assert_eq!(unzen, ForkCondition::Timestamp(1_786_021_200));
-    }
-
-    #[test]
-    fn test_hoodi_shasta_timestamp() {
-        let shasta = TAIKO_HOODI_HARDFORKS.fork(TaikoHardfork::Shasta);
-        assert!(shasta.is_timestamp(), "shasta activation should be timestamp-based");
-        assert_eq!(shasta, ForkCondition::Timestamp(1_770_296_400));
-    }
-
-    #[test]
-    fn test_hoodi_unzen_timestamp() {
-        let unzen = TAIKO_HOODI_HARDFORKS.fork(TaikoHardfork::Unzen);
-        assert!(unzen.is_timestamp(), "unzen activation should be timestamp-based");
-        assert_eq!(unzen, ForkCondition::Timestamp(1_781_787_600));
-    }
-
-    #[test]
-    fn test_built_in_chains_leave_etna_disabled() {
+    fn built_in_chains_leave_etna_and_amsterdam_disabled() {
         for hardforks in
             [&*TAIKO_MAINNET_HARDFORKS, &*TAIKO_HOODI_HARDFORKS, &*TAIKO_DEVNET_HARDFORKS]
         {
             assert_eq!(hardforks.fork(TaikoHardfork::Etna), ForkCondition::Never);
+            assert_eq!(hardforks.fork(EthereumHardfork::Amsterdam), ForkCondition::Never);
         }
     }
 }

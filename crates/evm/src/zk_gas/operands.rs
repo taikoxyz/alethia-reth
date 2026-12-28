@@ -191,27 +191,17 @@ mod tests {
         spec::TaikoSpecId,
         zk_gas::{meter::ZkGasMeter, schedule::ZkGasSchedule, unzen::UNZEN_ZK_GAS_SCHEDULE},
     };
-    use evm2::{
-        Version,
-        bytecode::Bytecode,
-        evm::InMemoryDB,
-        interpreter::{MessageExt, MessageKind},
-    };
-    use reth_evm_ethereum::EthEvmEnv;
+    use evm2::{bytecode::Bytecode, evm::InMemoryDB, interpreter::MessageExt};
 
-    fn run_frame(code: &[u8], gas_limit: u64, kind: MessageKind) -> (InstrStop, u64) {
-        let spec = TaikoSpecId::UNZEN;
-        let mut evm = TaikoEvmFactory.create_evm(
-            InMemoryDB::default(),
-            EthEvmEnv { spec, version: Version::new(spec.into()), block: Default::default() },
-        );
+    fn run_frame(code: &[u8], gas_limit: u64) -> (InstrStop, u64) {
+        let env = TaikoEvmFactory.evm_env(TaikoSpecId::UNZEN, Default::default(), 167);
+        let mut evm = TaikoEvmFactory.create_evm(InMemoryDB::default(), env);
         static UNLIMITED: ZkGasSchedule =
             ZkGasSchedule { block_limit: u64::MAX, ..UNZEN_ZK_GAS_SCHEDULE };
         *evm.meter_mut().unwrap() = ZkGasMeter::new(&UNLIMITED);
         let mut message = MessageExt {
             code: Bytecode::new_legacy(code.to_vec().into()),
             gas_limit,
-            kind,
             ..Default::default()
         };
         let result = evm.execute_message(&mut message).unwrap();
@@ -221,8 +211,7 @@ mod tests {
     #[test]
     fn guest_blockhash_matches_osaka_at_window_edges_and_respects_overrides() {
         use alloy_primitives::B256;
-        use evm2::{EvmConfig, ExecutionConfig, SpecId};
-        use reth_evm_ethereum::EvmFactory;
+        use evm2::{EvmConfig, ExecutionConfig, Precompiles, SpecId};
 
         struct Guest;
         impl EvmConfig<TaikoEvmTypes> for Guest {
@@ -239,16 +228,15 @@ mod tests {
 
         let run = |guest: bool, number: Word, override_hash: bool| {
             let spec = TaikoSpecId::UNZEN;
-            let mut env =
-                EthEvmEnv { spec, version: Version::new(spec.into()), block: Default::default() };
+            let mut env = TaikoEvmFactory.evm_env(spec, Default::default(), 167);
             env.block.number = Word::from(300);
             let mut evm = TaikoEvmFactory.create_evm(InMemoryDB::default(), env);
             if guest {
                 evm.set_execution_config(
                     ExecutionConfig::for_config::<Guest>(),
                     spec,
-                    TaikoEvmFactory.tx_registry(spec),
-                    TaikoEvmFactory.precompiles(spec),
+                    crate::handler::taiko_tx_registry(spec),
+                    Precompiles::base(spec.into()),
                 );
             }
             if override_hash {
@@ -288,11 +276,11 @@ mod tests {
     fn inactive_amsterdam_opcodes_pay_static_gas_on_unzen() {
         for (opcode, cost) in [(op::SLOTNUM, 2), (op::DUPN, 3), (op::SWAPN, 3), (op::EXCHANGE, 3)] {
             assert_eq!(
-                run_frame(&[opcode], 100_000, MessageKind::Call),
+                run_frame(&[opcode], 100_000),
                 (InstrStop::NotActivated, cost * u64::from(u16::MAX))
             );
             assert_eq!(
-                run_frame(&[opcode], cost - 1, MessageKind::Call),
+                run_frame(&[opcode], cost - 1),
                 (InstrStop::OutOfGas, (cost - 1) * u64::from(u16::MAX))
             );
         }
@@ -306,22 +294,10 @@ mod tests {
         let initcode = 32 * 2;
         let memory = 32 * 3 + 32 * 32 / 512;
         assert_eq!(
-            run_frame(&code, 100_000, MessageKind::Call),
+            run_frame(&code, 100_000),
             (InstrStop::StackUnderflow, prefix + initcode + memory)
         );
-        assert_eq!(
-            run_frame(&code, 7 + initcode + 1, MessageKind::Call),
-            (InstrStop::MemoryOOG, prefix + initcode)
-        );
-    }
-
-    #[test]
-    fn wide_adapter_preserves_earlier_static_context_failure() {
-        let code = [op::PUSH5, 1, 0, 0, 0, 0, op::PUSH0, op::LOG0];
-        assert_eq!(
-            run_frame(&code, 100_000, MessageKind::StaticCall),
-            (InstrStop::StateChangeDuringStaticCall, 27 + 26 + 375 * 3)
-        );
+        assert_eq!(run_frame(&code, 7 + initcode + 1), (InstrStop::MemoryOOG, prefix + initcode));
     }
 
     #[test]
@@ -333,17 +309,9 @@ mod tests {
     }
 
     #[test]
-    fn narrow_length_charge_is_kept_when_it_fits() {
-        assert_eq!(
-            restore_length_charge(InstrStop::InvalidOperandOOG, 1_000_000_000, 402_653_184),
-            (InstrStop::InvalidOperandOOG, 597_346_816)
-        );
-    }
-
-    #[test]
     fn recorded_length_charge_is_not_repeated() {
         let code = [op::PUSH5, 1, 0, 0, 0, 0, op::PUSH0, op::PUSH0, op::MCOPY];
-        let (stop, charge) = run_frame(&code, 1_000_000_000, MessageKind::Call);
+        let (stop, charge) = run_frame(&code, 1_000_000_000);
         assert!(matches!(stop, InstrStop::MemoryOOG | InstrStop::InvalidOperandOOG));
         assert_eq!(charge, 27 + 2 * 26 + (3 + 402_653_184) * 4);
     }

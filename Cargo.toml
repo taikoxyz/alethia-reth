@@ -11,7 +11,6 @@ members = [
     "crates/payload",
     "crates/primitives",
     "crates/rpc",
-    "crates/rpc-types",
     "vendor/reth-optimism-trie",
 ]
 resolver = "2"
@@ -33,9 +32,7 @@ alloy-json-rpc = { version = "2.7.0", default-features = false }
 alloy-primitives = { version = "1.6.1", default-features = false, features = [
     "map-foldhash",
 ] }
-alloy-rlp = { version = "0.3.16", default-features = false, features = [
-    "core-net",
-] }
+alloy-rlp = { version = "0.3.16", default-features = false }
 alloy-rpc-client = { version = "2.7.0", default-features = false }
 alloy-rpc-types-debug = { version = "2.7.0", default-features = false }
 alloy-rpc-types-engine = { version = "2.7.0", default-features = false }
@@ -56,8 +53,6 @@ humantime = "2.3"
 # RPC servers must share reth’s jsonrpsee types.
 alloy-transport = { version = "2.7.0", default-features = false }
 jsonrpsee = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
-jsonrpsee-client-core = { package = "jsonrpsee-core", version = "0.26.0", features = ["client"] }
-jsonrpsee-client-macros = { package = "jsonrpsee-proc-macros", version = "0.26.0" }
 jsonrpsee-core = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 jsonrpsee-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 
@@ -114,13 +109,11 @@ reth-node-ethereum = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12
 reth-payload-builder = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-payload-builder-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-payload-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
-reth-primitives = { git = "https://github.com/paradigmxyz/reth", package = "reth-ethereum-primitives", tag = "v2.12.1", default-features = false }
 reth-primitives-traits = { version = "0.9.0", default-features = false }
 reth-provider = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-prune-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-rpc = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-rpc-builder = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
-reth-rpc-convert = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-rpc-engine-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-rpc-eth-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-rpc-eth-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
@@ -129,7 +122,6 @@ reth-storage-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1
 reth-storage-errors = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
 reth-storage-overlay = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-tasks = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
-reth-tracing = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-transaction-pool = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 reth-trie = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
 reth-trie-common = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
@@ -163,16 +155,11 @@ tokio = { version = "1.52.3", default-features = false }
 
 # observability
 tracing = { version = "0.1.0", default-features = false }
+tracing-subscriber = "0.3"
 
 [profile.dev]
 debug = "line-tables-only"
 split-debuginfo = "unpacked"
-
-[profile.dev.package]
-proptest.opt-level = 3
-rand_chacha.opt-level = 3
-rand_xorshift.opt-level = 3
-unarray.opt-level = 3
 
 [profile.debug-fast]
 inherits = "release"

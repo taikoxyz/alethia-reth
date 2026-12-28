@@ -51,11 +51,13 @@ impl<'a, DB: Database> GuestExecutor<'a, DB> {
         if block.header().block_access_list_hash.is_some() {
             executor.enable_block_access_list_builder();
         }
-        let filter_legacy = cfg!(feature = "prover") && hook.is_some();
         if let Some(hook) = hook {
             executor.set_state_hook(hook);
         }
-        executor.execute_block_transactions(block.transactions_recovered(), filter_legacy)?;
+        executor.apply_pre_execution_changes()?;
+        for tx in block.transactions_recovered() {
+            executor.execute_transaction(tx)?;
+        }
         let (output, bal) = executor.finish_with_block_access_list()?;
         self.bal = bal;
         self.db.commit_source(&BundleSource(&output.state));
@@ -78,7 +80,7 @@ impl<DB: Database> Executor<DB> for GuestExecutor<'_, DB> {
         self.execute_block(block, None::<fn(StateUpdate)>)
     }
 
-    /// Prover hooks observe accepted legacy candidates. Committed Etna blocks remain strict.
+    /// Commits a block and streams each committed write to `hook`.
     fn execute_one_with_state_hook<F: FnMut(StateUpdate) + Send + 'static>(
         &mut self,
         block: &RecoveredBlock<Block>,

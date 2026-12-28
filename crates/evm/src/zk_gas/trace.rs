@@ -12,7 +12,7 @@
 //! "reth plain/inspector trace divergence".
 
 use std::{
-    fmt::Write as _,
+    fmt::LowerHex,
     fs, mem,
     path::Path,
     sync::{Arc, Mutex, PoisonError},
@@ -20,7 +20,7 @@ use std::{
 
 use alloy_primitives::{Address, U256};
 use evm2::{
-    Inspector, LoadError,
+    Inspector,
     evm::State,
     interpreter::{Interpreter, op as opcode, opcode::OpCode},
     utils::WordExt,
@@ -111,10 +111,9 @@ pub struct StepPre {
 }
 
 /// The state facts of one step (trace schema v1, "Facts").
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StepFacts {
     /// The opcode records no facts, or its stack underflows.
-    #[default]
     None,
     /// JUMP, JUMPI.
     Jump {
@@ -312,14 +311,7 @@ fn read_facts(
 
 /// Checks EIP-2929 warmth without loading a cold account into the transaction overlay.
 fn account_warm(state: &mut State<'_>, address: &Address) -> bool {
-    if state.prewarm_set().is_warm(address) {
-        return true;
-    }
-    match state.account_with_skip(address, true) {
-        Ok(account) => account.is_warm(),
-        Err(LoadError::ColdLoadSkipped) => false,
-        Err(err) => panic!("read account {address}: {err}"),
-    }
+    state.prewarm_set().is_warm(address) || state.account_with_skip(address, true).is_ok()
 }
 
 /// Reads EIP-161 emptiness without registering an access.
@@ -327,122 +319,9 @@ fn account_empty(state: &mut State<'_>, address: &Address) -> bool {
     state.account_info_untracked(address).expect("read account").is_none_or(|info| info.is_empty())
 }
 
-/// How a block tx ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TxEndStatus {
-    /// Committed into the block.
-    Committed,
-    /// A charge exceeded the block zk gas limit; the block ends here.
-    Aborted,
-    /// Invalid for another reason; its charges are discarded.
-    Skipped,
-}
-
-impl TxEndStatus {
-    /// The status as a trace spells it.
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Committed => "committed",
-            Self::Aborted => "aborted",
-            Self::Skipped => "skipped",
-        }
-    }
-}
-
-/// One line of a trace file.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TraceLine {
-    /// `intrinsic`: a block tx starts.
-    Intrinsic {
-        /// The zk gas charged or refused.
-        zk: u64,
-        /// Whether the meter accepted the charge.
-        ok: bool,
-    },
-    /// `step`: one interpreter step.
-    Step {
-        /// The state the step started from.
-        pre: StepPre,
-        /// The frame's gas after the step, as fed to the meter.
-        gas_after: u64,
-        /// Whether the step opened a new frame.
-        spawn: bool,
-        /// The zk gas charged or refused.
-        zk: u64,
-        /// Whether the meter accepted the charge.
-        ok: bool,
-    },
-    /// `precompile`: one precompile run.
-    Precompile {
-        /// The call's bytecode address.
-        address: Address,
-        /// The gas the precompile was given.
-        supplied: u64,
-        /// The gas it had left.
-        left: u64,
-        /// Whether it returned without halting.
-        success: bool,
-        /// The zk gas charged or refused.
-        zk: u64,
-        /// Whether the meter accepted the charge.
-        ok: bool,
-    },
-    /// `tx_end`: a block tx ends.
-    TxEnd {
-        /// Input index of the tx.
-        index: usize,
-        /// How it ended.
-        status: TxEndStatus,
-        /// The committed total; `None` unless committed.
-        tx_zk: Option<u64>,
-    },
-    /// `frame_end`: a harness run ends.
-    FrameEnd {
-        /// The vector status (`success`, `revert`, `halt` or `zk_limit`).
-        status: &'static str,
-        /// The frame's total; `None` for `zk_limit`.
-        frame_zk: Option<U256>,
-    },
-}
-
-impl TraceLine {
-    /// The line as trace schema v1 writes it: one JSON object, fields in schema order, integers
-    /// as canonical 0x hex except `d`, `pc`, `op`, `sl` and `index`, addresses in lowercase.
-    pub fn to_json(&self) -> String {
-        match self {
-            Self::Intrinsic { zk, ok } => {
-                format!(r#"{{"e":"intrinsic","zk":"{zk:#x}","ok":{ok}}}"#)
-            }
-            Self::Step { pre, gas_after, spawn, zk, ok } => {
-                let stack: Vec<String> =
-                    pre.stack.iter().map(|item| format!(r#""{item:#x}""#)).collect();
-                format!(
-                    r#"{{"e":"step","d":{},"pc":{},"op":{},"gas":"{:#x}","static":{},"sl":{},"stack":[{}],"mem":"{:#x}","facts":{},"gas_after":"{gas_after:#x}","spawn":{spawn},"zk":"{zk:#x}","ok":{ok},"charged":true}}"#,
-                    pre.depth,
-                    pre.pc,
-                    pre.opcode,
-                    pre.gas,
-                    pre.is_static,
-                    pre.stack_len,
-                    stack.join(","),
-                    pre.memory_size,
-                    facts_json(&pre.facts),
-                )
-            }
-            Self::Precompile { address, supplied, left, success, zk, ok } => format!(
-                r#"{{"e":"precompile","addr":"{address:#x}","supplied":"{supplied:#x}","left":"{left:#x}","success":{success},"zk":"{zk:#x}","ok":{ok}}}"#
-            ),
-            Self::TxEnd { index, status, tx_zk } => format!(
-                r#"{{"e":"tx_end","index":{index},"status":"{}","tx_zk":{}}}"#,
-                status.name(),
-                tx_zk.map_or_else(|| "null".to_owned(), |zk| format!(r#""{zk:#x}""#)),
-            ),
-            Self::FrameEnd { status, frame_zk } => format!(
-                r#"{{"e":"frame_end","status":"{status}","frame_zk":{}}}"#,
-                frame_zk.map_or_else(|| "null".to_owned(), |zk| format!(r#""{zk:#x}""#)),
-            ),
-        }
-    }
+/// The JSON of an optional zk gas total.
+fn zk_json(zk: Option<impl LowerHex>) -> String {
+    zk.map_or_else(|| "null".to_owned(), |zk| format!(r#""{zk:#x}""#))
 }
 
 /// The `facts` object of a step, keys in schema order.
@@ -469,15 +348,6 @@ fn facts_json(facts: &StepFacts) -> String {
             r#"{{"account_warm":{account_warm},"account_empty":{account_empty},"self_balance":"{self_balance:#x}"}}"#
         ),
     }
-}
-
-/// The trace file text of `lines`: one line each, every line ending with a newline.
-pub fn render(lines: &[TraceLine]) -> String {
-    let mut text = String::new();
-    for line in lines {
-        let _ = writeln!(text, "{}", line.to_json());
-    }
-    text
 }
 
 /// The zk gas events of `records`.
@@ -511,18 +381,17 @@ fn check_parity(plain: &[TraceRecord], replay: &[TraceRecord]) -> Result<(), Str
 }
 
 /// The lines of the step and precompile events `charges` of the plain run, each step joined with
-/// the next state the inspector run recorded in `replay`.
-fn charge_lines(
-    charges: &[&ZkGasTraceEvent],
-    replay: &[TraceRecord],
-) -> Result<Vec<TraceLine>, String> {
+/// the next state the inspector run recorded in `replay`. Lines follow trace schema v1: one JSON
+/// object, fields in schema order, integers as canonical 0x hex except `d`, `pc`, `op`, `sl` and
+/// `index`, addresses in lowercase.
+fn charge_lines(charges: &[&ZkGasTraceEvent], replay: &[TraceRecord]) -> Result<String, String> {
     let mut pres = replay.iter().filter_map(|record| match record {
         TraceRecord::Pre(pre) => Some(pre),
         TraceRecord::Event(_) => None,
     });
-    let mut lines = Vec::with_capacity(charges.len());
-    for (index, charge) in charges.iter().enumerate() {
-        match **charge {
+    let mut lines = String::new();
+    for charge in charges {
+        match charge {
             ZkGasTraceEvent::Step {
                 depth,
                 pc,
@@ -533,121 +402,110 @@ fn charge_lines(
                 zk_charge,
                 ok,
             } => {
-                let pre = pres.next().ok_or_else(|| {
-                    format!("trace facts: no recorded state for step event {index}")
-                })?;
-                if (pre.depth, pre.pc, pre.opcode, pre.gas) != (depth, pc, opcode, gas_before) {
-                    return Err(format!(
-                        "trace facts: the state recorded for step event {index} is of depth {} pc \
-                         {} opcode {:#04x} gas {}, the step is of depth {depth} pc {pc} opcode \
-                         {opcode:#04x} gas {gas_before}",
-                        pre.depth, pre.pc, pre.opcode, pre.gas
-                    ));
-                }
-                lines.push(TraceLine::Step {
-                    pre: pre.clone(),
-                    gas_after,
-                    spawn: spawned,
-                    zk: zk_charge,
-                    ok,
-                });
+                let pre = pres
+                    .next()
+                    .filter(|pre| {
+                        (pre.depth, pre.pc, pre.opcode, pre.gas) ==
+                            (*depth, *pc, *opcode, *gas_before)
+                    })
+                    .ok_or_else(|| format!("no recorded state matches {charge:?}"))?;
+                let stack: Vec<String> =
+                    pre.stack.iter().map(|item| format!(r#""{item:#x}""#)).collect();
+                lines += &format!(
+                    r#"{{"e":"step","d":{},"pc":{},"op":{},"gas":"{:#x}","static":{},"sl":{},"stack":[{}],"mem":"{:#x}","facts":{},"gas_after":"{gas_after:#x}","spawn":{spawned},"zk":"{zk_charge:#x}","ok":{ok},"charged":true}}"#,
+                    pre.depth,
+                    pre.pc,
+                    pre.opcode,
+                    pre.gas,
+                    pre.is_static,
+                    pre.stack_len,
+                    stack.join(","),
+                    pre.memory_size,
+                    facts_json(&pre.facts),
+                );
             }
             ZkGasTraceEvent::Precompile { address, supplied, left, success, zk_charge, ok } => {
-                lines.push(TraceLine::Precompile {
-                    address,
-                    supplied,
-                    left,
-                    success,
-                    zk: zk_charge,
-                    ok,
-                });
+                lines += &format!(
+                    r#"{{"e":"precompile","addr":"{address:#x}","supplied":"{supplied:#x}","left":"{left:#x}","success":{success},"zk":"{zk_charge:#x}","ok":{ok}}}"#
+                );
             }
-            ref other => return Err(format!("unexpected zk gas event {other:?} inside a tx")),
+            other => return Err(format!("unexpected zk gas event {other:?} inside a tx")),
         }
+        lines.push('\n');
     }
     if let Some(pre) = pres.next() {
-        return Err(format!("trace facts: a state was recorded for a step never charged: {pre:?}"));
+        return Err(format!("no charged step matches {pre:?}"));
     }
     Ok(lines)
 }
 
-/// The trace lines of a harness run: its step and precompile charges and the `frame_end` with the
+/// The trace text of a harness run: its step and precompile charges and the `frame_end` with the
 /// run's `status` and `frame_zk`.
 ///
 /// `plain` and `replay` are the records of the plain and the inspector run. Each run starts with
-/// the wrapper's reset of the in-flight zk gas, which is not part of the trace.
+/// the EVM's reset of the in-flight zk gas, which is not part of the trace.
 pub fn harness_lines(
     plain: &[TraceRecord],
     replay: &[TraceRecord],
     status: &'static str,
     frame_zk: Option<U256>,
-) -> Result<Vec<TraceLine>, String> {
+) -> Result<String, String> {
     check_parity(plain, replay)?;
     let events = events(plain);
-    let charges = match events.split_first() {
-        Some((ZkGasTraceEvent::TxReset, rest)) => rest,
-        _ => return Err(format!("a harness run starts with a zk gas reset, got {events:?}")),
+    let [ZkGasTraceEvent::TxReset, charges @ ..] = events.as_slice() else {
+        return Err(format!("a harness run starts with a zk gas reset, got {events:?}"));
     };
-    let mut lines = charge_lines(charges, replay)?;
-    lines.push(TraceLine::FrameEnd { status, frame_zk });
-    Ok(lines)
+    let lines = charge_lines(charges, replay)?;
+    let frame_zk = zk_json(frame_zk);
+    Ok(format!("{lines}{{\"e\":\"frame_end\",\"status\":\"{status}\",\"frame_zk\":{frame_zk}}}\n"))
 }
 
-/// The trace lines of block tx `index`, which ended with `status`: its intrinsic charge, its step
-/// and precompile charges and its `tx_end`.
+/// The trace text of block tx `index`: its intrinsic charge, its step and precompile charges and
+/// its `tx_end`, whose status follows from the events: a commit, a reset after a refused charge
+/// (the block ends here), or a reset for any other reason.
 ///
 /// `plain` and `replay` are the records of the tx on the build and on the inspector replay. A tx
-/// the executor rejects before its intrinsic charge has no events and only a `tx_end`.
+/// the executor rejects before its intrinsic charge has no events and only a skipped `tx_end`.
 pub fn block_tx_lines(
     index: usize,
-    status: TxEndStatus,
     plain: &[TraceRecord],
     replay: &[TraceRecord],
-) -> Result<Vec<TraceLine>, String> {
+) -> Result<String, String> {
     check_parity(plain, replay)?;
-    let tx_end = |tx_zk| TraceLine::TxEnd { index, status, tx_zk };
     let events = events(plain);
-    if events.is_empty() {
-        if status != TxEndStatus::Skipped {
-            return Err(format!("a {} tx with no zk gas events", status.name()));
+    let (mut lines, status, tx_zk) = match events.as_slice() {
+        [] => (String::new(), "skipped", None),
+        [
+            // The executor discards the previous tx's in-flight zk gas first.
+            ZkGasTraceEvent::TxReset,
+            ZkGasTraceEvent::TxIntrinsic { zk_charge, ok },
+            charges @ ..,
+            last,
+        ] => {
+            let refused = !ok ||
+                charges.iter().any(|event| {
+                    matches!(
+                        event,
+                        ZkGasTraceEvent::Step { ok: false, .. } |
+                            ZkGasTraceEvent::Precompile { ok: false, .. }
+                    )
+                });
+            let (status, tx_zk) = match last {
+                ZkGasTraceEvent::TxCommit { tx_zk } if !refused => ("committed", Some(*tx_zk)),
+                ZkGasTraceEvent::TxReset if refused => ("aborted", None),
+                ZkGasTraceEvent::TxReset => ("skipped", None),
+                _ => return Err(format!("a tx ends with {last:?}, refused charge: {refused}")),
+            };
+            let intrinsic =
+                format!("{{\"e\":\"intrinsic\",\"zk\":\"{zk_charge:#x}\",\"ok\":{ok}}}\n");
+            (intrinsic + &charge_lines(charges, replay)?, status, tx_zk)
         }
-        return Ok(vec![tx_end(None)]);
-    }
-    // The executor discards the previous tx's in-flight zk gas first.
-    let events = match events.split_first() {
-        Some((ZkGasTraceEvent::TxReset, rest)) => rest,
-        _ => &events[..],
+        _ => return Err(format!("unexpected zk gas events of a tx: {events:?}")),
     };
-    let Some((ZkGasTraceEvent::TxIntrinsic { zk_charge, ok }, rest)) = events.split_first() else {
-        return Err(format!("a tx starts with its intrinsic charge, got {events:?}"));
-    };
-    let Some((last, charges)) = rest.split_last() else {
-        return Err("a tx ends with a commit or a reset of its zk gas, got nothing".to_owned());
-    };
-    let mut lines = vec![TraceLine::Intrinsic { zk: *zk_charge, ok: *ok }];
-    lines.extend(charge_lines(charges, replay)?);
-    let rejected = !ok ||
-        charges.iter().any(|event| {
-            matches!(
-                event,
-                ZkGasTraceEvent::Step { ok: false, .. } |
-                    ZkGasTraceEvent::Precompile { ok: false, .. }
-            )
-        });
-    match (last, status) {
-        (ZkGasTraceEvent::TxCommit { tx_zk }, TxEndStatus::Committed) if !rejected => {
-            lines.push(tx_end(Some(*tx_zk)));
-        }
-        (ZkGasTraceEvent::TxReset, TxEndStatus::Aborted) if rejected => lines.push(tx_end(None)),
-        (ZkGasTraceEvent::TxReset, TxEndStatus::Skipped) if !rejected => lines.push(tx_end(None)),
-        (last, status) => {
-            return Err(format!(
-                "a {} tx whose last zk gas event is {last:?}{}",
-                status.name(),
-                if rejected { " after a rejected charge" } else { "" }
-            ));
-        }
-    }
+    let tx_zk = zk_json(tx_zk);
+    lines += &format!(
+        "{{\"e\":\"tx_end\",\"index\":{index},\"status\":\"{status}\",\"tx_zk\":{tx_zk}}}\n"
+    );
     Ok(lines)
 }
 
@@ -661,162 +519,86 @@ pub fn sync_trace_file(dir: &Path, id: &str, trace: &str, write: bool) -> Result
         fs::create_dir_all(&traces).map_err(|err| format!("{}: {err}", traces.display()))?;
         return fs::write(&path, trace).map_err(|err| format!("{}: {err}", path.display()));
     }
-    let committed = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(err) => {
-            return Err(format!(
-                "missing trace traces/{id}.jsonl ({err}); generate it with ZK_GAS_VECTORS_WRITE=1"
-            ));
-        }
-    };
-    match first_difference(&committed, trace) {
-        None => Ok(()),
-        Some(difference) => Err(format!(
-            "traces/{id}.jsonl differs from the generated trace: {difference}; regenerate it with \
-             ZK_GAS_VECTORS_WRITE=1 only for an intended change"
-        )),
+    let committed = fs::read_to_string(&path).map_err(|err| {
+        format!("missing trace traces/{id}.jsonl ({err}); generate it with ZK_GAS_VECTORS_WRITE=1")
+    })?;
+    if committed == trace {
+        return Ok(());
     }
-}
-
-/// Describes the first line where `committed` and `generated` differ, if any (lines counted from
-/// 0, like the trace checker's event indices).
-fn first_difference(committed: &str, generated: &str) -> Option<String> {
-    if committed == generated {
-        return None;
-    }
-    let mut want = committed.split('\n');
-    let mut got = generated.split('\n');
-    let mut line = 0;
-    loop {
-        match (want.next(), got.next()) {
-            (Some(a), Some(b)) if a == b => line += 1,
-            (a, b) => {
-                let show = |text: Option<&str>| match text {
-                    None => "end of file".to_owned(),
-                    Some(text) => format!("`{text}`"),
-                };
-                return Some(format!("line {line}: committed {}, generated {}", show(a), show(b)));
-            }
-        }
-    }
+    let same = |(a, b): &(&str, &str)| a == b;
+    let line = committed.split('\n').zip(trace.split('\n')).take_while(same).count();
+    let at = |text: &str| text.split('\n').nth(line).unwrap_or("end of file").to_owned();
+    Err(format!(
+        "traces/{id}.jsonl differs from the generated trace at line {line} (counted from 0): \
+         committed {}, generated {}; regenerate it with ZK_GAS_VECTORS_WRITE=1 only for an \
+         intended change",
+        at(&committed),
+        at(trace)
+    ))
 }
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::address;
-
     use super::*;
 
     #[test]
-    fn lines_use_schema_field_order_and_canonical_hex() {
-        let step = TraceLine::Step {
-            pre: StepPre {
-                depth: 1,
-                pc: 4,
-                opcode: opcode::SSTORE,
-                gas: 0x186a0,
-                is_static: false,
-                stack_len: 3,
-                stack: vec![U256::ZERO, U256::MAX],
-                memory_size: 0x40,
-                facts: StepFacts::Sstore {
-                    slot_warm: false,
-                    original: U256::ZERO,
-                    current: U256::from(0x2a),
-                },
-            },
-            gas_after: 0,
-            spawn: false,
-            zk: 0,
-            ok: false,
-        };
-        assert_eq!(
-            step.to_json(),
-            concat!(
-                r#"{"e":"step","d":1,"pc":4,"op":85,"gas":"0x186a0","static":false,"sl":3,"#,
-                r#""stack":["0x0","0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"],"#,
-                r#""mem":"0x40","facts":{"slot_warm":false,"original":"0x0","current":"0x2a"},"#,
-                r#""gas_after":"0x0","spawn":false,"zk":"0x0","ok":false,"charged":true}"#
-            )
-        );
-        // Addresses are lowercase, not EIP-55 checksummed.
-        let precompile = TraceLine::Precompile {
-            address: address!("0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf"),
-            supplied: 100,
-            left: 0,
-            success: false,
-            zk: 85_900,
+    fn harness_lines_reject_a_step_joined_with_the_state_of_another() {
+        let step = ZkGasTraceEvent::Step {
+            depth: 1,
+            pc: 5,
+            opcode: 0x5b,
+            gas_before: 100,
+            gas_after: 99,
+            spawned: false,
+            zk_charge: 1,
             ok: true,
         };
-        assert_eq!(
-            precompile.to_json(),
-            r#"{"e":"precompile","addr":"0x7e5f4552091a69125d5dfcb7b8c2659029395bdf","supplied":"0x64","left":"0x0","success":false,"zk":"0x14f8c","ok":true}"#
-        );
-        let call = StepFacts::Call {
-            account_warm: true,
-            account_empty: false,
-            delegate_warm: None,
-            delegate_is_target: false,
+        let state = |pc| {
+            TraceRecord::Pre(StepPre {
+                depth: 1,
+                pc,
+                opcode: 0x5b,
+                gas: 100,
+                is_static: false,
+                stack_len: 0,
+                stack: Vec::new(),
+                memory_size: 0,
+                facts: StepFacts::None,
+            })
         };
-        assert_eq!(
-            facts_json(&call),
-            r#"{"account_warm":true,"account_empty":false,"delegate_warm":null}"#
-        );
-        assert_eq!(
-            TraceLine::TxEnd { index: 2, status: TxEndStatus::Skipped, tx_zk: None }.to_json(),
-            r#"{"e":"tx_end","index":2,"status":"skipped","tx_zk":null}"#
-        );
-        assert_eq!(
-            TraceLine::FrameEnd { status: "zk_limit", frame_zk: None }.to_json(),
-            r#"{"e":"frame_end","status":"zk_limit","frame_zk":null}"#
-        );
-        assert_eq!(render(&[]), "");
+        let plain = [ZkGasTraceEvent::TxReset, step].map(TraceRecord::Event);
+        let lines = |states: &[usize]| {
+            let states = states.iter().map(|pc| state(*pc));
+            let replay: Vec<_> = plain.iter().cloned().chain(states).collect();
+            harness_lines(&plain, &replay, "success", None)
+        };
+        assert!(lines(&[5]).is_ok());
+        for states in [&[6][..], &[], &[5, 6]] {
+            assert!(lines(states).is_err(), "states at {states:?}");
+        }
     }
 
     #[test]
-    fn block_tx_lines_follow_the_executor_bracket() {
-        let event = |event| TraceRecord::Event(event);
-        let intrinsic = |ok| event(ZkGasTraceEvent::TxIntrinsic { zk_charge: 243_000, ok });
-        let committed = [
-            event(ZkGasTraceEvent::TxReset),
-            intrinsic(true),
-            event(ZkGasTraceEvent::TxCommit { tx_zk: 243_000 }),
-        ];
-        assert_eq!(
-            render(&block_tx_lines(1, TxEndStatus::Committed, &committed, &committed).unwrap()),
-            concat!(
-                r#"{"e":"intrinsic","zk":"0x3b538","ok":true}"#,
-                "\n",
-                r#"{"e":"tx_end","index":1,"status":"committed","tx_zk":"0x3b538"}"#,
-                "\n"
-            )
-        );
-        // Rejected before the intrinsic charge: a lone skipped tx_end.
-        assert_eq!(
-            block_tx_lines(2, TxEndStatus::Skipped, &[], &[]).unwrap(),
-            [TraceLine::TxEnd { index: 2, status: TxEndStatus::Skipped, tx_zk: None }]
-        );
-        assert!(block_tx_lines(2, TxEndStatus::Committed, &[], &[]).is_err());
-        // An aborted tx needs a rejected charge, and a skipped one must not have one.
-        let refused =
-            [event(ZkGasTraceEvent::TxReset), intrinsic(false), event(ZkGasTraceEvent::TxReset)];
-        assert!(block_tx_lines(3, TxEndStatus::Aborted, &refused, &refused).is_ok());
-        assert!(block_tx_lines(3, TxEndStatus::Skipped, &refused, &refused).is_err());
-        // The replay must report the same events.
-        let err = block_tx_lines(1, TxEndStatus::Committed, &committed, &refused).unwrap_err();
+    fn block_tx_lines_reject_diverging_runs_and_a_commit_after_a_refused_charge() {
+        let events = |ok, last| {
+            [
+                ZkGasTraceEvent::TxReset,
+                ZkGasTraceEvent::TxIntrinsic { zk_charge: 243_000, ok },
+                last,
+            ]
+            .map(TraceRecord::Event)
+        };
+        let commit = ZkGasTraceEvent::TxCommit { tx_zk: 243_000 };
+        let committed = events(true, commit.clone());
+        assert!(block_tx_lines(1, &committed, &committed).is_ok());
+
+        let refused = events(false, ZkGasTraceEvent::TxReset);
+        let text = block_tx_lines(1, &refused, &refused).unwrap();
+        assert!(text.contains(r#""status":"aborted""#), "{text}");
+        let refused_commit = events(false, commit);
+        assert!(block_tx_lines(1, &refused_commit, &refused_commit).is_err());
+
+        let err = block_tx_lines(1, &committed, &refused).unwrap_err();
         assert!(err.starts_with("reth plain/inspector trace divergence at event 1"), "{err}");
-    }
-
-    #[test]
-    fn first_difference_names_the_line() {
-        assert_eq!(first_difference("a\nb\n", "a\nb\n"), None);
-        assert_eq!(
-            first_difference("a\nb\n", "a\nc\n").as_deref(),
-            Some("line 1: committed `b`, generated `c`")
-        );
-        assert_eq!(
-            first_difference("a\n", "a\nb\n").as_deref(),
-            Some("line 1: committed ``, generated `b`")
-        );
     }
 }

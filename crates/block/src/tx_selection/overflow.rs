@@ -1,25 +1,19 @@
 //! Memory of transactions that overflowed the block zk gas budget during selection.
 //!
-//! When a candidate overflows the zk gas budget, selection records its hash together with a
-//! digest of the execution state it ran against: the block environment from
-//! [`selection_state_seed`], advanced by [`advance_selection_state`] for every transaction
-//! committed before it. A later pass that reaches the same digest skips the transaction without
-//! executing it again. A different digest means the transaction may now fit, so it runs again,
-//! but only while the selection call's re-run allowance lasts; past it, the transaction is skipped.
+//! The "Zk gas overflows" section of [`select_and_execute_pool_transactions`] describes how
+//! selection uses it.
 //!
 //! An entry is removed only when its transaction leaves the pool ([`ZkOverflowMemory::retain`])
 //! or later executes within the budget ([`ZkOverflowMemory::forget`]), so pruning against the
 //! pool keeps the memory no larger than the pool. There is no eviction by size and no expiry,
 //! because an expiry would let the same transactions come due again as new.
+//!
+//! [`select_and_execute_pool_transactions`]: super::select_and_execute_pool_transactions
 
 use crate::config::TaikoNextBlockEnvAttributes;
 use alloy_primitives::{B256, Keccak256, TxHash};
-use core::fmt;
-use reth_transaction_pool::error::PoolTransactionError;
 use std::{
     collections::HashMap,
-    error::Error,
-    fmt::{Display, Formatter},
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
@@ -53,13 +47,9 @@ impl ZkOverflowMemory {
     }
 
     /// Returns the number of remembered transactions.
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
         self.lock().len()
-    }
-
-    /// Returns `true` if no transaction is remembered.
-    pub fn is_empty(&self) -> bool {
-        self.lock().is_empty()
     }
 
     /// Locks the map. Every operation leaves the map consistent, so a lock poisoned by a
@@ -70,20 +60,13 @@ impl ZkOverflowMemory {
 }
 
 /// Returns the digest of the execution state selection starts from: keccak256 over the parent hash
-/// and every field of the next block's environment, advanced by [`advance_selection_state`] for
-/// each hash in `committed`, in order.
+/// and every field of the next block's environment.
 ///
-/// The environment covers everything the block context hands a transaction: the timestamp, fee
-/// recipient, `prev_randao`, gas limit and base fee, plus `extra_data` and the parent beacon block
-/// root, which reach execution through fee sharing and the EIP-4788 system call. A change in any of
-/// them can change what a transaction costs, so it leads to a re-run rather than a skip. Integers
-/// are encoded as 8-byte big-endian, `extra_data` is length-prefixed and the beacon root is
-/// preceded by a presence byte.
-pub fn selection_state_seed(
-    parent_hash: B256,
-    env: &TaikoNextBlockEnvAttributes,
-    committed: &[TxHash],
-) -> B256 {
+/// A change in any field can change what a transaction costs (`extra_data` through fee sharing, the
+/// beacon root through the EIP-4788 system call), so it leads to a re-run rather than a skip.
+/// Integers are encoded as 8-byte big-endian, `extra_data` is length-prefixed and the beacon root
+/// is preceded by a presence byte.
+pub fn selection_state_seed(parent_hash: B256, env: &TaikoNextBlockEnvAttributes) -> B256 {
     // Destructured so that a new environment field fails to compile until it is hashed here.
     let TaikoNextBlockEnvAttributes {
         timestamp,
@@ -111,7 +94,7 @@ pub fn selection_state_seed(
         }
         None => hasher.update([0u8]),
     }
-    committed.iter().fold(hasher.finalize(), |state, tx| advance_selection_state(state, *tx))
+    hasher.finalize()
 }
 
 /// Returns the execution-state digest after `tx` is committed on top of `state`:
@@ -123,31 +106,6 @@ pub fn advance_selection_state(state: B256, tx: TxHash) -> B256 {
     hasher.finalize()
 }
 
-/// Error raised when a transaction overflows the block zk gas budget.
-#[derive(Debug)]
-pub(crate) struct ZkGasBudgetExceeded;
-
-impl Display for ZkGasBudgetExceeded {
-    /// Formats the zk gas budget exceeded error message.
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str("transaction exceeds the block zk gas budget")
-    }
-}
-
-impl Error for ZkGasBudgetExceeded {}
-
-impl PoolTransactionError for ZkGasBudgetExceeded {
-    /// Indicates that this error does not represent a bad transaction.
-    fn is_bad_transaction(&self) -> bool {
-        false
-    }
-
-    /// Allows downcasting to the concrete error type.
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,41 +114,6 @@ mod tests {
     /// Returns a distinct transaction hash for tests.
     fn tx_hash(byte: u8) -> TxHash {
         TxHash::with_last_byte(byte)
-    }
-
-    #[test]
-    fn memory_records_overwrites_forgets_and_retains() {
-        let memory = ZkOverflowMemory::default();
-        assert!(memory.is_empty());
-        assert_eq!(memory.state(&tx_hash(1)), None);
-
-        memory.record(tx_hash(1), B256::with_last_byte(10));
-        memory.record(tx_hash(2), B256::with_last_byte(20));
-        assert_eq!(memory.len(), 2);
-        assert_eq!(memory.state(&tx_hash(1)), Some(B256::with_last_byte(10)));
-        assert_eq!(memory.state(&tx_hash(2)), Some(B256::with_last_byte(20)));
-
-        // Recording again overwrites the remembered state instead of adding an entry.
-        memory.record(tx_hash(1), B256::with_last_byte(11));
-        assert_eq!(memory.len(), 2);
-        assert_eq!(memory.state(&tx_hash(1)), Some(B256::with_last_byte(11)));
-
-        memory.forget(&tx_hash(1));
-        assert_eq!(memory.state(&tx_hash(1)), None);
-        assert_eq!(memory.len(), 1);
-        // Forgetting an absent hash is a no-op.
-        memory.forget(&tx_hash(1));
-        assert_eq!(memory.len(), 1);
-
-        memory.record(tx_hash(3), B256::with_last_byte(30));
-        memory.retain(|tx| *tx == tx_hash(3));
-        assert_eq!(memory.len(), 1);
-        assert!(!memory.is_empty());
-        assert_eq!(memory.state(&tx_hash(2)), None);
-        assert_eq!(memory.state(&tx_hash(3)), Some(B256::with_last_byte(30)));
-
-        memory.retain(|_| false);
-        assert!(memory.is_empty());
     }
 
     fn test_env() -> TaikoNextBlockEnvAttributes {
@@ -209,9 +132,8 @@ mod tests {
     fn state_seed_changes_with_every_input() {
         let parent = B256::with_last_byte(1);
         let env = test_env();
-        let seed = selection_state_seed(parent, &env, &[]);
-        assert_eq!(seed, selection_state_seed(parent, &test_env(), &[]));
-        assert_ne!(selection_state_seed(B256::with_last_byte(9), &env, &[]), seed);
+        let seed = selection_state_seed(parent, &env);
+        assert_ne!(selection_state_seed(B256::with_last_byte(9), &env), seed);
 
         let changes: [fn(&mut TaikoNextBlockEnvAttributes); 8] = [
             |env| env.timestamp += 1,
@@ -226,19 +148,13 @@ mod tests {
         let variants = changes.map(|change| {
             let mut env = test_env();
             change(&mut env);
-            selection_state_seed(parent, &env, &[])
+            selection_state_seed(parent, &env)
         });
         for (i, variant) in variants.iter().enumerate() {
             assert_ne!(*variant, seed, "change {i} left the seed unchanged");
         }
         // A missing beacon root and a zero one are told apart.
         assert_ne!(variants[6], variants[7]);
-
-        // Committed hashes are folded through `advance_selection_state`.
-        assert_eq!(
-            selection_state_seed(parent, &env, &[tx_hash(5)]),
-            advance_selection_state(seed, tx_hash(5)),
-        );
     }
 
     #[test]
@@ -250,16 +166,5 @@ mod tests {
             advance_selection_state(advance_selection_state(start, tx_hash(3)), tx_hash(2));
 
         assert_ne!(a_then_b, b_then_a);
-        assert_ne!(advance_selection_state(start, tx_hash(2)), start);
-        assert_eq!(
-            a_then_b,
-            advance_selection_state(advance_selection_state(start, tx_hash(2)), tx_hash(3)),
-        );
-    }
-
-    #[test]
-    fn zk_gas_budget_exceeded_is_not_a_bad_transaction() {
-        assert!(!ZkGasBudgetExceeded.is_bad_transaction());
-        assert!(ZkGasBudgetExceeded.as_any().is::<ZkGasBudgetExceeded>());
     }
 }

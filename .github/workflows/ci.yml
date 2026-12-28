@@ -3,8 +3,6 @@ name: CI
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    branches-ignore:
-      - release-please--branches--**
 
 env:
   CARGO_TERM_COLOR: always
@@ -18,9 +16,6 @@ jobs:
       - name: Verify a single reth revision in Cargo.lock
         run: .github/scripts/check_reth_pin.sh
       - uses: rui314/setup-mold@v1
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.0
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
@@ -42,11 +37,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.0
-          targets: i686-unknown-linux-gnu
-          components: clippy
+      - run: rustup target add i686-unknown-linux-gnu
       - name: Install multilib support
         run: sudo apt-get update && sudo apt-get install -y gcc-multilib
       - uses: Swatinem/rust-cache@v2
@@ -64,11 +55,6 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - uses: rui314/setup-mold@v1
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.0
-          components: rustfmt
       - uses: extractions/setup-just@v2
         with:
           just-version: 1.5.0
@@ -81,10 +67,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: rui314/setup-mold@v1
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.0
-          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true

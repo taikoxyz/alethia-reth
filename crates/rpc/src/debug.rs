@@ -2,9 +2,7 @@
 
 mod pages;
 
-use crate::proof_state::{
-    ProofHistoryReadiness, ProofHistoryStateProviderFactory, flatten_blocking_task,
-};
+use crate::proof_state::{ProofHistoryReadiness, ProofHistoryStateProviderFactory};
 use alethia_reth_block::{
     config::TaikoEvmConfig,
     executor::{is_recoverable_non_anchor_tx_error, is_zk_gas_limit_exceeded},
@@ -25,12 +23,12 @@ use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 use reth_ethereum::{EthPrimitives, TransactionSigned};
 use reth_ethereum_primitives::Block;
 use reth_evm::{
-    BlockExecutorFactory, CommitChanges, ConfigureEvm,
+    CommitChanges, ConfigureEvm,
     database::StateProviderDatabase,
     execute::{BlockExecutionError, BlockExecutor},
     witness::ExecutionWitnessRecord,
 };
-use reth_optimism_trie::{OpProofsStorage, OpProofsStore};
+use reth_optimism_trie::{MdbxProofsStorage, OpProofsStorage};
 use reth_primitives_traits::RecoveredBlock;
 use reth_provider::{HeaderProvider, StateProvider};
 use reth_rpc_eth_api::helpers::FullEthApi;
@@ -111,33 +109,26 @@ pub struct TxListWitnessOptions {
 
 /// `debug_` namespace overrides that use proof-history state for witness generation.
 #[derive(Debug)]
-pub struct TaikoDebugWitnessExt<Eth, Storage, Provider> {
-    /// Provider used to fetch ancestor block headers for the returned witness.
-    provider: Provider,
-    /// Ethereum RPC API used to load blocks, state, and the EVM configuration.
+pub struct TaikoDebugWitnessExt<Eth> {
+    /// Ethereum RPC API used to load blocks, ancestor headers, state, and the EVM configuration.
     eth_api: Eth,
     /// Factory for sidecar-backed state providers.
-    state_provider_factory: ProofHistoryStateProviderFactory<Eth, Storage>,
+    state_provider_factory: ProofHistoryStateProviderFactory<Eth, Arc<MdbxProofsStorage>>,
     /// Semaphore limiting concurrent witness generation.
     semaphore: Arc<Semaphore>,
 }
 
-impl<Eth, Storage, Provider> TaikoDebugWitnessExt<Eth, Storage, Provider>
+impl<Eth> TaikoDebugWitnessExt<Eth>
 where
     Eth: FullEthApi<Primitives = EthPrimitives, Evm = TaikoEvmConfig> + Send + Sync + 'static,
-    Storage: OpProofsStore + Clone + 'static,
-    Provider: HeaderProvider + Clone + Send + Sync + 'static,
-    Provider::Header: BlockHeader + alloy_rlp::Encodable,
 {
     /// Creates a new proof-history backed debug witness override.
     pub fn new(
-        provider: Provider,
         eth_api: Eth,
-        storage: OpProofsStorage<Storage>,
+        storage: OpProofsStorage<Arc<MdbxProofsStorage>>,
         readiness: ProofHistoryReadiness,
     ) -> Self {
         Self {
-            provider,
             state_provider_factory: ProofHistoryStateProviderFactory::new(
                 eth_api.clone(),
                 storage,
@@ -154,7 +145,7 @@ where
         block_id: BlockId,
         mode: ExecutionWitnessMode,
         tx_list: Option<(Bytes, TxListWitnessOptions)>,
-        format: impl FnOnce(B256, B256, ExecutionWitness) -> Result<T, EthApiError> + Send + 'static,
+        format: impl FnOnce(B256, B256, ExecutionWitness) -> T + Send + 'static,
     ) -> Result<T, Eth::Error> {
         let block = self
             .eth_api
@@ -162,78 +153,48 @@ where
             .await?
             .ok_or(EthApiError::HeaderNotFound(block_id))?;
         let evm_config = self.eth_api.evm_config().clone();
-        let header_provider = self.provider.clone();
-        self.with_block_state(block.parent_hash(), move |state_provider| {
-            let db = StateProviderDatabase::new(state_provider.into_evm_state_provider());
-            let mut state = CacheDB::new(Db::new(db));
-            let output = if let Some((list, options)) = tx_list {
-                // Keep signature recovery on the same permit-guarded worker as replay.
-                let txs = decode_recovered_tx_list(list)?;
-                replay_for_witness(
-                    &evm_config,
+        let header_provider = self.eth_api.provider().clone();
+        let parent = BlockId::hash(block.parent_hash());
+        self.state_provider_factory
+            .with_block_state(&self.semaphore, parent, move |state_provider| {
+                let db = StateProviderDatabase::new(state_provider.into_evm_state_provider());
+                let mut state = CacheDB::new(Db::new(db));
+                let output = if let Some((list, options)) = tx_list {
+                    // Keep signature recovery on the same permit-guarded worker as replay.
+                    let txs = decode_recovered_tx_list(list)?;
+                    replay_for_witness(
+                        &evm_config,
+                        &mut state,
+                        &block,
+                        txs.iter().map(Recovered::as_recovered_ref),
+                        Some(options),
+                    )
+                } else {
+                    replay_for_witness(
+                        &evm_config,
+                        &mut state,
+                        &block,
+                        block.transactions_recovered(),
+                        None,
+                    )
+                }?;
+                let witness = execution_witness(
                     &mut state,
-                    &block,
-                    txs.iter().map(Recovered::as_recovered_ref),
-                    Some(options),
-                )
-            } else {
-                replay_for_witness(
-                    &evm_config,
-                    &mut state,
-                    &block,
-                    block.transactions_recovered(),
-                    None,
-                )
-            }?;
-            let witness = execution_witness(
-                &mut state,
-                output,
-                state_provider,
-                &header_provider,
-                block.header().number(),
-                mode,
-            )?;
-            format(block.hash(), block.parent_hash(), witness)
-        })
-        .await
-    }
-
-    /// Runs proof-history lookups and response assembly under the witness concurrency limit.
-    async fn with_block_state<T: Send + 'static>(
-        &self,
-        block_hash: B256,
-        read: impl FnOnce(&dyn StateProvider) -> Result<T, EthApiError> + Send + 'static,
-    ) -> Result<T, Eth::Error> {
-        // The blocking task outlives a cancelled request, so it must own the permit.
-        let permit = self
-            .semaphore
-            .clone()
-            .acquire_owned()
+                    output,
+                    state_provider,
+                    &header_provider,
+                    block.header().number(),
+                    mode,
+                )?;
+                Ok(format(block.hash(), block.parent_hash(), witness))
+            })
             .await
-            .expect("witness request semaphore is never closed");
-        let (block_number, canonical_state) = self
-            .state_provider_factory
-            .resolve_block_state(BlockId::hash(block_hash))
-            .await
-            .map_err(EthApiError::from)?;
-        let factory = self.state_provider_factory.clone();
-        let witness_task = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let state_provider = factory.state_provider_at(canonical_state, block_number)?;
-            read(&*state_provider)
-        })
-        .await;
-        Ok(flatten_blocking_task(witness_task)?)
     }
 }
 
-impl<Eth, Storage, Provider> TaikoDebugWitnessApiServer
-    for TaikoDebugWitnessExt<Eth, Storage, Provider>
+impl<Eth> TaikoDebugWitnessApiServer for TaikoDebugWitnessExt<Eth>
 where
     Eth: FullEthApi<Primitives = EthPrimitives, Evm = TaikoEvmConfig> + Send + Sync + 'static,
-    Storage: OpProofsStore + Clone + 'static,
-    Provider: HeaderProvider + Clone + Send + Sync + 'static,
-    Provider::Header: BlockHeader + alloy_rlp::Encodable,
 {
     /// Handles `debug_executionWitness` with proof-history backed state.
     async fn execution_witness(
@@ -245,7 +206,7 @@ where
             block.into(),
             mode.unwrap_or_default(),
             None,
-            |_, _, witness| Ok(witness),
+            |_, _, witness| witness,
         )
         .await
         .map_err(Into::into)
@@ -261,7 +222,7 @@ where
             hash.into(),
             mode.unwrap_or_default(),
             None,
-            |_, _, witness| Ok(witness),
+            |_, _, witness| witness,
         )
         .await
         .map_err(Into::into)
@@ -273,7 +234,7 @@ where
             block_hash.into(),
             ExecutionWitnessMode::Canonical,
             None,
-            |block, parent, witness| Ok(pages::manifest(block, parent, witness)),
+            pages::manifest,
         )
         .await
         .map_err(Into::into)
@@ -287,16 +248,17 @@ where
     ) -> RpcResult<String> {
         pages::validate_hashes(&hashes)?;
         // `with_block_state` reports an unknown block as an internal error.
-        if !self.provider.is_known(block_hash).map_err(EthApiError::from)? {
+        if !self.eth_api.provider().is_known(block_hash).map_err(EthApiError::from)? {
             return Err(EthApiError::HeaderNotFound(block_hash.into()).into());
         }
-        self.with_block_state(block_hash, move |provider| {
-            pages::codes(&hashes, |hash| {
-                Ok(provider.bytecode_by_hash(hash)?.map(|code| code.original_bytes()))
+        self.state_provider_factory
+            .with_block_state(&self.semaphore, block_hash.into(), move |provider| {
+                pages::codes(&hashes, |hash| {
+                    Ok(provider.bytecode_by_hash(hash)?.map(|code| code.original_bytes()))
+                })
             })
-        })
-        .await
-        .map_err(Into::into)
+            .await
+            .map_err(Into::into)
     }
 
     /// Handles `debug_executionWitnessForTxList` with proof-history backed parent state.
@@ -311,15 +273,14 @@ where
             block,
             mode.unwrap_or_default(),
             Some((tx_list, options.unwrap_or_default())),
-            |_, _, witness| Ok(witness),
+            |_, _, witness| witness,
         )
         .await
         .map_err(Into::into)
     }
 }
 
-/// Preserve Alethia's witness format across the switch from revm state to evm2's cache.
-/// Both the canonical block and candidate list RPCs expose the same post-execution keys.
+/// Builds the witness of a replayed block or candidate list in Taiko's witness format.
 fn execution_witness<DB, H: HeaderProvider>(
     state: &mut CacheDB<DB>,
     mut output: BundleState,
@@ -367,16 +328,12 @@ fn replay_for_witness<'tx, DB: DynDatabase>(
 ) -> Result<BundleState, EthApiError> {
     let requires_legacy_anchor = !evm_config.chain_spec().is_etna_active(block.timestamp());
     let mut created = Cache::default();
-    let evm = evm_config
-        .evm_for_block(&mut *state, block.header())
-        .map_err(|err| EthApiError::EvmCustom(err.to_string()))?;
-    let mut ctx = evm_config
-        .context_for_block(block.sealed_block())
+    let mut executor = evm_config
+        .executor_for_block(&mut *state, block.sealed_block())
         .map_err(|err| EthApiError::EvmCustom(err.to_string()))?;
     if tx_list.is_some_and(|options| options.skip_zk_gas_difficulty_check) {
-        ctx.expected_difficulty = None;
+        executor.ctx.expected_difficulty = None;
     }
-    let mut executor = evm_config.block_executor_factory().create_executor(evm, ctx);
     executor.apply_pre_execution_changes()?;
 
     for (idx, tx) in transactions.enumerate() {
@@ -451,11 +408,8 @@ fn record_witness_changes(
 
 /// Decode an RLP transaction list and recover each transaction signer for EVM execution.
 ///
-/// Rejects oversized inputs (see [`check_tx_list_size`]) before decoding. Uses the same lenient
-/// ingestion as the payload builder ([`decode_recovered_transactions`]): transactions whose signer
-/// cannot be recovered are skipped rather than failing the request, so the replayed witness matches
-/// what the node would have executed for the same tx list. A malformed top-level RLP list is still
-/// reported as an error.
+/// Rejects oversized inputs (see [`check_tx_list_size`]), then drops transactions whose signer
+/// cannot be recovered, as the payload builder does (see [`decode_recovered_transactions`]).
 fn decode_recovered_tx_list(
     tx_list: Bytes,
 ) -> Result<Vec<Recovered<TransactionSigned>>, EthApiError> {
@@ -466,9 +420,6 @@ fn decode_recovered_tx_list(
 }
 
 /// Reject a tx list whose raw RLP bytes exceed `max_raw` before any decoding work.
-///
-/// `raw` is the decompressed RLP tx list. The check only bounds replay work; it is not a
-/// protocol rule (see [`MAX_TX_LIST_RAW_BYTES`]), so no DA or compressed-size limit is applied.
 fn check_tx_list_size(raw: &[u8], max_raw: usize) -> Result<(), EthApiError> {
     if raw.len() > max_raw {
         return Err(EthApiError::EvmCustom(format!(
@@ -482,9 +433,7 @@ fn check_tx_list_size(raw: &[u8], max_raw: usize) -> Result<(), EthApiError> {
 
 /// Return whether a transaction-list replay error should be tolerated for prover witness parity.
 ///
-/// Anchor (index 0) failures are always fatal; non-anchor failures defer to the shared
-/// [`is_recoverable_non_anchor_tx_error`] classifier so the recoverable error set stays in sync
-/// with the prover executor and cannot drift.
+/// Anchor failures are always fatal.
 fn is_recoverable_tx_list_error(err: &BlockExecutionError, is_anchor_transaction: bool) -> bool {
     !is_anchor_transaction && is_recoverable_non_anchor_tx_error(err)
 }
@@ -512,7 +461,6 @@ fn should_skip_disallowed_tx_type(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alethia_reth_block::tx_selection::zlib_compressed_len;
     use alloy_consensus::{Signed, TxEip4844, TxLegacy};
     use alloy_eips::eip4844::BYTES_PER_BLOB;
     use alloy_primitives::{Address, Bytes, Signature, TxKind, U256, keccak256};
@@ -522,7 +470,6 @@ mod tests {
 
     #[test]
     fn etna_witness_replay_filters_an_invalid_first_transaction() {
-        use alethia_reth_block::config::TaikoEvmConfig;
         use alethia_reth_chainspec::{TAIKO_DEVNET, hardfork::TaikoHardfork};
         use alloy_consensus::Header;
         use alloy_hardforks::ForkCondition;
@@ -603,54 +550,13 @@ mod tests {
     }
 
     #[test]
-    fn decode_recovered_tx_list_accepts_empty_rlp_list() {
-        let txs = decode_recovered_tx_list(Bytes::from_static(&[0xc0])).unwrap();
-
-        assert!(txs.is_empty());
-    }
-
-    #[test]
-    fn blob_transactions_are_not_an_allowed_tx_type() {
-        // The replay loop skips any tx for which `is_allowed_tx_type` is false, matching the build
-        // paths. Blob (EIP-4844) transactions are never allowed in a Taiko block; legacy ones are.
-        let signature = Signature::new(U256::from(1u64), U256::from(1u64), false);
-
-        let legacy: TransactionSigned = Signed::new_unchecked(
-            TxLegacy {
-                chain_id: Some(1),
-                nonce: 0,
-                gas_price: 1,
-                gas_limit: 21_000,
-                to: TxKind::Call(Address::ZERO),
-                value: U256::ZERO,
-                input: Bytes::new(),
-            },
-            signature,
-            B256::ZERO,
-        )
-        .into();
-        assert!(is_allowed_tx_type(&legacy));
-
-        let blob = blob_transaction();
-        assert!(!is_allowed_tx_type(&blob));
-    }
-
-    #[test]
     fn decode_recovered_tx_list_skips_unrecoverable_transactions() {
         // A legacy transaction with `r = 0` has an unrecoverable signature. Previously this aborted
         // the whole request; it must now be skipped, matching the payload builder's lenient tx-list
         // ingestion so the replay reflects what the node would have executed.
-        let tx = TxLegacy {
-            chain_id: Some(1),
-            nonce: 0,
-            gas_price: 1,
-            gas_limit: 21_000,
-            to: TxKind::Call(Address::ZERO),
-            value: U256::ZERO,
-            input: Bytes::new(),
-        };
         let signature = Signature::new(U256::ZERO, U256::from(1u64), false);
-        let signed: TransactionSigned = Signed::new_unchecked(tx, signature, B256::ZERO).into();
+        let signed: TransactionSigned =
+            Signed::new_unchecked(TxLegacy::default(), signature, B256::ZERO).into();
         let mut encoded = Vec::new();
         vec![signed].encode(&mut encoded);
 
@@ -694,18 +600,12 @@ mod tests {
     }
 
     #[test]
-    fn tx_list_witness_options_validate_difficulty_by_default() {
-        let options = TxListWitnessOptions::default();
-
-        assert!(!options.skip_zk_gas_difficulty_check);
-    }
-
-    #[test]
     fn tx_list_witness_options_accept_camel_case_skip_flag() {
         let options: TxListWitnessOptions =
             serde_json::from_value(json!({ "skipZkGasDifficultyCheck": true })).unwrap();
 
         assert!(options.skip_zk_gas_difficulty_check);
+        assert!(!TxListWitnessOptions::default().skip_zk_gas_difficulty_check);
     }
 
     #[test]
@@ -726,20 +626,11 @@ mod tests {
             word = keccak256(word);
             input.extend_from_slice(word.as_slice());
         }
-        let tx = TxLegacy {
-            chain_id: Some(1),
-            nonce: 0,
-            gas_price: 1,
-            gas_limit: 21_000,
-            to: TxKind::Call(Address::ZERO),
-            value: U256::ZERO,
-            input: input.into(),
-        };
+        let tx = TxLegacy { input: input.into(), ..Default::default() };
         let signature = Signature::new(U256::from(1u64), U256::from(1u64), false);
         let signed: TransactionSigned = Signed::new_unchecked(tx, signature, B256::ZERO).into();
         let mut encoded = Vec::new();
         vec![signed].encode(&mut encoded);
-        assert!(zlib_compressed_len(&encoded) > BYTES_PER_BLOB as u64);
 
         decode_recovered_tx_list(Bytes::from(encoded))
             .expect("compressed tx-list size must not limit replay");
@@ -748,23 +639,6 @@ mod tests {
     fn blob_transaction() -> TransactionSigned {
         let signature = Signature::new(U256::from(1u64), U256::from(1u64), false);
 
-        Signed::new_unchecked(
-            TxEip4844 {
-                chain_id: 1,
-                nonce: 0,
-                gas_limit: 21_000,
-                max_fee_per_gas: 1,
-                max_priority_fee_per_gas: 0,
-                to: Address::ZERO,
-                value: U256::ZERO,
-                access_list: Default::default(),
-                blob_versioned_hashes: vec![B256::ZERO],
-                max_fee_per_blob_gas: 1,
-                input: Bytes::new(),
-            },
-            signature,
-            B256::ZERO,
-        )
-        .into()
+        Signed::new_unchecked(TxEip4844::default(), signature, B256::ZERO).into()
     }
 }

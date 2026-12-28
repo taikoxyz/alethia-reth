@@ -1,22 +1,16 @@
 #![cfg_attr(not(test), deny(missing_docs, clippy::missing_docs_in_private_items))]
-#![cfg_attr(test, allow(missing_docs, clippy::missing_docs_in_private_items))]
 //! CLI entrypoints and command wiring for the Alethia Taiko node.
-use std::{fmt, path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use alloy_consensus::Header;
 use clap::Parser;
 use reth::{
     CliRunner,
     cli::{Cli, Commands},
     prometheus_exporter::install_prometheus_recorder,
 };
-use reth_cli::chainspec::ChainSpecParser;
-use reth_cli_commands::{common::CliNodeTypes, launcher::FnLauncher, node::NoArgs};
+use reth_cli_commands::launcher::FnLauncher;
 use reth_db::DatabaseEnv;
-use reth_ethereum_forks::Hardforks;
-use reth_node_api::{NodePrimitives, NodeTypes};
 use reth_node_builder::{NodeBuilder, WithLaunchContext};
-use reth_tracing::TracingGuards;
 use tracing::info;
 
 use alethia_reth_block::config::TaikoEvmConfig;
@@ -33,14 +27,11 @@ use alethia_reth_node::{
 use reth_ethereum::EthPrimitives;
 use reth_storage_api::noop::NoopProvider;
 
-use crate::command::{TaikoNodeCommand, TaikoNodeExtArgs, disable_state_masking_by_default};
+use crate::command::{TaikoNodeCommand, disable_state_masking_by_default};
 
-/// Node-command wrappers and extension traits for Taiko runtime options.
 pub mod command;
 /// Chain-spec parser implementations for Taiko network names and genesis input.
 pub mod parser;
-/// Database table-set registration used by CLI DB initialization.
-pub mod tables;
 
 pub use parser::TaikoChainSpecParser;
 
@@ -50,16 +41,6 @@ pub struct TaikoCliExtArgs {
     /// Proof-history sidecar configuration.
     #[command(flatten)]
     pub proof_history: TaikoProofHistoryArgs,
-
-    /// Override the devnet Unzen hardfork activation timestamp (`0` keeps the embedded value).
-    #[arg(
-        long = "devnet-unzen-timestamp",
-        env = "ALETHIA_RETH_DEVNET_UNZEN_TIMESTAMP",
-        value_name = "TIMESTAMP",
-        default_value_t = 0u64,
-        help_heading = "Taiko"
-    )]
-    pub devnet_unzen_timestamp: u64,
 
     /// Activate Etna at this Unix timestamp on canonical devnet or a Genesis variant of it.
     ///
@@ -138,26 +119,17 @@ pub struct TaikoProofHistoryArgs {
 }
 
 /// The main alethia-reth cli interface.
-///
-/// This is the entrypoint to the executable.
 #[derive(Debug)]
-pub struct TaikoCli<
-    C: ChainSpecParser = TaikoChainSpecParser,
-    Ext: clap::Args + fmt::Debug = NoArgs,
-> {
+pub struct TaikoCli {
     /// Wrapped `reth` CLI structure containing parsed commands and global options.
-    pub inner: Cli<C, Ext>,
+    pub inner: Cli<TaikoChainSpecParser, TaikoCliExtArgs>,
 }
 
-impl<C, Ext> TaikoCli<C, Ext>
-where
-    C: ChainSpecParser,
-    Ext: clap::Args + fmt::Debug,
-{
+impl TaikoCli {
     /// Parsers only the default CLI arguments
     pub fn parse_args() -> Self {
         disable_state_masking_by_default();
-        Self { inner: Cli::<C, Ext>::parse() }
+        Self { inner: Cli::parse() }
     }
 
     /// Parsers only the default CLI arguments from the given iterator
@@ -167,67 +139,36 @@ where
         T: Into<std::ffi::OsString> + Clone,
     {
         disable_state_masking_by_default();
-        Cli::<C, Ext>::try_parse_from(itr).map(|inner| Self { inner })
+        Cli::try_parse_from(itr).map(|inner| Self { inner })
     }
-}
 
-impl<
-    C: ChainSpecParser<ChainSpec = TaikoChainSpec>,
-    Ext: clap::Args + fmt::Debug + TaikoNodeExtArgs,
-> TaikoCli<C, Ext>
-{
     /// Execute the configured cli command.
     ///
     /// This accepts a closure that is used to launch the node via the
     /// [`TaikoNodeCommand`], to ensure that all Taiko related database tables are initialized
     /// before the node is started.
-    pub fn run<L, Fut>(self, launcher: L) -> eyre::Result<()>
+    pub fn run<L, Fut>(mut self, launcher: L) -> eyre::Result<()>
     where
-        L: FnOnce(WithLaunchContext<NodeBuilder<DatabaseEnv, C::ChainSpec>>, Ext) -> Fut,
+        L: FnOnce(
+            WithLaunchContext<NodeBuilder<DatabaseEnv, TaikoChainSpec>>,
+            TaikoCliExtArgs,
+        ) -> Fut,
         Fut: Future<Output = eyre::Result<()>>,
     {
-        self.with_runner(CliRunner::try_default_runtime()?, launcher)
-    }
-
-    /// Execute the configured cli command with the provided [`CliRunner`].
-    pub fn with_runner<L, Fut>(self, runner: CliRunner, launcher: L) -> eyre::Result<()>
-    where
-        L: FnOnce(WithLaunchContext<NodeBuilder<DatabaseEnv, C::ChainSpec>>, Ext) -> Fut,
-        Fut: Future<Output = eyre::Result<()>>,
-    {
-        self.with_runner_and_components::<TaikoNode>(runner, async move |builder, ext| {
-            launcher(builder, ext).await
-        })
-    }
-
-    /// Execute the configured cli command with the provided [`CliRunner`] and
-    /// [`CliComponentsBuilder`].
-    pub fn with_runner_and_components<N>(
-        mut self,
-        runner: CliRunner,
-        launcher: impl AsyncFnOnce(
-            WithLaunchContext<NodeBuilder<DatabaseEnv, C::ChainSpec>>,
-            Ext,
-        ) -> eyre::Result<()>,
-    ) -> eyre::Result<()>
-    where
-        N: CliNodeTypes<Primitives: NodePrimitives, ChainSpec: Hardforks>,
-        C: ChainSpecParser<ChainSpec = TaikoChainSpec>,
-        <<N as NodeTypes>::Primitives as NodePrimitives>::BlockHeader: From<Header>,
-    {
-        // Add network name if available to the logs dir
+        let runner = CliRunner::try_default_runtime()?;
         if let Some(chain_spec) = self.inner.command.chain_spec() {
             self.inner.logs.log_file_directory =
                 self.inner.logs.log_file_directory.join(chain_spec.inner.chain.to_string());
         }
-        let _guard = self.init_tracing()?;
+        // Kept alive so that all logs are flushed to disk.
+        let _guard = self.inner.logs.init_tracing()?;
         info!(target: "reth::taiko::cli", "Initialized tracing, debug log directory: {}", self.inner.logs.log_file_directory);
 
         // Install the prometheus recorder to be sure to record all metrics
         let _ = install_prometheus_recorder();
         let rt = runner.runtime();
 
-        let components = |spec: Arc<C::ChainSpec>| {
+        let components = |spec: Arc<TaikoChainSpec>| {
             let evm = TaikoEvmConfig::new(spec.clone());
             let block_reader = Arc::new(ProviderTaikoBlockReader(NoopProvider::<
                 TaikoChainSpec,
@@ -237,10 +178,13 @@ impl<
             (evm, consensus)
         };
         match self.inner.command {
-            // NOTE: We use the custom `TaikoNodeCommand` to handle the node commands, to initialize
-            // all Taiko related database tables.
             Commands::Node(command) => runner.run_command_until_exit(|ctx| {
-                TaikoNodeCommand(command).execute(ctx, FnLauncher::new::<C, Ext>(launcher))
+                TaikoNodeCommand(command).execute(
+                    ctx,
+                    FnLauncher::new::<TaikoChainSpecParser, TaikoCliExtArgs>(
+                        async move |builder, ext| launcher(builder, ext).await,
+                    ),
+                )
             }),
             Commands::Init(command) => {
                 runner.run_blocking_until_ctrl_c(command.execute::<TaikoNode>(rt))
@@ -273,49 +217,25 @@ impl<
                 runner.run_command_until_exit(|ctx| command.execute::<TaikoNode>(ctx))
             }
             Commands::ReExecute(command) => {
-                // reth's re-execute parses its own `--jit` args and applies them through
-                // `ConfigureEvm::with_jit_support`, a no-op for the Taiko config. Reject the
-                // request up front, exactly like the node's executor builder does.
                 reject_jit_args(&command.jit)?;
                 runner.run_until_ctrl_c(command.execute::<TaikoNode>(components, rt))
             }
         }
     }
-
-    /// Initializes tracing with the configured options.
-    ///
-    /// If file logging is enabled, the returned [`TracingGuards`] must be kept alive to ensure
-    /// that all logs are flushed to disk.
-    pub fn init_tracing(&self) -> eyre::Result<TracingGuards> {
-        let guard = self.inner.logs.init_tracing()?;
-        Ok(guard)
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        path::PathBuf,
-        sync::{Mutex, OnceLock},
-        time::Duration,
-    };
+    use std::{path::PathBuf, time::Duration};
 
     use clap::Parser;
     use reth::{args::EngineArgs, cli::Commands};
 
     use super::{
-        DEFAULT_PROOF_HISTORY_MAX_STARTUP_PRUNE_BLOCKS,
-        DEFAULT_PROOF_HISTORY_VERIFICATION_INTERVAL, DEFAULT_PROOF_HISTORY_WINDOW,
-        TaikoChainSpecParser, TaikoCli, TaikoCliExtArgs,
+        DEFAULT_PROOF_HISTORY_VERIFICATION_INTERVAL, DEFAULT_PROOF_HISTORY_WINDOW, TaikoCli,
+        TaikoCliExtArgs,
     };
-    use crate::command::{
-        TaikoNodeExtArgs, disable_state_masking_by_default, validate_engine_args,
-    };
-
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        ENV_LOCK.get_or_init(|| Mutex::new(())).lock().expect("env lock should not be poisoned")
-    }
+    use crate::command::{disable_state_masking_by_default, validate_engine_args};
 
     #[derive(Debug, Parser)]
     struct TestCli {
@@ -324,37 +244,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_devnet_unzen_timestamp_flag() {
-        let _lock = env_lock();
-        unsafe { std::env::remove_var("ALETHIA_RETH_DEVNET_UNZEN_TIMESTAMP") };
-        let cli = TestCli::try_parse_from(["alethia-reth", "--devnet-unzen-timestamp", "42"])
-            .expect("flag should parse");
-
-        assert_eq!(cli.ext.devnet_unzen_timestamp, 42);
-    }
-
-    #[test]
-    fn test_parse_devnet_unzen_timestamp_default() {
-        let _lock = env_lock();
-        unsafe { std::env::remove_var("ALETHIA_RETH_DEVNET_UNZEN_TIMESTAMP") };
-        let cli = TestCli::try_parse_from(["alethia-reth"]).expect("default args should parse");
-
-        assert_eq!(cli.ext.devnet_unzen_timestamp, 0);
-    }
-
-    #[test]
-    fn test_parse_devnet_unzen_timestamp_from_env() {
-        let _lock = env_lock();
-        unsafe { std::env::set_var("ALETHIA_RETH_DEVNET_UNZEN_TIMESTAMP", "42") };
-        let cli = TestCli::try_parse_from(["alethia-reth"]).expect("env-backed args should parse");
-        unsafe { std::env::remove_var("ALETHIA_RETH_DEVNET_UNZEN_TIMESTAMP") };
-
-        assert_eq!(cli.ext.devnet_unzen_timestamp, 42);
-    }
-
-    #[test]
     fn test_parse_devnet_etna_timestamp_flag_preserves_zero() {
-        let _lock = env_lock();
         unsafe { std::env::remove_var("ALETHIA_RETH_DEVNET_ETNA_TIMESTAMP") };
         let cli = TestCli::try_parse_from(["alethia-reth"]).expect("default args should parse");
         assert_eq!(cli.ext.devnet_etna_timestamp, None);
@@ -382,57 +272,38 @@ mod tests {
             "5000",
         ])
         .expect("proof-history args should parse");
+        let config = cli.ext.proof_history_config().unwrap().expect("the flag enables it");
 
-        assert!(cli.ext.proof_history.enabled);
-        assert_eq!(cli.ext.proof_history.storage_path, Some(PathBuf::from("/tmp/proofs-history")));
-        assert_eq!(cli.ext.proof_history.window, 256);
-        assert!(cli.ext.proof_history.backfill_window_only);
-        assert_eq!(cli.ext.proof_history.prune_interval, Duration::from_secs(30));
-        assert_eq!(cli.ext.proof_history.verification_interval, 16);
-        assert_eq!(cli.ext.proof_history.max_startup_prune_blocks, 5000);
+        assert_eq!(config.storage_path, PathBuf::from("/tmp/proofs-history"));
+        assert_eq!(config.window, 256);
+        assert!(config.backfill_window_only);
+        assert_eq!(config.prune_interval, Duration::from_secs(30));
+        assert_eq!(config.verification_interval, 16);
+        assert_eq!(config.max_startup_prune_blocks, 5000);
     }
 
     #[test]
-    fn test_default_proof_history_config_is_disabled() {
+    fn proof_history_defaults_to_off_and_needs_a_storage_path() {
         let cli = TestCli::try_parse_from(["alethia-reth"]).expect("default args should parse");
-        let config = cli.ext.proof_history_config();
+        assert!(cli.ext.proof_history_config().unwrap().is_none());
 
-        assert!(!config.enabled);
-        assert!(config.storage_path.is_none());
-        assert_eq!(config.window, DEFAULT_PROOF_HISTORY_WINDOW);
-        assert!(!config.backfill_window_only);
-        assert_eq!(config.prune_interval, Duration::from_secs(15));
-        assert_eq!(config.verification_interval, DEFAULT_PROOF_HISTORY_VERIFICATION_INTERVAL);
-        assert_eq!(config.max_startup_prune_blocks, DEFAULT_PROOF_HISTORY_MAX_STARTUP_PRUNE_BLOCKS);
-    }
+        let args = cli.ext.proof_history;
+        assert!(!args.backfill_window_only);
+        assert_eq!(args.window, DEFAULT_PROOF_HISTORY_WINDOW);
+        assert_eq!(args.prune_interval, Duration::from_secs(15));
+        assert_eq!(args.verification_interval, DEFAULT_PROOF_HISTORY_VERIFICATION_INTERVAL);
+        // A higher default would let a lowered window silently delete more history at startup.
+        assert_eq!(args.max_startup_prune_blocks, 1000);
 
-    #[test]
-    fn test_enabled_proof_history_config_without_path_returns_storage_error() {
         let cli = TestCli::try_parse_from(["alethia-reth", "--proofs-history"])
-            .expect("proof-history can be enabled without parser-level storage validation");
-        let config = cli.ext.proof_history_config();
-
-        assert!(config.enabled);
-        assert!(config.required_storage_path().is_err());
-    }
-
-    #[test]
-    fn test_rejects_legacy_devnet_shasta_timestamp_flag() {
-        let _lock = env_lock();
-        unsafe { std::env::remove_var("ALETHIA_RETH_DEVNET_UNZEN_TIMESTAMP") };
-        let err = TestCli::try_parse_from(["alethia-reth", "--devnet-shasta-timestamp", "42"])
-            .expect_err("legacy flag should be rejected");
-
-        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+            .expect("the parser accepts the flag alone");
+        assert!(cli.ext.proof_history_config().is_err());
     }
 
     #[test]
     fn state_masking_defaults_to_off() {
-        let cli = TaikoCli::<TaikoChainSpecParser, TaikoCliExtArgs>::try_parse_args_from([
-            "alethia-reth",
-            "node",
-        ])
-        .expect("node args should parse");
+        let cli = TaikoCli::try_parse_args_from(["alethia-reth", "node"])
+            .expect("node args should parse");
         let Commands::Node(node) = cli.inner.command else { panic!("expected node command") };
 
         assert_eq!(node.engine.num_state_masking_blocks(), 0);
@@ -441,8 +312,7 @@ mod tests {
     #[test]
     fn engine_args_validation_rejects_masking_and_invalid_thresholds() {
         disable_state_masking_by_default();
-        let mut engine = EngineArgs::default();
-        engine.num_state_masking_blocks = 30;
+        let mut engine = EngineArgs { num_state_masking_blocks: 30, ..Default::default() };
         assert!(validate_engine_args(&engine).is_err());
 
         engine.num_state_masking_blocks = 0;

@@ -1,19 +1,15 @@
 //! Fork-scoped zk gas schedules for Taiko consensus.
 
-/// Inspector-side Unzen opcode metering and shared error definitions.
 pub mod adapter;
-/// Checked zk gas accounting for a single Unzen block execution.
 pub mod meter;
-/// Unzen instruction overrides and gas accounting for exceptional halts.
 pub(crate) mod operands;
-/// Shared schedule types and fork selection helpers.
 pub mod schedule;
-/// Test-only zk gas trace export for the shared vector corpus.
 #[cfg(any(test, feature = "zk-gas-trace"))]
 pub mod trace;
-/// Unzen-specific fixed zk gas schedule data.
 pub mod unzen;
 
+#[cfg(test)]
+mod corpus;
 #[cfg(test)]
 mod meter_vectors;
 #[cfg(test)]

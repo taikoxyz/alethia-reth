@@ -1,12 +1,10 @@
-//! Factory for Taiko's native evm2 host and fork-specific instruction tables.
 use alethia_reth_primitives::ETNA_BASEFEE_SHARING_PCTG;
 use evm2::{
-    BaseEvmConfig, Evm, EvmConfig, EvmConfigSelector, EvmFeatures, ExecutionConfig, Inspector,
-    NoopInspector, OpcodeConfig, SpecId, TxResult, Version,
-    constants::MAX_TX_TOTAL_GAS_LIMIT_AMSTERDAM, env::BlockEnv, evm::DynDatabase,
-    registry::TxRegistry,
+    BaseEvmConfig, Evm, EvmConfig, EvmConfigSelector, EvmFeatures, ExecutionConfig, NoopInspector,
+    OpcodeConfig, Precompiles, SpecId, Version, constants::MAX_TX_TOTAL_GAS_LIMIT_AMSTERDAM,
+    env::BlockEnv, evm::DynDatabase,
 };
-use reth_evm_ethereum::{EthEvmEnv, EvmFactory};
+use reth_evm_ethereum::EthEvmEnv;
 
 use crate::{
     evm::{TaikoEvm, TaikoEvmExtraExecutionCtx, TaikoEvmTypes, TaikoExecutionState},
@@ -66,31 +64,7 @@ fn taiko_version(spec: TaikoSpecId, mut version: Version) -> Version {
 #[derive(Default, Debug, Clone, Copy)]
 pub struct TaikoEvmFactory;
 
-impl EvmFactory for TaikoEvmFactory {
-    /// Runtime state and Ethereum transaction envelope.
-    type Types = TaikoEvmTypes;
-    /// Preserves the exact Taiko fork supplied by the chain specification.
-    type SpecId = TaikoSpecId;
-
-    /// Maps an Ethereum ruleset to its Taiko equivalent when no chain fork is available.
-    /// Shanghai forks share one EVM ruleset. Chain-aware callers pass the exact fork in the env.
-    fn spec_id(&self, spec: SpecId) -> Self::SpecId {
-        if spec.enables(SpecId::AMSTERDAM) {
-            TaikoSpecId::ETNA
-        } else if spec.enables(SpecId::OSAKA) {
-            TaikoSpecId::UNZEN
-        } else {
-            TaikoSpecId::PACAYA
-        }
-    }
-
-    /// Supplies the same Taiko gas limits to RPC estimates and transaction validation.
-    fn version(&self, spec: SpecId, chain_id: u64) -> Version {
-        let mut version = Version::new(spec);
-        version.chain_id = chain_id;
-        taiko_version(self.spec_id(spec), version)
-    }
-
+impl TaikoEvmFactory {
     /// Combines the selected Taiko instruction table with the caller's runtime gas settings.
     fn execution_config(
         &self,
@@ -98,17 +72,11 @@ impl EvmFactory for TaikoEvmFactory {
         version: Version,
     ) -> ExecutionConfig<TaikoEvmTypes> {
         let mut version = taiko_version(spec, version);
-        // revm resolved existing delegation markers even on Shanghai. The transaction registry
-        // separately rejects authorization envelopes until Unzen.
+        // Like revm, resolve markers on every fork; the registry rejects type-4 txs until Unzen.
         if !spec.is_enabled_in(TaikoSpecId::UNZEN) {
             version.features.insert(EvmFeatures::EIP7702);
         }
         ExecutionConfig::for_spec_and_version(spec, version)
-    }
-
-    /// Register Ethereum handlers with Taiko's anchor and settlement rules.
-    fn tx_registry(&self, spec: TaikoSpecId) -> TxRegistry<TaikoEvmTypes, TxResult<TaikoEvmTypes>> {
-        taiko_tx_registry(spec)
     }
 
     /// Initialize fork-specific state before the first transaction or system call.
@@ -119,18 +87,15 @@ impl EvmFactory for TaikoEvmFactory {
             evm.set_inspector(ZkGasInspector::new(NoopInspector::default()));
         }
         *evm.ext_mut() = TaikoExecutionState {
-            context: spec.is_enabled_in(TaikoSpecId::ETNA).then(|| {
-                TaikoEvmExtraExecutionCtx::for_anchorless_block(u64::from(
-                    ETNA_BASEFEE_SHARING_PCTG,
-                ))
+            context: spec.is_enabled_in(TaikoSpecId::ETNA).then(|| TaikoEvmExtraExecutionCtx {
+                base_fee_share_pctg: Some(u64::from(ETNA_BASEFEE_SHARING_PCTG)),
+                anchor_nonce: None,
             }),
             meter,
             ..Default::default()
         };
     }
-}
 
-impl TaikoEvmFactory {
     /// Builds a block or simulation environment with Taiko's fork-specific gas limits.
     pub fn evm_env(
         &self,
@@ -138,7 +103,9 @@ impl TaikoEvmFactory {
         block: BlockEnv<TaikoEvmTypes>,
         chain_id: u64,
     ) -> EthEvmEnv<TaikoEvmTypes> {
-        EthEvmEnv::new_with_version(spec, block, self.version(spec.into(), chain_id))
+        let mut version = Version::new(spec.into());
+        version.chain_id = chain_id;
+        EthEvmEnv::new_with_version(spec, block, taiko_version(spec, version))
     }
 
     /// Constructs a block-scoped EVM over the supplied database. Each instance owns its meter.
@@ -151,9 +118,9 @@ impl TaikoEvmFactory {
             self.execution_config(env.spec, env.version),
             env.spec,
             env.block,
-            self.tx_registry(env.spec),
+            taiko_tx_registry(env.spec),
             db,
-            self.precompiles(env.spec),
+            Precompiles::base(env.spec.into()),
         );
         self.configure_evm(&mut inner);
         // Match evm2's native fiber size. Host calls recurse on this stack even in debug builds.
@@ -166,17 +133,5 @@ impl TaikoEvmFactory {
             #[cfg(feature = "std")]
             stack,
         }
-    }
-
-    /// Creates a tracing EVM with the same Taiko fee policy and proving budget as plain execution.
-    pub fn create_evm_with_inspector<'a>(
-        &self,
-        db: impl DynDatabase + 'a,
-        env: EthEvmEnv<TaikoEvmTypes>,
-        inspector: impl Inspector<TaikoEvmTypes> + 'static,
-    ) -> TaikoEvm<'a> {
-        let mut evm = self.create_evm(db, env);
-        evm.set_inspector(inspector);
-        evm
     }
 }

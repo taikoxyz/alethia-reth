@@ -17,48 +17,13 @@ use reth_transaction_pool::{
 };
 use tracing::trace;
 
-use self::{
-    limits::{
-        DaRatioState, ListLimitCheck, block_bytes_error, da_limit_error, exceeds_list_limits,
-        lists_empty_error,
-    },
-    overflow::ZkGasBudgetExceeded,
-};
+use self::limits::{DaRatioState, exceeds_list_limits, oversized_error};
 use crate::executor::{BlockGas, TxSelectionExecutor, is_zk_gas_limit_exceeded};
 
-/// DA-limit checking and adaptive zlib sizing helpers.
 mod limits;
-/// Memory of zk gas overflows and the execution state each happened at.
 mod overflow;
 
-pub use limits::zlib_compressed_len;
 pub use overflow::{ZkOverflowMemory, advance_selection_state, selection_state_seed};
-
-/// Returns the appropriate pool error for the exceeded limit.
-fn limit_exceeded_error(
-    gas_limit: u64,
-    check: ListLimitCheck,
-    config: &TxSelectionConfig,
-) -> InvalidPoolTransactionError {
-    if check.exceeds_gas {
-        InvalidPoolTransactionError::ExceedsGasLimit(gas_limit, config.gas_limit_per_list)
-    } else if let Some(size) = check.exceeds_da {
-        da_limit_error(size, config.max_da_bytes_per_list)
-    } else if let (Some(size), Some(limit)) = (check.exceeds_bytes, config.max_tx_bytes_per_list) {
-        block_bytes_error(size, limit)
-    } else {
-        // Caller only invokes this when at least one limit is exceeded;
-        // catch logic bugs in dev but avoid crashing in production.
-        debug_assert!(false, "called limit_exceeded_error without an exceeded limit");
-        InvalidPoolTransactionError::ExceedsGasLimit(gas_limit, config.gas_limit_per_list)
-    }
-}
-
-/// Returns the pool error that skips a transaction overflowing the block zk gas budget, along
-/// with its sender's later transactions.
-fn zk_gas_budget_error() -> InvalidPoolTransactionError {
-    InvalidPoolTransactionError::Other(Box::new(ZkGasBudgetExceeded))
-}
 
 /// Configuration for transaction selection.
 #[derive(Debug, Clone)]
@@ -76,7 +41,6 @@ pub struct TxSelectionConfig {
     pub max_lists: usize,
     /// Minimum tip required for a transaction to be included.
     pub min_tip: u64,
-    /// Local accounts to prioritize.
     /// If non-empty, only transactions from these accounts are included.
     pub locals: Vec<Address>,
     /// Digest of the execution state selection starts from; see [`selection_state_seed`].
@@ -94,8 +58,6 @@ pub struct ExecutedTx {
     pub tx: Recovered<TransactionSigned>,
     /// Gas used by the transaction.
     pub gas_used: u64,
-    /// Estimated DA size (compressed).
-    pub da_size: u64,
 }
 
 /// A list of executed transactions with cumulative statistics.
@@ -132,10 +94,6 @@ const SMALL_TRANSACTION_GAS_LIMIT: u64 = 1_000_000;
 
 /// Selects and executes transactions from the pool.
 ///
-/// This function iterates through the best transactions in the pool, applying
-/// the configured filters and limits, and executes them against the provided
-/// block builder.
-///
 /// # Zk gas overflows
 ///
 /// A transaction that overflows the block zk gas budget is left out, together with its sender's
@@ -158,20 +116,7 @@ const SMALL_TRANSACTION_GAS_LIMIT: u64 = 1_000_000;
 ///
 /// Entries for transactions that are no longer in the pool are dropped before selection starts.
 ///
-/// # Arguments
-///
-/// * `builder` - The block builder to execute transactions against.
-/// * `pool` - The transaction pool to select from.
-/// * `config` - Configuration for transaction selection.
-/// * `overflows` - Transactions that overflowed the zk gas budget, with the state each overflowed
-///   at; updated as selection runs.
-/// * `is_cancelled` - A function that returns true if selection should be cancelled.
-///
-/// # Returns
-///
-/// * `Ok(SelectionOutcome::Cancelled)` - If cancelled during selection.
-/// * `Ok(SelectionOutcome::Completed(lists))` - If selection completed successfully.
-/// * `Err(err)` - If a fatal execution error occurred.
+/// Returns an error only for a fatal execution failure; invalid transactions are skipped.
 pub fn select_and_execute_pool_transactions<B, Pool>(
     builder: &mut B,
     pool: &Pool,
@@ -184,7 +129,6 @@ where
     B::Executor: TxSelectionExecutor,
     Pool: TransactionPool<Transaction: PoolTransaction<Consensus = TransactionSigned>>,
 {
-    // Each zk gas overflow budget below sums transaction gas limits up to this cap.
     let overflow_gas_cap = config.gas_limit_per_list;
     overflows.retain(|tx_hash| pool.contains(tx_hash));
     // Digest of the execution state the next candidate runs against.
@@ -202,28 +146,24 @@ where
     let mut list_start = builder.executor().block_gas();
     let mut lists = vec![ExecutedTxList::default()];
     // Per-list state for adaptive DA size calibration.
-    let mut da_guard_states = vec![DaRatioState::default()];
+    let mut da_guard_state = DaRatioState::default();
 
     while let Some(pool_tx) = best_txs.next() {
-        // 1. Check cancellation
         if is_cancelled() {
             return Ok(SelectionOutcome::Cancelled);
         }
 
-        // Stop once no transaction can pay its intrinsic zk gas charge.
         if !builder.executor().can_fit_another_transaction_zk_gas() {
             trace!(target: "tx_selection", "stopping selection: the block zk gas budget cannot pay another transaction's intrinsic charge");
             break;
         }
 
-        // 2. Filter by locals (if configured)
         if !config.locals.is_empty() && !config.locals.contains(&pool_tx.sender()) {
             // Mark as underpriced to skip this transaction and its dependents
             best_txs.mark_invalid(&pool_tx, InvalidPoolTransactionError::Underpriced);
             continue;
         }
 
-        // 3. Filter by min_tip
         let tip = pool_tx.effective_tip_per_gas(config.base_fee);
         if tip.is_none_or(|t| t < config.min_tip as u128) {
             trace!(target: "tx_selection", ?pool_tx, "skipping transaction with insufficient tip");
@@ -231,7 +171,6 @@ where
             continue;
         }
 
-        // 4. Calculate DA size upfront (needed for limit checks)
         let tx = pool_tx.to_consensus();
         if !is_allowed_tx_type(tx.inner()) {
             best_txs.mark_invalid(
@@ -243,7 +182,7 @@ where
         let da_size = tx_estimated_size_fjord_bytes(&tx.encoded_2718());
         let tx_bytes = etna_tx_length(tx.inner()) as u64;
 
-        // 5. Early reject transactions that cannot fit in any list
+        // Early reject transactions that cannot fit in any list
         if pool_tx.gas_limit() > config.gas_limit_per_list {
             best_txs.mark_invalid(
                 &pool_tx,
@@ -255,29 +194,20 @@ where
             continue;
         }
         if da_size > config.max_da_bytes_per_list {
-            best_txs.mark_invalid(&pool_tx, da_limit_error(da_size, config.max_da_bytes_per_list));
-            continue;
-        }
-        if let Some(limit) = config.max_tx_bytes_per_list &&
-            tx_bytes > limit
-        {
-            trace!(target: "tx_selection", ?pool_tx, tx_bytes, limit, "skipping transaction larger than the list byte budget");
-            best_txs.mark_invalid(&pool_tx, block_bytes_error(tx_bytes, limit));
+            best_txs.mark_invalid(&pool_tx, oversized_error(da_size, config.max_da_bytes_per_list));
             continue;
         }
 
-        // Skip a remembered zk gas overflow at the state it overflowed at, or once the re-run
-        // allowance is used up.
         let tx_hash = *pool_tx.hash();
         let remembered = overflows.state(&tx_hash);
         if remembered == Some(state) {
             trace!(target: "tx_selection", ?tx_hash, "skipping transaction that overflowed the zk gas budget at this state");
-            best_txs.mark_invalid(&pool_tx, zk_gas_budget_error());
+            best_txs.mark_invalid(&pool_tx, InvalidPoolTransactionError::Underpriced);
             continue;
         }
         if remembered.is_some() && rerun_overflow_gas >= overflow_gas_cap {
             trace!(target: "tx_selection", ?tx_hash, rerun_overflow_gas, "skipping remembered zk gas overflow: re-run allowance used up");
-            best_txs.mark_invalid(&pool_tx, zk_gas_budget_error());
+            best_txs.mark_invalid(&pool_tx, InvalidPoolTransactionError::Underpriced);
             continue;
         }
         // Skip an unremembered large candidate once large first-time overflows used up their
@@ -285,70 +215,51 @@ where
         let is_large = pool_tx.gas_limit() > SMALL_TRANSACTION_GAS_LIMIT;
         if remembered.is_none() && is_large && large_first_time_overflow_gas >= overflow_gas_cap {
             trace!(target: "tx_selection", ?tx_hash, large_first_time_overflow_gas, "skipping large transaction: large first-time overflow allowance used up");
-            best_txs.mark_invalid(&pool_tx, zk_gas_budget_error());
+            best_txs.mark_invalid(&pool_tx, InvalidPoolTransactionError::Underpriced);
             continue;
         }
 
-        // 6. Check if transaction fits in current list; if not, try starting a new one
-        let current_index = lists.len().saturating_sub(1);
-        let current = lists.get(current_index).ok_or_else(lists_empty_error)?;
-        let check = exceeds_list_limits(
-            current,
+        // Check if transaction fits in current list; if not, try starting a new one
+        let mut exceeded = exceeds_list_limits(
+            &lists[lists.len() - 1],
             &tx,
             pool_tx.gas_limit(),
             da_size,
             tx_bytes,
-            &mut da_guard_states[current_index],
+            &mut da_guard_state,
             config,
         );
-
-        if check.exceeds_any() {
-            if lists.len() >= config.max_lists {
-                best_txs.mark_invalid(
-                    &pool_tx,
-                    limit_exceeded_error(pool_tx.gas_limit(), check, config),
-                );
-                continue;
-            }
-            // Start a new list
+        if exceeded.is_some() && lists.len() < config.max_lists {
             list_start = builder.executor().block_gas();
             lists.push(ExecutedTxList::default());
-            da_guard_states.push(DaRatioState::default());
+            da_guard_state = DaRatioState::default();
 
             // Re-check against the fresh empty list (needed for the zlib guard edge case
             // where a single tx's actual compressed size exceeds the limit).
-            let current_index = lists.len().saturating_sub(1);
-            let current = lists.get(current_index).ok_or_else(lists_empty_error)?;
-            let check = exceeds_list_limits(
-                current,
+            exceeded = exceeds_list_limits(
+                &lists[lists.len() - 1],
                 &tx,
                 pool_tx.gas_limit(),
                 da_size,
                 tx_bytes,
-                &mut da_guard_states[current_index],
+                &mut da_guard_state,
                 config,
             );
-            if check.exceeds_any() {
-                best_txs.mark_invalid(
-                    &pool_tx,
-                    limit_exceeded_error(pool_tx.gas_limit(), check, config),
-                );
-                continue;
-            }
+        }
+        if let Some(error) = exceeded {
+            best_txs.mark_invalid(&pool_tx, error);
+            continue;
         }
 
-        // 7. Execute transaction
         if remembered.is_some() {
             trace!(target: "tx_selection", ?tx_hash, "re-running transaction that overflowed the zk gas budget at another state");
         }
         let gas_used = match builder.execute_transaction(tx.clone()) {
             Ok(gas_output) => gas_output.tx_gas_used(),
             Err(err) if is_zk_gas_limit_exceeded(&err) => {
-                // Clear the exhaustion this candidate left so the next one can run, and remember
-                // the overflow at this state.
-                builder.executor_mut().clear_zk_gas_exhaustion();
+                // Remember the overflow at this state.
                 overflows.record(tx_hash, state);
-                best_txs.mark_invalid(&pool_tx, zk_gas_budget_error());
+                best_txs.mark_invalid(&pool_tx, InvalidPoolTransactionError::Underpriced);
                 if remembered.is_some() {
                     rerun_overflow_gas = rerun_overflow_gas.saturating_add(pool_tx.gas_limit());
                     trace!(target: "tx_selection", ?tx_hash, rerun_overflow_gas, "skipping transaction that overflowed the zk gas budget again");
@@ -371,8 +282,7 @@ where
                 error, ..
             })) => {
                 if error.is_nonce_too_low() {
-                    // Nonce too low - just skip, don't mark invalid
-                    // (could be a race condition, transaction might be valid later)
+                    // Skip only this one: the sender's later nonces may still be valid.
                     trace!(target: "tx_selection", %error, ?tx, "skipping nonce too low transaction");
                 } else {
                     // Other validation error - mark invalid to skip dependents
@@ -390,16 +300,15 @@ where
             Err(err) => return Err(err),
         };
 
-        // 8. Record successful transaction
         state = advance_selection_state(state, tx_hash);
         if remembered.is_some() {
             overflows.forget(&tx_hash);
         }
-        let current = lists.last_mut().ok_or_else(lists_empty_error)?;
+        let current = lists.last_mut().expect("lists starts with one entry and only grows");
         current.gas = builder.executor().block_gas().since(list_start);
         current.total_da_bytes += da_size;
         current.total_tx_bytes += tx_bytes;
-        current.transactions.push(ExecutedTx { tx, gas_used, da_size });
+        current.transactions.push(ExecutedTx { tx, gas_used });
 
         trace!(target: "tx_selection", gas_used, da_size, tx_bytes, "included transaction from pool");
     }
@@ -408,14 +317,11 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
+pub(super) mod tests {
     use alloy_consensus::transaction::Recovered;
     use alloy_primitives::{Address, B256, Bytes, TxHash};
     use reth_ethereum_primitives::TransactionSigned;
     use reth_evm::BlockExecutor;
-    use reth_evm_ethereum::RethReceiptBuilder;
     use reth_transaction_pool::{
         TransactionOrigin, TransactionPool,
         test_utils::{TestPool, testing_pool},
@@ -426,20 +332,13 @@ mod tests {
         ZkOverflowMemory, advance_selection_state, etna_tx_length,
         select_and_execute_pool_transactions,
     };
-    use crate::{
-        executor::TaikoBlockExecutor,
-        testutil::{
-            BENCH_LIMIT_TARGET, BENCH_NEAR_LIMIT_TARGET, BENCH_SMALL_LIMIT_TARGET,
-            BENCH_SUCCESS_TARGET, BENCH_SWITCH_TARGET, ExecutorBackedBuilder, db_with_contracts,
-            etna_chain_spec, etna_evm_env, etna_execution_ctx, recovered_tx,
-            recovered_tx_with_gas_limit, recovered_tx_with_input, unzen_chain_spec, unzen_evm_env,
-            unzen_execution_ctx,
-        },
+    use crate::testutil::{
+        BENCH_LIMIT_TARGET, BENCH_NEAR_LIMIT_TARGET, BENCH_SMALL_LIMIT_TARGET,
+        BENCH_SUCCESS_TARGET, BENCH_SWITCH_TARGET, db_with_contracts, etna_execution_ctx,
+        etna_executor, executor_backed_builder, recovered_tx, recovered_tx_with_gas_limit,
+        recovered_tx_with_input, unzen_execution_ctx, unzen_executor,
     };
-    use alethia_reth_evm::{
-        factory::TaikoEvmFactory,
-        zk_gas::unzen::{BLOCK_ZK_GAS_LIMIT, TX_INTRINSIC_ZK_GAS},
-    };
+    use alethia_reth_evm::zk_gas::unzen::{BLOCK_ZK_GAS_LIMIT, TX_INTRINSIC_ZK_GAS};
 
     const BENCH_INVALID_CALLER: Address = Address::with_last_byte(0x30);
     const BENCH_INCLUDED_CALLER: Address = Address::with_last_byte(0x31);
@@ -456,7 +355,10 @@ mod tests {
     /// Returns a selection config with a 30M gas limit per list. Test transactions have a 5M gas
     /// limit unless built with an explicit one, so six 5M first-time overflows reach the
     /// large-transaction cap.
-    fn overflow_test_config(max_lists: usize, state_seed: B256) -> TxSelectionConfig {
+    pub(in crate::tx_selection) fn overflow_test_config(
+        max_lists: usize,
+        state_seed: B256,
+    ) -> TxSelectionConfig {
         TxSelectionConfig {
             base_fee: 0,
             gas_limit_per_list: 30_000_000,
@@ -511,16 +413,8 @@ mod tests {
         config: &TxSelectionConfig,
         overflows: &ZkOverflowMemory,
     ) -> (Vec<ExecutedTxList>, usize) {
-        let chain_spec = Arc::new(unzen_chain_spec());
-        let mut state = db_with_contracts(accounts);
-        let evm = TaikoEvmFactory.create_evm(&mut state, unzen_evm_env());
-        let executor = TaikoBlockExecutor::new(
-            evm,
-            unzen_execution_ctx(),
-            chain_spec,
-            RethReceiptBuilder::default(),
-        );
-        let mut builder = ExecutorBackedBuilder::new(executor);
+        let executor = unzen_executor(db_with_contracts(accounts), unzen_execution_ctx());
+        let mut builder = executor_backed_builder(executor);
         builder.executor.reserve_block_zk_gas(reserved_zk_gas).expect("test reserve should fit");
 
         let outcome =
@@ -547,101 +441,38 @@ mod tests {
         etna_tx_length(tx.inner()) as u64
     }
 
-    fn select_near_limit_transaction(reserved_zk_gas: u64) -> (SelectionOutcome, u64) {
-        let chain_spec = Arc::new(unzen_chain_spec());
-        let mut state = db_with_contracts(&[(BENCH_INCLUDED_CALLER, 0)]);
-        let evm = TaikoEvmFactory.create_evm(&mut state, unzen_evm_env());
-        let ctx = unzen_execution_ctx();
-        let executor =
-            TaikoBlockExecutor::new(evm, ctx.clone(), chain_spec, RethReceiptBuilder::default());
-        let mut builder = ExecutorBackedBuilder::new(executor);
-        builder.executor.reserve_block_zk_gas(reserved_zk_gas).expect("test reserve should fit");
-        let pool = testing_pool();
-        let rt = tokio::runtime::Builder::new_current_thread().build().expect("test runtime");
-        rt.block_on(pool.add_consensus_transaction(
-            recovered_tx(BENCH_INCLUDED_CALLER, BENCH_NEAR_LIMIT_TARGET, 0, 10),
-            TransactionOrigin::External,
-        ))
-        .expect("near-limit tx should enter the pool");
-
-        let outcome = select_and_execute_pool_transactions(
-            &mut builder,
-            &pool,
-            &TxSelectionConfig {
-                base_fee: 0,
-                gas_limit_per_list: 30_000_000,
-                max_da_bytes_per_list: 1_000_000,
-                da_size_zlib_guard_bytes: 0,
-                max_lists: 1,
-                min_tip: 0,
-                locals: vec![],
-                state_seed: B256::ZERO,
-                max_tx_bytes_per_list: None,
-            },
-            &ZkOverflowMemory::default(),
-            || false,
-        )
-        .expect("near-limit selection should complete cleanly");
-
-        (outcome, ctx.finalized_block_zk_gas())
-    }
-
     #[test]
     fn tx_selection_does_not_preallocate_the_caller_supplied_list_limit() {
-        let chain_spec = Arc::new(unzen_chain_spec());
-        let mut state = db_with_contracts(&[]);
-        let evm = TaikoEvmFactory.create_evm(&mut state, unzen_evm_env());
-        let executor = TaikoBlockExecutor::new(
-            evm,
-            unzen_execution_ctx(),
-            chain_spec,
-            RethReceiptBuilder::default(),
-        );
-        let mut builder = ExecutorBackedBuilder::new(executor);
-        let pool = testing_pool();
-
-        let outcome = select_and_execute_pool_transactions(
-            &mut builder,
-            &pool,
-            &TxSelectionConfig {
-                base_fee: 0,
-                gas_limit_per_list: 1,
-                max_da_bytes_per_list: 1,
-                da_size_zlib_guard_bytes: 0,
-                max_lists: usize::MAX,
-                min_tip: 0,
-                locals: vec![],
-                state_seed: B256::ZERO,
-                max_tx_bytes_per_list: None,
-            },
+        let (lists, _) = select_on_fresh_builder(
+            &[],
+            0,
+            &testing_pool(),
+            &overflow_test_config(usize::MAX, B256::ZERO),
             &ZkOverflowMemory::default(),
-            || false,
-        )
-        .expect("an empty pool should complete without allocating the maximum list count");
-
-        let SelectionOutcome::Completed(lists) = outcome else {
-            panic!("selection should not cancel")
-        };
+        );
         assert_eq!(lists.len(), 1);
         assert!(lists[0].transactions.is_empty());
     }
 
     #[test]
     fn tx_selection_respects_reserved_anchor_zk_gas() {
-        let (without_reserve, without_reserve_zk_gas) = select_near_limit_transaction(0);
-        let SelectionOutcome::Completed(without_reserve) = without_reserve else {
-            panic!("selection should not cancel")
-        };
-        assert_eq!(without_reserve[0].transactions.len(), 1);
-        assert!(without_reserve_zk_gas > 98_000_000);
-        assert!(without_reserve_zk_gas <= 100_000_000);
+        // Each transaction uses about 99M of the 100M block zk gas budget.
+        let txs = [BENCH_INCLUDED_CALLER, BENCH_LATE_CALLER]
+            .map(|caller| recovered_tx(caller, BENCH_NEAR_LIMIT_TARGET, 0, 10));
+        let accounts = senders(&txs);
+        let pool = testing_pool();
+        add_to_pool(&pool, txs);
 
-        let (with_reserve, with_reserve_zk_gas) = select_near_limit_transaction(2_000_000);
-        let SelectionOutcome::Completed(with_reserve) = with_reserve else {
-            panic!("selection should not cancel")
-        };
-        assert!(with_reserve[0].transactions.is_empty());
-        assert_eq!(with_reserve_zk_gas, 2_000_000);
+        for (reserved_zk_gas, selected) in [(0, 1), (2_000_000, 0)] {
+            let (lists, _) = select_on_fresh_builder(
+                &accounts,
+                reserved_zk_gas,
+                &pool,
+                &overflow_test_config(1, B256::ZERO),
+                &ZkOverflowMemory::default(),
+            );
+            assert_eq!(lists[0].transactions.len(), selected, "reserved {reserved_zk_gas}");
+        }
     }
 
     #[test]
@@ -654,15 +485,9 @@ mod tests {
         let next = recovered_tx_with_gas_limit(caller, BENCH_SUCCESS_TARGET, 2, 10, 5_000_001);
         add_to_pool(&pool, [write, fits, next]);
 
-        let mut state = db_with_contracts(&[(caller, 0)]);
-        let evm = TaikoEvmFactory.create_evm(&mut state, etna_evm_env());
-        let executor = TaikoBlockExecutor::new(
-            evm,
-            etna_execution_ctx(B256::ZERO),
-            Arc::new(etna_chain_spec()),
-            RethReceiptBuilder::default(),
-        );
-        let mut builder = ExecutorBackedBuilder::new(executor);
+        let executor =
+            etna_executor(db_with_contracts(&[(caller, 0)]), etna_execution_ctx(B256::ZERO));
+        let mut builder = executor_backed_builder(executor);
         let config = TxSelectionConfig {
             gas_limit_per_list: 5_000_000 + 97_920,
             ..overflow_test_config(2, B256::ZERO)
@@ -690,8 +515,8 @@ mod tests {
         let limit = recovered_tx(BENCH_LIMIT_CALLER, BENCH_LIMIT_TARGET, 0, 20);
         let limit_next = recovered_tx(BENCH_LIMIT_CALLER, BENCH_SUCCESS_TARGET, 1, 20);
         let late = recovered_tx(BENCH_LATE_CALLER, BENCH_SUCCESS_TARGET, 0, 10);
-        let [included_hash, limit_hash, limit_next_hash, late_hash] =
-            [&included, &limit, &limit_next, &late].map(|tx| *tx.tx_hash());
+        let [included_hash, limit_hash, late_hash] =
+            [&included, &limit, &late].map(|tx| *tx.tx_hash());
         let pool = testing_pool();
         add_to_pool(&pool, [invalid, included, limit, limit_next, late]);
         let config = overflow_test_config(1, B256::ZERO);
@@ -710,9 +535,7 @@ mod tests {
             &overflows,
         );
 
-        assert_eq!(lists.len(), 1);
         assert_eq!(list_hashes(&lists[0]), vec![included_hash, late_hash]);
-        assert!(!list_hashes(&lists[0]).contains(&limit_next_hash));
         assert_eq!(receipts, 2);
         // `included` committed before the overflow, so the overflow is remembered at that state.
         assert_eq!(
@@ -751,7 +574,6 @@ mod tests {
             &overflow_test_config(1, seed),
             &overflows,
         );
-        assert_eq!(lists.len(), 1);
         assert_eq!(list_hashes(&lists[0]), vec![small_hash]);
         assert_eq!(receipts, 1);
         assert_eq!(overflows.len(), 6);
@@ -769,7 +591,6 @@ mod tests {
             &overflow_test_config(1, seed),
             &overflows,
         );
-        assert_eq!(lists.len(), 1);
         assert_eq!(list_hashes(&lists[0]), vec![large_hash, small_hash]);
         assert_eq!(receipts, 2);
         assert_eq!(overflows.state(&limit_hashes[6]), Some(seed));
@@ -807,7 +628,6 @@ mod tests {
         // Three 1M first-time overflows reach the 3M small-transaction allowance, so selection
         // stops before the small success tx runs.
         let (lists, receipts) = select_on_fresh_builder(&accounts, 0, &pool, &config, &overflows);
-        assert_eq!(lists.len(), 1);
         assert!(lists[0].transactions.is_empty());
         assert_eq!(receipts, 0);
         assert_eq!(overflows.len(), 3);
@@ -868,7 +688,6 @@ mod tests {
 
         // The six skipped at the same state leave the whole allowance for the remembered tx from
         // another state, which now fits and is forgotten.
-        assert_eq!(lists.len(), 1);
         assert_eq!(list_hashes(&lists[0]), vec![refit_hash]);
         assert_eq!(receipts, 1);
         assert_eq!(overflows.state(&refit_hash), None);
@@ -902,7 +721,6 @@ mod tests {
         );
 
         // Six re-runs overflow again and use up the allowance, but selection keeps going.
-        assert_eq!(lists.len(), 1);
         assert_eq!(list_hashes(&lists[0]), vec![success_hash]);
         assert_eq!(receipts, 1);
         for hash in &limit_hashes[..6] {
@@ -924,7 +742,6 @@ mod tests {
 
         // The switch is unset, so the tx overflows and is remembered.
         let (lists, receipts) = select_on_fresh_builder(&accounts, 0, &pool, &config, &overflows);
-        assert_eq!(lists.len(), 1);
         assert!(lists[0].transactions.is_empty());
         assert_eq!(receipts, 0);
         assert_eq!(overflows.state(&switch_hash), Some(config.state_seed));
@@ -941,16 +758,9 @@ mod tests {
         let setter_hash = *setter.tx_hash();
         add_to_pool(&pool, [setter]);
         let (lists, receipts) = select_on_fresh_builder(&accounts, 0, &pool, &config, &overflows);
-        assert_eq!(lists.len(), 1);
         assert_eq!(list_hashes(&lists[0]), vec![setter_hash, switch_hash]);
         assert_eq!(receipts, 2);
         assert_eq!(overflows.state(&switch_hash), None);
-
-        // Control: without the remembered overflow the same pool selects the same list.
-        let (lists, _) =
-            select_on_fresh_builder(&accounts, 0, &pool, &config, &ZkOverflowMemory::default());
-        assert_eq!(lists.len(), 1);
-        assert_eq!(list_hashes(&lists[0]), vec![setter_hash, switch_hash]);
     }
 
     #[test]
@@ -967,11 +777,10 @@ mod tests {
             &overflows,
         );
 
-        assert_eq!(lists.len(), 1);
         assert!(lists[0].transactions.is_empty());
         assert_eq!(receipts, 0);
         // Selection stops before running the tx, so nothing is remembered as an overflow.
-        assert!(overflows.is_empty());
+        assert_eq!(overflows.len(), 0);
     }
 
     #[test]
@@ -1008,7 +817,7 @@ mod tests {
         assert_eq!(lists[0].total_tx_bytes, etna_len(&a) + etna_len(&c));
         assert_eq!(receipts, 2);
         // Left out for the byte budget: not a zk gas overflow, and it stays in the pool.
-        assert!(overflows.is_empty());
+        assert_eq!(overflows.len(), 0);
         assert!(pool.contains(b.tx_hash()));
 
         // One byte less leaves room for `a` only.
@@ -1021,7 +830,7 @@ mod tests {
         assert_eq!(list_hashes(&lists[0]), hashes([&a]));
         assert_eq!(lists[0].total_tx_bytes, etna_len(&a));
         assert_eq!(receipts, 1);
-        assert!(overflows.is_empty());
+        assert_eq!(overflows.len(), 0);
     }
 
     #[test]

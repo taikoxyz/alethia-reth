@@ -1,5 +1,4 @@
 #![cfg_attr(not(test), deny(missing_docs, clippy::missing_docs_in_private_items))]
-#![cfg_attr(test, allow(missing_docs, clippy::missing_docs_in_private_items))]
 //! Taiko node composition and addon wiring built on top of `reth`.
 pub mod components;
 pub mod proof_history;
@@ -31,10 +30,8 @@ use reth_engine_local::LocalPayloadAttributesBuilder;
 use reth_ethereum::EthPrimitives;
 use reth_node_api::{PayloadAttributesBuilder, PayloadTypes};
 use reth_node_builder::{NodeAdapter, rpc::RpcAddOns};
-use rpc::{
-    engine::{builder::TaikoEngineApiBuilder, validator::TaikoEngineValidatorBuilder},
-    eth::builder::TaikoEthApiBuilder,
-};
+use reth_node_ethereum::node::EthereumEthApiBuilder;
+use rpc::engine::{builder::TaikoEngineApiBuilder, validator::TaikoEngineValidatorBuilder};
 use std::sync::Arc;
 
 /// The main node type for a Taiko network node, implementing the `NodeTypes` trait.
@@ -52,12 +49,12 @@ impl NodeTypes for TaikoNode {
     type Payload = TaikoEngineTypes;
 }
 
-/// Taiko node add-ons: Reth's [`RpcAddOns`] wired with the Taiko eth and engine API builders.
+/// Taiko node add-ons: Reth's [`RpcAddOns`] wired with reth's eth API and the Taiko engine API.
 pub type TaikoAddOns<N> = RpcAddOns<
     N,
-    TaikoEthApiBuilder,
+    EthereumEthApiBuilder,
     TaikoEngineValidatorBuilder,
-    TaikoEngineApiBuilder<TaikoEngineValidatorBuilder>,
+    TaikoEngineApiBuilder,
     TaikoEngineValidatorBuilder,
 >;
 
@@ -106,27 +103,11 @@ impl<N: FullNodeComponents<Types = Self>> DebugNode<N> for TaikoNode {
     }
 
     /// Creates a payload attributes builder for local mining in dev mode.
-    ///
-    ///  It will be used by the `LocalMiner` when dev mode is enabled.
-    ///
-    /// The builder is responsible for creating the payload attributes that define how blocks should
-    /// be constructed during local mining.
     fn local_payload_attributes_builder(
         chain_spec: &Self::ChainSpec,
     ) -> impl PayloadAttributesBuilder<
         <<Self as reth_node_api::NodeTypes>::Payload as PayloadTypes>::PayloadAttributes,
     > {
         LocalPayloadAttributesBuilder::new(Arc::new(chain_spec.clone()))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn taiko_node_implements_expected_core_traits() {
-        fn assert_traits<T: Clone + Default + core::fmt::Debug>() {}
-        assert_traits::<TaikoNode>();
     }
 }

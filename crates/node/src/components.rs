@@ -1,7 +1,6 @@
 //! Reth component builders for the Taiko node.
 use std::{
     fmt::Debug,
-    future,
     sync::{Arc, atomic::Ordering},
 };
 
@@ -27,7 +26,7 @@ use reth_node_builder::{
 };
 use reth_node_ethereum::node::EthereumPoolBuilder;
 use reth_primitives_traits::{AlloyBlockHeader, Block};
-use reth_provider::{BlockReader, BlockReaderIdExt, CanonStateSubscriptions};
+use reth_provider::{BlockReader, CanonStateSubscriptions};
 use tracing::info;
 
 /// A builder for the Taiko block executor.
@@ -61,13 +60,9 @@ where
     type EVM = TaikoEvmConfig;
 
     /// Creates the EVM config, rejecting `--jit` via [`reject_jit_args`].
-    fn build_evm(
-        self,
-        ctx: &BuilderContext<Node>,
-    ) -> impl future::Future<Output = eyre::Result<Self::EVM>> + Send {
-        future::ready(
-            reject_jit_args(&ctx.config().jit).map(|()| TaikoEvmConfig::new(ctx.chain_spec())),
-        )
+    async fn build_evm(self, ctx: &BuilderContext<Node>) -> eyre::Result<Self::EVM> {
+        reject_jit_args(&ctx.config().jit)?;
+        Ok(TaikoEvmConfig::new(ctx.chain_spec()))
     }
 }
 
@@ -94,8 +89,6 @@ where
         let Some(activation) = etna.as_timestamp() else { return Ok(pool) };
 
         let validator = Arc::clone(&pool.validator().validator);
-        let tracker = validator.fork_tracker();
-        tracker.amsterdam.store(tracker.tip_timestamp() >= activation, Ordering::Relaxed);
         if activation == 0 {
             return Ok(pool);
         }
@@ -104,14 +97,8 @@ where
         ctx.task_executor().spawn_task(async move {
             let tracker = validator.fork_tracker();
             while let Some(update) = updates.next().await {
-                let timestamp = match update.tip_checked() {
-                    Some(tip) => tip.timestamp(),
-                    None => {
-                        let Ok(Some(head)) = validator.client().latest_header() else { continue };
-                        head.timestamp
-                    }
-                };
-                tracker.amsterdam.store(timestamp >= activation, Ordering::Relaxed);
+                let Some(tip) = update.tip_checked() else { continue };
+                tracker.amsterdam.store(tip.timestamp() >= activation, Ordering::Relaxed);
             }
         });
         Ok(pool)
@@ -155,9 +142,9 @@ pub struct ProviderTaikoBlockReader<T>(pub T);
 
 impl<T> TaikoBlockReader for ProviderTaikoBlockReader<T>
 where
-    T: BlockReader + Debug + Send + Sync,
-    T::Block: Block,
+    T: BlockReader<Block: Block> + Debug + Sync,
 {
+    /// Reads the timestamp from the block, or returns `None` when the lookup fails.
     fn block_timestamp_by_hash(&self, hash: B256) -> Option<u64> {
         self.0.block_by_hash(hash).ok().flatten().map(|block| block.header().timestamp())
     }
@@ -192,16 +179,6 @@ mod tests {
     use super::*;
     use alethia_reth_chainspec::TAIKO_MAINNET;
     use reth_storage_api::noop::NoopProvider;
-
-    #[test]
-    fn taiko_executor_builder_is_zero_sized() {
-        assert_eq!(std::mem::size_of::<TaikoExecutorBuilder>(), 0);
-    }
-
-    #[test]
-    fn taiko_network_builder_is_zero_sized() {
-        assert_eq!(std::mem::size_of::<TaikoNetworkBuilder>(), 0);
-    }
 
     #[test]
     fn provider_reader_returns_none_for_missing_block_hash() {

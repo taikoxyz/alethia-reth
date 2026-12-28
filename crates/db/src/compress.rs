@@ -1,113 +1,62 @@
 use alloy_primitives::{B256, U256};
 use alloy_rlp::{Buf, BufMut};
-use reth_codecs::{Compact, DecompressError};
+use reth_codecs::DecompressError;
 
 use crate::model::StoredL1Origin;
 
-/// Fixed byte length of a `Compact`-encoded [`StoredL1Origin`] row: `block_id` (32) +
+/// Fixed byte length of a compressed [`StoredL1Origin`] row: `block_id` (32) +
 /// `l2_block_hash` (32) + `l1_block_height` (32) + `l1_block_hash` (32) +
 /// `build_payload_args_id` (8) + `is_forced_inclusion` (1) + `signature` (65).
 const STORED_L1_ORIGIN_COMPACT_LEN: usize = 32 + 32 + 32 + 32 + 8 + 1 + 65;
-
-impl Compact for StoredL1Origin {
-    /// Appends a fixed-width origin row and returns the number of bytes written.
-    fn to_compact<B>(&self, buf: &mut B) -> usize
-    where
-        B: BufMut + AsMut<[u8]>,
-    {
-        let len = buf.remaining_mut();
-
-        buf.put_slice(self.block_id.to_be_bytes::<32>().as_slice());
-        buf.put_slice(self.l2_block_hash.as_slice());
-        buf.put_slice(self.l1_block_height.to_be_bytes::<32>().as_slice());
-        buf.put_slice(self.l1_block_hash.as_slice());
-        buf.put_slice(&self.build_payload_args_id);
-        buf.put_u8(self.is_forced_inclusion as u8);
-        buf.put_slice(&self.signature);
-
-        len - buf.remaining_mut()
-    }
-
-    /// Decodes one origin row and returns all bytes following it.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `len` exceeds the buffer length or cannot hold a complete row.
-    fn from_compact(buf: &[u8], len: usize) -> (Self, &[u8]) {
-        let mut cursor = std::io::Cursor::new(&buf[..len]);
-
-        let mut block_id_bytes = [0u8; 32];
-        cursor.copy_to_slice(&mut block_id_bytes);
-        let block_id = U256::from_be_bytes(block_id_bytes);
-
-        let mut l2_block_hash_bytes = [0u8; 32];
-        cursor.copy_to_slice(&mut l2_block_hash_bytes);
-        let l2_block_hash = B256::from(l2_block_hash_bytes);
-
-        let mut l1_block_height_bytes = [0u8; 32];
-        cursor.copy_to_slice(&mut l1_block_height_bytes);
-        let l1_block_height = U256::from_be_bytes(l1_block_height_bytes);
-
-        let mut l1_block_hash_bytes = [0u8; 32];
-        cursor.copy_to_slice(&mut l1_block_hash_bytes);
-        let l1_block_hash = B256::from(l1_block_hash_bytes);
-
-        let mut build_payload_args_id = [0u8; 8];
-        cursor.copy_to_slice(&mut build_payload_args_id);
-
-        let is_forced_inclusion = cursor.get_u8() != 0;
-
-        let mut signature = [0u8; 65];
-        cursor.copy_to_slice(&mut signature);
-
-        let stored = StoredL1Origin {
-            block_id,
-            l2_block_hash,
-            l1_block_height,
-            l1_block_hash,
-            build_payload_args_id,
-            is_forced_inclusion,
-            signature,
-        };
-
-        let remaining = &buf[cursor.position() as usize..];
-        (stored, remaining)
-    }
-}
 
 impl reth_db_api::table::Compress for StoredL1Origin {
     /// Owned bytes of a single fixed-width MDBX origin record.
     type Compressed = Vec<u8>;
 
-    /// Compresses data to a given buffer.
-    fn compress_to_buf<B: alloy_primitives::bytes::BufMut + AsMut<[u8]>>(&self, buf: &mut B) {
-        let _ = Compact::to_compact(self, buf);
+    /// Appends the fields in declaration order; integers are big-endian.
+    fn compress_to_buf<B: BufMut + AsMut<[u8]>>(&self, buf: &mut B) {
+        buf.put_slice(&self.block_id.to_be_bytes::<32>());
+        buf.put_slice(self.l2_block_hash.as_slice());
+        buf.put_slice(&self.l1_block_height.to_be_bytes::<32>());
+        buf.put_slice(self.l1_block_hash.as_slice());
+        buf.put_slice(&self.build_payload_args_id);
+        buf.put_u8(self.is_forced_inclusion as u8);
+        buf.put_slice(&self.signature);
     }
+}
+
+/// Takes the next `N` bytes off `row`; panics when fewer are left.
+fn take<const N: usize>(row: &mut &[u8]) -> [u8; N] {
+    let mut bytes = [0; N];
+    row.copy_to_slice(&mut bytes);
+    bytes
 }
 
 impl reth_db_api::table::Decompress for StoredL1Origin {
     /// Rejects truncated or oversized database rows before decoding any fields.
-    fn decompress(value: &[u8]) -> Result<Self, DecompressError> {
+    fn decompress(mut value: &[u8]) -> Result<Self, DecompressError> {
         if value.len() != STORED_L1_ORIGIN_COMPACT_LEN {
-            return Err(DecompressError::new(std::io::Error::other(format!(
-                "StoredL1Origin row has invalid length: got {} bytes, expected \
-                 {STORED_L1_ORIGIN_COMPACT_LEN}",
-                value.len()
-            ))));
+            return Err(DecompressError::new(std::io::Error::other("invalid row length")));
         }
-        let (obj, _) = Compact::from_compact(value, value.len());
-        Ok(obj)
+        Ok(Self {
+            block_id: U256::from_be_bytes(take::<32>(&mut value)),
+            l2_block_hash: B256::new(take(&mut value)),
+            l1_block_height: U256::from_be_bytes(take::<32>(&mut value)),
+            l1_block_hash: B256::new(take(&mut value)),
+            build_payload_args_id: take(&mut value),
+            is_forced_inclusion: value.get_u8() != 0,
+            signature: take(&mut value),
+        })
     }
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
-    use alloy_primitives::B256;
-    use reth_db::table::{Compress, Decompress};
+    use reth_db_api::table::{Compress, Decompress};
 
     #[test]
-    fn test_stored_l1_origin_compact() {
+    fn origin_row_keeps_its_layout_and_rejects_other_lengths() {
         let stored = StoredL1Origin {
             block_id: U256::from(42),
             l2_block_hash: B256::repeat_byte(0xac),
@@ -115,77 +64,28 @@ mod test {
             l1_block_hash: B256::repeat_byte(0xbe),
             build_payload_args_id: [1u8; 8],
             is_forced_inclusion: true,
-            signature: [1u8; 65],
-        };
-
-        let mut buf = Vec::new();
-        let len = stored.to_compact(&mut buf);
-        assert_eq!(len, buf.len());
-
-        let (decompressed, remaining) = StoredL1Origin::from_compact(&buf, len);
-        assert!(remaining.is_empty());
-        assert_eq!(stored, decompressed);
-    }
-
-    #[test]
-    fn test_decompress_truncated_row_returns_error() {
-        let stored = StoredL1Origin {
-            block_id: U256::from(42),
-            l2_block_hash: B256::repeat_byte(0xac),
-            l1_block_height: U256::from(112),
-            l1_block_hash: B256::repeat_byte(0xbe),
-            build_payload_args_id: [1u8; 8],
-            is_forced_inclusion: true,
-            signature: [1u8; 65],
+            signature: [2u8; 65],
         };
 
         let mut buf = Vec::new();
         stored.compress_to_buf(&mut buf);
+        // Live databases hold rows in this order.
+        assert_eq!(buf[..32], B256::with_last_byte(42)[..]);
+        assert_eq!(buf[32..64], [0xac; 32]);
+        assert_eq!(buf[64..96], B256::with_last_byte(112)[..]);
+        assert_eq!(buf[96..128], [0xbe; 32]);
+        assert_eq!(buf[128..136], [1; 8]);
+        assert_eq!(buf[136], 1);
+        assert_eq!(buf[137..], [2; 65]);
+        assert_eq!(StoredL1Origin::decompress(&buf).unwrap(), stored);
 
-        // A corrupt/truncated row must surface as a `DecompressError`, not a panic.
         for len in [0, 1, 32, buf.len() - 1] {
             assert!(
                 StoredL1Origin::decompress(&buf[..len]).is_err(),
                 "decompress of {len}-byte row should fail"
             );
         }
-    }
-
-    #[test]
-    fn test_decompress_oversized_row_returns_error() {
-        let stored = StoredL1Origin {
-            block_id: U256::from(42),
-            l2_block_hash: B256::repeat_byte(0xac),
-            l1_block_height: U256::from(112),
-            l1_block_hash: B256::repeat_byte(0xbe),
-            build_payload_args_id: [1u8; 8],
-            is_forced_inclusion: true,
-            signature: [1u8; 65],
-        };
-
-        let mut buf = Vec::new();
-        stored.compress_to_buf(&mut buf);
         buf.push(0xff);
-
         assert!(StoredL1Origin::decompress(&buf).is_err());
-    }
-
-    #[test]
-    fn test_stored_l1_origin_compress_decompress() {
-        let stored = StoredL1Origin {
-            block_id: U256::from(42),
-            l2_block_hash: B256::repeat_byte(0xac),
-            l1_block_height: U256::from(112),
-            l1_block_hash: B256::repeat_byte(0xbe),
-            build_payload_args_id: [1u8; 8],
-            is_forced_inclusion: true,
-            signature: [1u8; 65],
-        };
-
-        let mut buf = Vec::new();
-        stored.compress_to_buf(&mut buf);
-
-        let decompressed = StoredL1Origin::decompress(&buf).unwrap();
-        assert_eq!(stored, decompressed);
     }
 }

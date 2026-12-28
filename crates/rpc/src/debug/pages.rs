@@ -100,7 +100,6 @@ mod tests {
     use jsonrpsee_core::server::{MethodResponse, ResponsePayload};
     use jsonrpsee_types::{Id, error::INTERNAL_ERROR_CODE};
     use reth_node_core::args::RpcServerArgs;
-    use reth_rpc_builder::config::RethRpcServerConfig;
 
     /// Returns the JSON-RPC code a client sees for a failed request.
     fn code(result: Result<String, EthApiError>) -> i32 {
@@ -138,7 +137,8 @@ mod tests {
             let payload = ResponsePayload::success_borrowed(&result);
             MethodResponse::response(Id::Null, payload, limit).as_error_code()
         };
-        let default_limit = RpcServerArgs::default().rpc_max_response_size_bytes() as usize;
+        let default_limit =
+            RpcServerArgs::default().rpc_max_response_size.get() as usize * 1024 * 1024;
         assert_eq!(error_code(default_limit), None);
         assert_eq!(error_code(SIZE), Some(-32008));
     }

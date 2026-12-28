@@ -5,17 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[lib]
-path = "src/lib.rs"
-
 [features]
 default = ["std"]
-serde = ["dep:serde", "alloy-hardforks/serde"]
 std = [
     "reth-chainspec/std",
     "reth-ethereum-forks/std",
     "reth-network-peers/std",
-    "reth-primitives/std",
     "reth-primitives-traits/std",
 ]
 
@@ -31,7 +26,6 @@ auto_impl = { workspace = true }
 reth-chainspec = { workspace = true, default-features = false }
 reth-ethereum-forks = { workspace = true, default-features = false }
 reth-network-peers = { workspace = true, default-features = false }
-reth-primitives = { workspace = true }
 reth-primitives-traits = { workspace = true }
-serde = { workspace = true, optional = true }
 serde_json = { workspace = true }
+thiserror = { workspace = true }

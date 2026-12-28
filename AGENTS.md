@@ -1,9 +1,7 @@
 # Repository Guidelines
 
 ## Project Structure & Module Organization
-- Workspace root uses Cargo with `bin/` for the executable, `crates/` for libraries (`node`, `block`, `chainspec`, `cli`, `consensus`, `db`, `evm`, `network`, `payload`, `primitives`, `rpc`).
-- Tests live beside implementation modules; integration flows run through `cargo nextest`.
-- Docker assets and CI scripts share the root; build artifacts land in `target/`.
+- Workspace root uses Cargo with `bin/` for the executable, `crates/` for libraries (`block`, `chainspec`, `cli`, `consensus`, `db`, `evm`, `node`, `payload`, `primitives`, `rpc`).
 
 ## Build, Test, and Development Commands
 - `cargo check` – fast type-check of the entire workspace.
@@ -14,8 +12,9 @@
 - `cargo run -p alethia-reth-bin --release -- [args]` – launch the node locally.
 
 ## Coding Style & Naming Conventions
-- Rust defaults: 4-space indentation, `snake_case` items, `CamelCase` types/traits, `SCREAMING_SNAKE_CASE` constants.
-- Prefer module-per-file; public APIs go through `crates/node/src/lib.rs`.
+- Prefer module-per-file; public APIs go through the owning crate's `lib.rs`.
+- A new RPC or engine feature usually spans `primitives`, `payload` and `rpc`.
+- Do not rewrite the genesis fixtures in `crates/chainspec/src/genesis/` unless a network spec changes.
 - Run `just fmt` before committing; clippy must be clean (`just clippy`).
 
 ## Documentation Policy (Mandatory)

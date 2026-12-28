@@ -13,49 +13,30 @@ use sidecar::ProofHistorySidecar;
 use storage_init::open_proof_history_storage;
 
 use crate::TaikoNode;
+use alethia_reth_block::config::TaikoEvmConfig;
 use alethia_reth_rpc::{
     debug::{TaikoDebugWitnessApiServer, TaikoDebugWitnessExt},
     eth::proofs::{TaikoEthProofApiServer, TaikoEthProofExt},
     proof_state::ProofHistoryReadiness,
 };
-use reth::{
-    providers::{
-        BlockHashReader, BlockNumReader, BlockReader, CanonStateSubscriptions, DBProvider,
-        DatabaseProviderFactory, HeaderProvider, StageCheckpointReader,
-    },
-    tasks::TaskExecutor,
-};
-use reth_db::{Database, database_metrics::DatabaseMetrics};
+use reth::{providers::DatabaseProviderFactory, tasks::TaskExecutor};
+use reth_db::database_metrics::DatabaseMetrics;
 use reth_ethereum::EthPrimitives;
-use reth_node_api::{FullNodeComponents, NodeAddOns};
+use reth_node_api::FullNodeComponents;
 use reth_node_builder::{
     NodeAdapter, NodeBuilderWithComponents, NodeComponentsBuilder, WithLaunchContext,
     rpc::{RethRpcAddOns, RpcContext},
 };
-use reth_optimism_trie::{OpProofsStorage, OpProofsStorageError, db::MdbxProofsStorage};
+use reth_optimism_trie::{OpProofsStorage, db::MdbxProofsStorage};
 use reth_rpc_builder::RethRpcModule;
 use reth_rpc_eth_api::helpers::FullEthApi;
-use reth_storage_api::{
-    ChainStateBlockReader, ChangeSetReader, StorageChangeSetReader, StorageSettingsCache,
-};
+use reth_storage_api::ChainStateBlockReader;
 use std::{sync::Arc, time::Duration};
 use tokio::time::sleep;
 use tracing::info;
 
 /// Shared storage type used by proof-history indexing and debug RPC overrides.
 pub type ProofHistoryStorage = OpProofsStorage<Arc<MdbxProofsStorage>>;
-
-/// Adapts the storage bound accessors' `NoBlocksFound` error back to the `Option` shape the
-/// reconciliation logic in this module was written against.
-pub(crate) fn opt_block(
-    result: Result<alloy_eips::NumHash, OpProofsStorageError>,
-) -> Result<Option<(u64, alloy_primitives::B256)>, OpProofsStorageError> {
-    match result {
-        Ok(numhash) => Ok(Some((numhash.number, numhash.hash))),
-        Err(OpProofsStorageError::NoBlocksFound) => Ok(None),
-        Err(err) => Err(err),
-    }
-}
 
 /// Storage and reconciliation-readiness handles shared with the proof-history RPC overrides.
 pub type ProofHistoryRpcHandles = (ProofHistoryStorage, ProofHistoryReadiness);
@@ -67,45 +48,23 @@ pub type ProofHistoryInstallResult<T, CB, AO> = eyre::Result<(
     Option<ProofHistoryRpcHandles>,
 )>;
 
-/// Installs the proof-history sidecar and proof database metrics task on a Taiko node builder.
+/// Installs the proof-history sidecar and proof database metrics task on a Taiko node builder, or
+/// nothing without a `config`.
 pub fn install_proof_history<T, CB, AO>(
     node_builder: WithLaunchContext<NodeBuilderWithComponents<T, CB, AO>>,
-    config: ProofHistoryConfig,
+    config: Option<ProofHistoryConfig>,
 ) -> ProofHistoryInstallResult<T, CB, AO>
 where
     T: reth_node_api::FullNodeTypes<Types = TaikoNode>,
     CB: NodeComponentsBuilder<T>,
-    AO: NodeAddOns<NodeAdapter<T, CB::Components>> + RethRpcAddOns<NodeAdapter<T, CB::Components>>,
-    AO::EthApi: FullEthApi<Primitives = EthPrimitives, Evm = alethia_reth_block::config::TaikoEvmConfig>
-        + Send
-        + Sync
-        + 'static,
-    T::Provider: BlockHashReader
-        + BlockNumReader
-        + BlockReader
-        + CanonStateSubscriptions
-        + DatabaseProviderFactory
-        + StageCheckpointReader,
-    <T::Provider as DatabaseProviderFactory>::Provider: BlockHashReader
-        + BlockNumReader
-        + ChainStateBlockReader
-        + ChangeSetReader
-        + DBProvider
-        + HeaderProvider
-        + StageCheckpointReader
-        + StorageChangeSetReader
-        + StorageSettingsCache
-        + Send,
-    <T::DB as Database>::TX: Sync,
+    AO: RethRpcAddOns<NodeAdapter<T, CB::Components>>,
+    <T::Provider as DatabaseProviderFactory>::Provider: ChainStateBlockReader,
 {
-    if !config.enabled {
-        return Ok((node_builder, None));
-    }
+    let Some(config) = config else { return Ok((node_builder, None)) };
 
-    let mdbx = open_proof_history_storage(config.required_storage_path()?)?;
+    let mdbx = open_proof_history_storage(&config.storage_path)?;
     let storage: ProofHistoryStorage = Arc::clone(&mdbx).into();
     let storage_for_sidecar = storage.clone();
-    let storage_for_init = Arc::clone(&mdbx);
     // Starts not-ready: the RPC layer must not serve proof-history state until the sidecar has
     // reconciled the stored bounds against canonical block hashes.
     let readiness = ProofHistoryReadiness::new();
@@ -124,7 +83,6 @@ where
                 node.evm_config,
                 task_executor.clone(),
                 storage_for_sidecar,
-                storage_for_init,
                 config,
                 readiness_for_sidecar,
             );
@@ -151,24 +109,14 @@ pub fn install_proof_history_rpc<Node, EthApi>(
 ) -> eyre::Result<()>
 where
     Node: FullNodeComponents,
-    EthApi: FullEthApi<Primitives = EthPrimitives, Evm = alethia_reth_block::config::TaikoEvmConfig>
-        + Send
-        + Sync
-        + 'static,
-    Node::Provider:
-        HeaderProvider<Header = reth::primitives::Header> + Clone + Send + Sync + 'static,
+    EthApi: FullEthApi<Primitives = EthPrimitives, Evm = TaikoEvmConfig> + Send + Sync + 'static,
 {
     let (storage, readiness) = handles;
     let eth_ext =
         TaikoEthProofExt::new(ctx.registry.eth_api().clone(), storage.clone(), readiness.clone());
     ctx.modules.add_or_replace_if_module_configured(RethRpcModule::Eth, eth_ext.into_rpc())?;
 
-    let debug_ext = TaikoDebugWitnessExt::new(
-        ctx.node().provider().clone(),
-        ctx.registry.eth_api().clone(),
-        storage,
-        readiness,
-    );
+    let debug_ext = TaikoDebugWitnessExt::new(ctx.registry.eth_api().clone(), storage, readiness);
     ctx.modules.add_or_replace_if_module_configured(RethRpcModule::Debug, debug_ext.into_rpc())?;
     Ok(())
 }

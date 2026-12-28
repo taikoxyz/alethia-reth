@@ -2,8 +2,7 @@
 
 Enable `--proofs-history` and the `debug` namespace on a trusted RPC endpoint.
 The two V1 methods use the same proof-history providers and concurrency limit
-as `debug_executionWitnessByBlockHash`. Existing witness methods still accept
-their original arguments and return JSON objects.
+as `debug_executionWitnessByBlockHash`.
 
 Use these methods when the code in a block would make one JSON witness too
 large. The node replays the block once for the manifest. Code requests read

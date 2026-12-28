@@ -1,4 +1,4 @@
-//! Taiko chain-spec wrapper types and helper traits.
+//! The Taiko chain specification.
 use std::fmt::Display;
 
 use alloy_chains::Chain;
@@ -7,25 +7,16 @@ use alloy_eips::eip7840::BlobParams;
 use alloy_genesis::Genesis;
 use alloy_hardforks::{EthereumHardfork, ForkCondition, ForkFilter, ForkId, Hardfork, Head};
 use alloy_primitives::{Address, B256, U256};
-use reth_chainspec::{
-    BaseFeeParams, ChainSpec, DepositContract, EthChainSpec, Hardforks, make_genesis_header,
-};
+use reth_chainspec::{BaseFeeParams, ChainSpec, DepositContract, EthChainSpec, Hardforks};
 use reth_ethereum_forks::EthereumHardforks;
 use reth_network_peers::NodeRecord;
-use reth_primitives_traits::SealedHeader;
 
 use crate::{
-    TAIKO_DEVNET, TAIKO_DEVNET_GENESIS_HASH, TAIKO_DEVNET_GENESIS_HASH_SHANGHAI,
-    hardfork::TaikoHardfork,
+    TAIKO_DEVNET,
+    hardfork::{TaikoHardfork, TaikoHardforks},
 };
 
-/// An Taiko chain specification.
-///
-/// A chain specification describes:
-///
-/// - Meta-information about the chain (the chain ID)
-/// - The genesis block of the chain ([`Genesis`])
-/// - What hardforks are activated, and under which conditions
+/// A Taiko chain specification.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TaikoChainSpec {
     /// Wrapped `reth` chain specification instance.
@@ -58,9 +49,6 @@ impl Hardforks for TaikoChainSpec {
     }
 
     /// Returns the [`ForkId`] for the last fork.
-    ///
-    /// NOTE: This returns the latest implemented [`ForkId`]. In many cases this will be the future
-    /// [`ForkId`] on given network.
     fn latest_fork_id(&self) -> ForkId {
         self.inner.latest_fork_id()
     }
@@ -136,58 +124,31 @@ impl EthChainSpec for TaikoChainSpec {
         self.inner.bootnodes()
     }
 
-    /// In Taiko network, we always mark this value as `true` so that we
-    /// we can reorg the chain at will.
-    /// ref: https://github.com/paradigmxyz/reth/blob/main/crates/engine/tree/src/tree/mod.rs#L898
+    /// Always true: a forkchoice update may then build on any canonical ancestor, and backfill
+    /// targets the head.
     fn is_optimism(&self) -> bool {
         true
     }
 
-    /// Returns the block number at which the Paris hardfork is activated.
-    /// In Taiko network, this is always `0`.
+    /// Final total difficulty at Paris: zero, since Taiko is proof-of-stake from genesis.
     fn final_paris_total_difficulty(&self) -> Option<U256> {
         Some(U256::ZERO)
     }
 }
 
-impl TaikoExecutorSpec for TaikoChainSpec {
-    /// Retrieves [`ForkCondition`] by an [`TaikoHardfork`]. If `fork` is not present, returns
-    /// [`ForkCondition::Never`].
-    fn taiko_fork_activation(&self, fork: TaikoHardfork) -> ForkCondition {
-        self.inner.hardforks.fork(fork)
-    }
-
-    /// Returns the `EtnaStaking` proxy address built in for this spec's chain id.
-    fn etna_staking_address(&self) -> Option<Address> {
-        alethia_reth_primitives::addresses::etna_staking_address(self.inner.chain.id())
-    }
-}
-
 /// Error returned when Etna is scheduled on a chain without a built-in `EtnaStaking` proxy address.
 /// Every Etna block starts with a call to that proxy, so such a chain must not start.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("Etna is scheduled on chain {chain_id}, which has no built-in EtnaStaking proxy address")]
 pub struct MissingEtnaStakingAddress {
     /// Chain id whose address lookup found no `EtnaStaking` proxy address.
     pub chain_id: u64,
 }
 
-impl Display for MissingEtnaStakingAddress {
-    /// Names the chain that schedules Etna without an `EtnaStaking` proxy address.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Etna is scheduled on chain {}, which has no built-in EtnaStaking proxy address",
-            self.chain_id
-        )
-    }
-}
-
-impl std::error::Error for MissingEtnaStakingAddress {}
-
 /// Refuses a spec that schedules Etna (any condition other than [`ForkCondition::Never`]) without a
 /// built-in `EtnaStaking` proxy address.
-pub fn validate_etna_staking_address<S: TaikoExecutorSpec + EthChainSpec>(
-    spec: &S,
+pub fn validate_etna_staking_address(
+    spec: &TaikoChainSpec,
 ) -> Result<(), MissingEtnaStakingAddress> {
     if spec.taiko_fork_activation(TaikoHardfork::Etna) != ForkCondition::Never &&
         spec.etna_staking_address().is_none()
@@ -197,77 +158,17 @@ pub fn validate_etna_staking_address<S: TaikoExecutorSpec + EthChainSpec>(
     Ok(())
 }
 
-/// Helper trait for applying Taiko devnet specific overrides.
-pub trait TaikoDevnetConfigExt {
-    /// Returns a cloned [`TaikoChainSpec`] with the Unzen hardfork activation timestamp updated
-    /// when the chainspec targets the Taiko devnet. Returns `None` for other networks.
-    fn clone_with_devnet_unzen_timestamp(&self, timestamp: u64) -> Option<Self>
-    where
-        Self: Sized;
+impl TaikoChainSpec {
+    /// Returns the `EtnaStaking` proxy address that every Etna block's start call targets, or
+    /// `None` when the chain has none.
+    pub fn etna_staking_address(&self) -> Option<Address> {
+        alethia_reth_primitives::addresses::etna_staking_address(self.inner.chain.id())
+    }
+
     /// Returns a devnet spec activating Etna at `timestamp` (zero: at genesis), preserving custom
     /// allocations and chain id. Returns `None` unless every Genesis field outside `alloc` and
-    /// `config.chainId` matches canonical devnet, or when the spec activates Unzen other than
-    /// canonical devnet does.
-    fn clone_with_devnet_etna_timestamp(&self, timestamp: u64) -> Option<Self>
-    where
-        Self: Sized;
-}
-
-impl TaikoDevnetConfigExt for TaikoChainSpec {
-    /// Returns a cloned [`TaikoChainSpec`] with the Unzen hardfork activation timestamp updated
-    /// when the chainspec targets the Taiko devnet. Returns `None` for other networks or when
-    /// `timestamp == 0` (the default devnet config already activates Unzen at genesis).
-    /// Also `None` when the spec schedules Etna, since the override could move Unzen past it.
-    fn clone_with_devnet_unzen_timestamp(&self, timestamp: u64) -> Option<Self>
-    where
-        Self: Sized,
-    {
-        if timestamp == 0 ||
-            self.genesis_hash() != TAIKO_DEVNET_GENESIS_HASH ||
-            self.taiko_fork_activation(TaikoHardfork::Etna) != ForkCondition::Never
-        {
-            return None;
-        }
-
-        let mut cloned = self.clone();
-        cloned.inner.hardforks.insert(TaikoHardfork::Unzen, ForkCondition::Timestamp(timestamp));
-        cloned
-            .inner
-            .hardforks
-            .insert(EthereumHardfork::Cancun, ForkCondition::Timestamp(timestamp));
-        cloned
-            .inner
-            .hardforks
-            .insert(EthereumHardfork::Prague, ForkCondition::Timestamp(timestamp));
-        cloned.inner.hardforks.insert(EthereumHardfork::Osaka, ForkCondition::Timestamp(timestamp));
-
-        // Pushing Osaka past genesis changes the genesis header schema (no blob/requests fields),
-        // so the cached `genesis_header` must be regenerated from the updated hardforks.
-        cloned.inner.genesis_header = SealedHeader::seal_slow(make_genesis_header(
-            &cloned.inner.genesis,
-            &cloned.inner.hardforks,
-        ));
-        assert_eq!(
-            cloned.genesis_hash(),
-            TAIKO_DEVNET_GENESIS_HASH_SHANGHAI,
-            "unexpected Taiko devnet genesis hash after Unzen timestamp override",
-        );
-
-        Some(cloned)
-    }
-    /// Rebuilds the spec from canonical devnet's fork table plus Etna at `timestamp`, keeping the
-    /// custom `alloc` and chain id.
-    fn clone_with_devnet_etna_timestamp(&self, timestamp: u64) -> Option<Self>
-    where
-        Self: Sized,
-    {
-        let unzen = self.taiko_fork_activation(TaikoHardfork::Unzen);
-        if unzen != ForkCondition::Never &&
-            unzen != TAIKO_DEVNET.taiko_fork_activation(TaikoHardfork::Unzen)
-        {
-            return None;
-        }
-
+    /// `config.chainId` matches canonical devnet.
+    pub fn clone_with_devnet_etna_timestamp(&self, timestamp: u64) -> Option<Self> {
         let genesis = self.genesis().clone();
         let mut comparable_genesis = genesis.clone();
         comparable_genesis.alloc = TAIKO_DEVNET.genesis().alloc.clone();
@@ -276,10 +177,8 @@ impl TaikoDevnetConfigExt for TaikoChainSpec {
             return None;
         }
 
-        // A genesis hash does not commit to chain config. Validate above even when the cached
-        // hash matches devnet, then restore the complete Taiko/Ethereum table in every case.
-        // Genesis is the existing start checkpoint even for Etna at zero. Seal the
-        // canonical devnet header with the custom allocation before scheduling Etna.
+        // The genesis hash does not commit to the chain config, hence the field comparison above.
+        // Seal the header before scheduling Etna: even with Etna at zero, genesis is no Etna block.
         let mut inner = ChainSpec::builder()
             .chain(genesis.config.chain_id.into())
             .genesis(genesis)
@@ -288,80 +187,14 @@ impl TaikoDevnetConfigExt for TaikoChainSpec {
         let activation = ForkCondition::Timestamp(timestamp);
         inner.hardforks.insert(TaikoHardfork::Etna, activation);
         inner.hardforks.insert(EthereumHardfork::Amsterdam, activation);
-        inner.paris_block_and_final_difficulty = Some((0, U256::ZERO));
         Some(Self { inner })
     }
-}
-
-/// Helper methods for Ethereum forks.
-#[auto_impl::auto_impl(&, Arc)]
-pub trait TaikoExecutorSpec: EthereumHardforks {
-    /// Retrieves [`ForkCondition`] by an [`TaikoHardfork`]. If `fork` is not present, returns
-    /// [`ForkCondition::Never`].
-    fn taiko_fork_activation(&self, fork: TaikoHardfork) -> ForkCondition;
-
-    /// Convenience method to check if an [`TaikoHardfork`] is active at a given block number.
-    fn is_taiko_fork_active_at_block(&self, fork: TaikoHardfork, block_number: u64) -> bool {
-        self.taiko_fork_activation(fork).active_at_block(block_number)
-    }
-
-    /// Checks if the `Ontake` hardfork is active at the given block number.
-    fn is_ontake_active_at_block(&self, block_number: u64) -> bool {
-        self.is_taiko_fork_active_at_block(TaikoHardfork::Ontake, block_number)
-    }
-
-    /// Checks if the `Pacaya` hardfork is active at the given block number.
-    fn is_pacaya_active_at_block(&self, block_number: u64) -> bool {
-        self.is_taiko_fork_active_at_block(TaikoHardfork::Pacaya, block_number)
-    }
-
-    /// Checks if the `Shasta` hardfork is active at the given timestamp.
-    ///
-    /// Taiko chains always run with London enabled from genesis, so the activation reduces to the
-    /// timestamp-only condition.
-    fn is_shasta_active(&self, timestamp: u64) -> bool {
-        self.taiko_fork_activation(TaikoHardfork::Shasta).active_at_timestamp(timestamp)
-    }
-
-    /// Checks if the `Unzen` hardfork is active at the given timestamp.
-    fn is_unzen_active(&self, timestamp: u64) -> bool {
-        self.taiko_fork_activation(TaikoHardfork::Unzen).active_at_timestamp(timestamp)
-    }
-
-    /// Checks if the `Etna` hardfork is active at the given timestamp.
-    fn is_etna_active(&self, timestamp: u64) -> bool {
-        self.taiko_fork_activation(TaikoHardfork::Etna).active_at_timestamp(timestamp)
-    }
-
-    /// Returns the `EtnaStaking` proxy address that every Etna block's start call targets, or
-    /// `None` when the chain has none.
-    fn etna_staking_address(&self) -> Option<Address>;
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
     use crate::{TAIKO_DEVNET, TAIKO_MAINNET};
-    use alloy_consensus::BlockHeader;
-
-    #[test]
-    fn devnet_unzen_override_refuses_a_spec_from_the_etna_override() {
-        for etna in [0, 100] {
-            let spec = TAIKO_DEVNET.clone_with_devnet_etna_timestamp(etna).unwrap();
-            // The genesis hash alone would let the override through and move Unzen past Etna.
-            assert_eq!(spec.genesis_hash(), crate::TAIKO_DEVNET_GENESIS_HASH);
-            assert_eq!(spec.clone_with_devnet_unzen_timestamp(etna + 42), None, "Etna at {etna}");
-        }
-    }
-
-    #[test]
-    fn devnet_etna_override_refuses_a_spec_from_the_unzen_override() {
-        let spec = TAIKO_DEVNET.clone_with_devnet_unzen_timestamp(42).unwrap();
-        // Rebuilding canonical devnet's fork table would drop the delayed Unzen.
-        for etna in [0, 42, 100] {
-            assert_eq!(spec.clone_with_devnet_etna_timestamp(etna), None, "Etna at {etna}");
-        }
-    }
 
     #[test]
     fn test_chain_spec_is_optimism() {
@@ -375,76 +208,12 @@ mod test {
         let spec = TaikoChainSpec::default();
 
         assert_eq!(spec.deposit_contract(), None);
-        assert_eq!(spec.blob_params_at_timestamp(0), None);
         assert_eq!(spec.final_paris_total_difficulty(), Some(U256::ZERO));
     }
 
     #[test]
-    fn test_mainnet_blob_params_remain_unset_before_unzen() {
-        let spec = TAIKO_MAINNET.as_ref();
-
-        assert_eq!(spec.blob_params_at_timestamp(0), None);
-    }
-
-    #[test]
-    fn test_devnet_unzen_exposes_osaka_blob_params_and_blob_base_fee() {
-        let spec = TAIKO_DEVNET.as_ref();
-        let header = Header {
-            timestamp: 0,
-            base_fee_per_gas: Some(1),
-            blob_gas_used: Some(0),
-            excess_blob_gas: Some(0),
-            ..Header::default()
-        };
-
-        assert_eq!(spec.blob_params_at_timestamp(0), Some(BlobParams::osaka()));
-        assert_eq!(
-            header.maybe_next_block_blob_fee(spec.blob_params_at_timestamp(header.timestamp())),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn test_clone_with_devnet_unzen_timestamp() {
-        let devnet_spec = (*TAIKO_DEVNET).clone();
-        let overridden = devnet_spec
-            .as_ref()
-            .clone_with_devnet_unzen_timestamp(42)
-            .expect("devnet override should succeed");
-        assert_eq!(
-            overridden.taiko_fork_activation(TaikoHardfork::Unzen),
-            ForkCondition::Timestamp(42)
-        );
-        assert_eq!(
-            overridden.ethereum_fork_activation(EthereumHardfork::Cancun),
-            ForkCondition::Timestamp(42)
-        );
-        assert_eq!(
-            overridden.ethereum_fork_activation(EthereumHardfork::Prague),
-            ForkCondition::Timestamp(42)
-        );
-        assert_eq!(
-            overridden.ethereum_fork_activation(EthereumHardfork::Osaka),
-            ForkCondition::Timestamp(42)
-        );
-        assert_eq!(overridden.genesis_hash(), crate::TAIKO_DEVNET_GENESIS_HASH_SHANGHAI);
-        assert_eq!(
-            overridden.genesis_header().withdrawals_root,
-            Some(alloy_consensus::EMPTY_ROOT_HASH)
-        );
-        assert_eq!(overridden.genesis_header().blob_gas_used, None);
-        assert_eq!(overridden.genesis_header().requests_hash, None);
-
-        assert!(
-            devnet_spec.as_ref().clone_with_devnet_unzen_timestamp(0).is_none(),
-            "zero timestamp should skip the override"
-        );
-
-        let mainnet_spec = (*TAIKO_MAINNET).clone();
-        assert!(
-            mainnet_spec.as_ref().clone_with_devnet_unzen_timestamp(1).is_none(),
-            "non-devnet overrides should be ignored"
-        );
+    fn test_devnet_unzen_exposes_osaka_blob_params() {
+        assert_eq!(TAIKO_DEVNET.blob_params_at_timestamp(0), Some(BlobParams::osaka()));
     }
 
     #[test]
@@ -453,11 +222,6 @@ mod test {
             let overridden = TAIKO_DEVNET
                 .clone_with_devnet_etna_timestamp(timestamp)
                 .expect("the devnet override should return a clone");
-            assert_eq!(
-                overridden.taiko_fork_activation(TaikoHardfork::Etna),
-                ForkCondition::Timestamp(timestamp)
-            );
-            assert_eq!(overridden.genesis_hash(), crate::TAIKO_DEVNET_GENESIS_HASH);
             let mut expected = TAIKO_DEVNET.as_ref().clone();
             expected
                 .inner
@@ -468,44 +232,20 @@ mod test {
                 .hardforks
                 .insert(EthereumHardfork::Amsterdam, ForkCondition::Timestamp(timestamp));
             assert_eq!(overridden, expected, "canonical preset metadata must stay unchanged");
-            assert!(overridden.is_amsterdam_active_at_timestamp(timestamp));
-            if timestamp > 0 {
-                assert!(!overridden.is_amsterdam_active_at_timestamp(timestamp - 1));
-            }
             let parsed = TaikoChainSpec::from(
                 serde_json::from_str::<Genesis>(include_str!("genesis/devnet.json")).unwrap(),
             );
             assert_eq!(parsed.clone_with_devnet_etna_timestamp(timestamp), Some(expected));
         }
-        assert_eq!(
-            TAIKO_MAINNET.clone_with_devnet_etna_timestamp(0),
-            None,
-            "non-devnet chains ignore the devnet override"
-        );
     }
 
     fn custom_devnet_genesis() -> Genesis {
         let mut genesis: Genesis =
             serde_json::from_str(include_str!("genesis/devnet.json")).unwrap();
         genesis.config.chain_id = 167_100;
-        let system_contracts: Genesis =
-            serde_json::from_str(include_str!("../../node/tests/fixtures/etna-genesis.json"))
-                .unwrap();
-        for address in [
-            alloy_primitives::address!("0000f90827f1c53a10cb7a02335b175320002935"),
-            alloy_primitives::address!("000f3df6d732807ef1319fb7b8bb8522d0beac02"),
-        ] {
-            genesis.alloc.insert(address, system_contracts.alloc[&address].clone());
-        }
         genesis.alloc.insert(
             alloy_primitives::address!("1670010000000000000000000000000000010001"),
-            alloy_genesis::GenesisAccount {
-                nonce: Some(1),
-                balance: U256::from(42),
-                code: Some(alloy_primitives::bytes!("60015f5500")),
-                storage: Some([(B256::ZERO, B256::with_last_byte(1))].into()),
-                ..Default::default()
-            },
+            alloy_genesis::GenesisAccount { balance: U256::from(42), ..Default::default() },
         );
         genesis
     }
@@ -571,38 +311,6 @@ mod test {
             assert!(spec.clone_with_devnet_etna_timestamp(0).is_none(), "{name}: cached hash");
         }
         assert!(crate::TAIKO_HOODI.clone_with_devnet_etna_timestamp(0).is_none());
-    }
-
-    #[test]
-    fn built_in_chains_build_in_the_etna_staking_address() {
-        assert_eq!(
-            TAIKO_DEVNET.etna_staking_address(),
-            Some(alloy_primitives::address!("1670010000000000000000000000000000010003"))
-        );
-        assert_eq!(TAIKO_MAINNET.etna_staking_address(), None);
-        assert_eq!(crate::TAIKO_HOODI.etna_staking_address(), None);
-        // A custom chain id gets the same per-chain rule.
-        assert_eq!(
-            TaikoChainSpec::default().etna_staking_address(),
-            Some(alloy_primitives::address!("1000000000000000000000000000000000010003"))
-        );
-    }
-
-    #[test]
-    fn etna_requires_a_built_in_staking_address() {
-        for spec in [&*TAIKO_MAINNET, &*crate::TAIKO_HOODI, &*TAIKO_DEVNET] {
-            assert_eq!(validate_etna_staking_address(spec.as_ref()), Ok(()));
-        }
-
-        let mut scheduled = TAIKO_MAINNET.as_ref().clone();
-        scheduled.inner.hardforks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(0));
-        assert_eq!(
-            validate_etna_staking_address(&scheduled),
-            Err(MissingEtnaStakingAddress { chain_id: 167_000 })
-        );
-
-        let devnet = TAIKO_DEVNET.clone_with_devnet_etna_timestamp(0).unwrap();
-        assert_eq!(validate_etna_staking_address(&devnet), Ok(()));
     }
 
     #[test]

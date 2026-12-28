@@ -1,14 +1,12 @@
 //! Proof-history backed override for `eth_getProof`.
 
-use crate::proof_state::{
-    ProofHistoryReadiness, ProofHistoryStateProviderFactory, flatten_blocking_task,
-};
+use crate::proof_state::{ProofHistoryReadiness, ProofHistoryStateProviderFactory};
 use alloy_eips::BlockId;
 use alloy_primitives::Address;
 use alloy_rpc_types_eth::EIP1186AccountProofResponse;
 use alloy_serde::JsonStorageKey;
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
-use reth_optimism_trie::{OpProofsStorage, OpProofsStore};
+use reth_optimism_trie::{MdbxProofsStorage, OpProofsStorage};
 use reth_rpc_eth_api::helpers::FullEthApi;
 use reth_rpc_eth_types::EthApiError;
 use reth_rpc_server_types::constants::DEFAULT_MAX_PROOF_SLOTS;
@@ -23,10 +21,8 @@ const MAX_CONCURRENT_PROOF_REQUESTS: usize = 32;
 
 /// Rejects a proof request for more storage keys than [`DEFAULT_MAX_PROOF_SLOTS`].
 ///
-/// Copies the key-count check that opens reth's `EthState::get_proof` (paradigmxyz/reth#27716),
-/// which this override replaces on proof-history nodes; upstream writes it inline, so there is no
-/// function to call. The limit, the `InvalidParams` variant and the message match upstream's, and
-/// the test below pins the message. Re-check upstream's early rejections on every reth bump.
+/// Copies the key-count check inlined in reth's `EthState::get_proof` (paradigmxyz/reth#27716),
+/// which this override replaces. Re-check upstream's early rejections on every reth bump.
 fn ensure_proof_key_count(key_count: usize) -> Result<(), EthApiError> {
     if key_count > DEFAULT_MAX_PROOF_SLOTS {
         return Err(EthApiError::InvalidParams(format!(
@@ -51,22 +47,21 @@ pub trait TaikoEthProofApi {
 
 /// `eth_` namespace override that uses proof-history state for account proofs.
 #[derive(Debug, Clone)]
-pub struct TaikoEthProofExt<Eth, Storage> {
+pub struct TaikoEthProofExt<Eth> {
     /// Factory for sidecar-backed state providers.
-    state_provider_factory: ProofHistoryStateProviderFactory<Eth, Storage>,
+    state_provider_factory: ProofHistoryStateProviderFactory<Eth, Arc<MdbxProofsStorage>>,
     /// Semaphore limiting concurrent proof computations.
     semaphore: Arc<Semaphore>,
 }
 
-impl<Eth, Storage> TaikoEthProofExt<Eth, Storage>
+impl<Eth> TaikoEthProofExt<Eth>
 where
     Eth: FullEthApi + Send + Sync + 'static,
-    Storage: OpProofsStore + Clone + 'static,
 {
     /// Creates a new proof-history backed `eth_getProof` override.
     pub fn new(
         eth_api: Eth,
-        storage: OpProofsStorage<Storage>,
+        storage: OpProofsStorage<Arc<MdbxProofsStorage>>,
         readiness: ProofHistoryReadiness,
     ) -> Self {
         Self {
@@ -78,13 +73,10 @@ where
     }
 }
 
-impl<Eth, Storage> TaikoEthProofApiServer for TaikoEthProofExt<Eth, Storage>
+impl<Eth> TaikoEthProofApiServer for TaikoEthProofExt<Eth>
 where
     Eth: FullEthApi + Send + Sync + 'static,
-    Storage: OpProofsStore + Clone + 'static,
 {
-    /// Handles `eth_getProof` with proof-history backed state.
-    ///
     /// Rejects requests over reth's storage-key cap before taking a permit, as upstream does.
     async fn get_proof(
         &self,
@@ -94,32 +86,14 @@ where
     ) -> RpcResult<EIP1186AccountProofResponse> {
         ensure_proof_key_count(keys.len())?;
 
-        // Acquire an owned permit and move it into the blocking closure: a permit held only by
-        // this (cancellable) future would be released on client disconnect while the
-        // non-abortable blocking work keeps running, letting cancelled requests bypass the cap.
-        let permit = self
-            .semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("proof request semaphore is never closed");
         let storage_keys = keys.iter().map(JsonStorageKey::as_b256).collect::<Vec<_>>();
-        let factory = self.state_provider_factory.clone();
-        let (block_number, canonical_state) = factory
-            .resolve_block_state(block_id.unwrap_or_default())
+        let proof = self
+            .state_provider_factory
+            .with_block_state(&self.semaphore, block_id.unwrap_or_default(), move |state| {
+                state.proof(address, &storage_keys).map_err(EthApiError::from)
+            })
             .await
-            .map_err(EthApiError::from)?;
-
-        // The trie walk is synchronous MDBX I/O; keep it off the async RPC workers.
-        let proof_task = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let state_provider = factory
-                .state_provider_at(canonical_state, block_number)
-                .map_err(EthApiError::from)?;
-            state_provider.proof(address, &storage_keys).map_err(EthApiError::from)
-        })
-        .await;
-        let proof = flatten_blocking_task(proof_task)?;
+            .map_err(Into::into)?;
 
         Ok(proof.into_eip1186_response(keys))
     }

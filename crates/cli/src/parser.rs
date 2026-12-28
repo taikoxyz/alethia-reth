@@ -3,23 +3,6 @@ use std::sync::Arc;
 use alethia_reth_chainspec::{TAIKO_DEVNET, TAIKO_HOODI, TAIKO_MAINNET, spec::TaikoChainSpec};
 use reth_cli::chainspec::{ChainSpecParser, parse_genesis};
 
-/// Chains supported by alethia-reth. First value should be used as the default.
-pub const SUPPORTED_CHAINS: &[&str] = &["mainnet", "taiko-hoodi", "devnet"];
-
-/// Clap value parser for [`ChainSpec`]s.
-///
-/// The value parser matches either a known chain, the path
-/// to a json file, or a json formatted string in-memory. The json needs to be a Genesis struct.
-pub fn chain_value_parser(s: &str) -> eyre::Result<Arc<TaikoChainSpec>, eyre::Error> {
-    Ok(match s {
-        "mainnet" => TAIKO_MAINNET.clone(),
-        // Accept dashed and space-separated names;
-        "taiko-hoodi" | "taiko hoodi" => TAIKO_HOODI.clone(),
-        "devnet" => TAIKO_DEVNET.clone(),
-        _ => Arc::new(parse_genesis(s)?.into()),
-    })
-}
-
 /// Taiko chain specification parser.
 #[derive(Debug, Clone, Default)]
 pub struct TaikoChainSpecParser;
@@ -28,21 +11,18 @@ impl ChainSpecParser for TaikoChainSpecParser {
     /// The chain specification type.
     type ChainSpec = TaikoChainSpec;
 
-    /// List of supported chains.
-    const SUPPORTED_CHAINS: &'static [&'static str] = SUPPORTED_CHAINS;
+    /// List of supported chains; the first is the default.
+    const SUPPORTED_CHAINS: &'static [&'static str] = &["mainnet", "taiko-hoodi", "devnet"];
 
-    /// Parses the given string into a chain spec.
-    ///
-    /// # Arguments
-    ///
-    /// * `s` - A string slice that holds the chain spec to be parsed.
-    ///
-    /// # Errors
-    ///
-    /// This function will return an error if the input string cannot be parsed into a valid
-    /// chain spec.
+    /// Resolves a known chain name, the path to a genesis JSON file, or inline genesis JSON, and
+    /// fails on anything else.
     fn parse(s: &str) -> eyre::Result<Arc<TaikoChainSpec>> {
-        chain_value_parser(s)
+        Ok(match s {
+            "mainnet" => TAIKO_MAINNET.clone(),
+            "taiko-hoodi" | "taiko hoodi" => TAIKO_HOODI.clone(),
+            "devnet" => TAIKO_DEVNET.clone(),
+            _ => Arc::new(parse_genesis(s)?.into()),
+        })
     }
 }
 
@@ -64,16 +44,6 @@ mod test {
             TaikoChainSpecParser::parse("mainnet").expect("Failed to parse mainnet chain spec");
         assert_eq!(mainnet.inner.chain, 167000);
 
-        assert!(chain_value_parser("supported_network").is_err());
-    }
-
-    #[test]
-    fn test_masaya_network_names_are_not_supported() {
-        for name in ["masaya", "taiko-masaya", "taiko masaya"] {
-            assert!(
-                TaikoChainSpecParser::parse(name).is_err(),
-                "Masaya alias {name:?} must not resolve to a built-in chain spec"
-            );
-        }
+        assert!(TaikoChainSpecParser::parse("supported_network").is_err());
     }
 }

@@ -8,9 +8,7 @@
 //! and for the first Etna block on each branch. Etna's first staking call can delete an
 //! empty account with genesis storage under EIP-161, even when Etna starts at genesis.
 //!
-//! The builder can share the sparse trie only when its parent is already on Unzen and the
-//! block is outside that Etna transition. Recheck storage deletion in both the synchronous
-//! and sparse paths when upgrading reth.
+//! Recheck storage deletion in the synchronous and sparse paths when upgrading reth.
 
 use std::sync::Arc;
 
@@ -30,15 +28,9 @@ use reth_provider::{
     HashedPostStateProvider, ProviderResult, StateRootProvider,
 };
 use reth_storage_overlay::{OverlayManager, OverlayStateProviderFactory};
-use reth_trie_common::bundle_state::BundleState;
 
 /// Engine-tree state-root strategy that keeps pre-Unzen destroyed-account storage deletions in the
 /// computed root and the persisted hashed state.
-///
-/// It holds reth's [`DefaultStateRootStrategy`] and forwards every block to it, except pre-Unzen
-/// blocks and blocks the tree config sends to reth's synchronous job: those get
-/// `SynchronousStateRootJob`. Payload builds before Unzen get no shared sparse trie, so they root
-/// through the provider.
 #[derive(Debug)]
 pub struct TaikoStateRootStrategy<P, N: NodePrimitives> {
     /// reth's strategy, used for every block the synchronous override does not cover.
@@ -47,7 +39,7 @@ pub struct TaikoStateRootStrategy<P, N: NodePrimitives> {
     skip_state_root: bool,
     /// Whether the tree config routes blocks to the synchronous state-root job.
     synchronous: bool,
-    /// Chain spec, used to keep the payload builder off the shared sparse trie before Unzen.
+    /// Chain spec, used to find pre-Unzen blocks and the first Etna block.
     chain_spec: Arc<TaikoChainSpec>,
     /// Database provider factory the synchronous job reads the parent state from.
     provider: P,
@@ -117,9 +109,8 @@ where
     Evm: ConfigureEvm<Primitives = N>,
     DefaultStateRootStrategy: StateRootStrategy<N, P, Evm>,
 {
-    /// Prepares `SynchronousStateRootJob` for pre-Unzen blocks, the first Etna block and where
-    /// reth would prepare its synchronous job, and defers to [`DefaultStateRootStrategy`]
-    /// otherwise.
+    /// Prepares `SynchronousStateRootJob` for the blocks `roots_through_provider` selects, and
+    /// defers to [`DefaultStateRootStrategy`] otherwise.
     ///
     /// This mirrors the mode selection in `DefaultStateRootStrategy::prepare` at the pinned reth
     /// rev: skipped, then synchronous when the state-root task is off, then the sparse-trie task.
@@ -142,10 +133,8 @@ where
         Ok(PreparedStateRootJob::new(Box::new(job), None))
     }
 
-    /// Defers to [`DefaultStateRootStrategy`] once Unzen is active at the parent's timestamp.
-    /// Before that it returns `None`, so the builder roots the block through the provider instead
-    /// of accepting a sparse-trie root that keeps a destroyed account's old storage. The first Etna
-    /// block gets `None` as well.
+    /// Returns `None` unless `payload_builder_may_share_sparse_trie` holds, so the builder roots
+    /// the block through the provider.
     fn prepare_payload_builder(
         &self,
         ctx: PayloadStateRootJobContext<'_, N, P>,
@@ -158,9 +147,6 @@ where
 }
 
 /// Synchronous state-root job that hashes the post state through the parent state provider.
-///
-/// It replaces reth's synchronous job, which roots the raw bundle conversion. The only difference
-/// is that it hashes through the provider; see [`state_root_with_parent_storage`].
 #[derive(Debug)]
 struct SynchronousStateRootJob<N: NodePrimitives, P> {
     /// Opens the state at the block's parent, including in-memory ancestors.
@@ -187,27 +173,11 @@ where
         _hashed_state: &LazyHashedPostState,
     ) -> ProviderResult<StateRootJobOutcome> {
         let provider = self.state_provider_factory.database_provider_ro()?;
-        state_root_with_parent_storage(&provider, &output.state)
+        let hashed_state = provider.hashed_post_state(&output.state)?;
+        let (state_root, trie_updates) = provider.state_root_with_updates(hashed_state.clone())?;
+        Ok(StateRootJobOutcome::new(state_root, Arc::new(trie_updates))
+            .with_hashed_state(Some(Arc::new(hashed_state))))
     }
-}
-
-/// Computes the state root of `bundle_state` on top of `provider`, the block's parent state.
-///
-/// Hashes the bundle with [`HashedPostStateProvider::hashed_post_state`], which zeroes every
-/// parent slot of a destroyed pre-existing account. That is what reth's own serial fallback does.
-/// The hashed state is returned in the outcome, so engine validation drops its raw conversion and
-/// the in-memory overlay and persisted hashed state both carry the deletions.
-fn state_root_with_parent_storage<P>(
-    provider: &P,
-    bundle_state: &BundleState,
-) -> ProviderResult<StateRootJobOutcome>
-where
-    P: StateRootProvider + HashedPostStateProvider + ?Sized,
-{
-    let hashed_state = provider.hashed_post_state(bundle_state)?;
-    let (state_root, trie_updates) = provider.state_root_with_updates(hashed_state.clone())?;
-    Ok(StateRootJobOutcome::new(state_root, Arc::new(trie_updates))
-        .with_hashed_state(Some(Arc::new(hashed_state))))
 }
 
 #[cfg(test)]
@@ -227,7 +197,9 @@ mod tests {
     };
     use reth_trie_common::{
         HashedPostState, HashedStorage, KeccakKeyHasher, SortedTrieData,
-        bundle_state::{AccountStatus, BundleAccount, StorageSlot, StorageWithOriginalValues},
+        bundle_state::{
+            AccountStatus, BundleAccount, BundleState, StorageSlot, StorageWithOriginalValues,
+        },
         updates::TrieUpdates,
     };
 
@@ -256,7 +228,6 @@ mod tests {
         keccak256(B256::from(U256::from(slot)))
     }
 
-    /// Empty block `number` on top of `parent_hash`.
     fn block(number: u64, parent_hash: B256) -> RecoveredBlock<Block> {
         let header = Header { number, parent_hash, ..Default::default() };
         RecoveredBlock::new_sealed(
@@ -340,7 +311,6 @@ mod tests {
         }
     }
 
-    /// Hashed state the outcome hands engine validation in place of the raw conversion.
     fn outcome_hashed_state(outcome: &StateRootJobOutcome) -> HashedPostState {
         outcome
             .hashed_state
@@ -349,7 +319,6 @@ mod tests {
             .clone()
     }
 
-    /// Bundle whose only account is [`CONTRACT`].
     fn contract_bundle(account: BundleAccount) -> BundleState {
         let mut bundle = BundleState::default();
         bundle.state.insert(CONTRACT, account);
@@ -441,8 +410,7 @@ mod tests {
         // Block 2 destroys the contract and block 3 puts one back at its address. Block 2 enters
         // the overlay with the outcome's hashed state, which the engine keeps in memory and later
         // persists: its zeroes for the persisted slot 1 and the in-memory slot 2 are what keep the
-        // old slots out of block 3's root. reth's raw conversion carries none, and its sparse task
-        // only reaches them through its serial fallback.
+        // old slots out of block 3's root.
         let mut chain = Chain::parent_state();
         let outcome = chain.finish(destroyed);
         assert_eq!(outcome.state_root, expected_root(None));
@@ -454,17 +422,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn overrides_only_the_synchronous_job() {
-        let synchronous = |config: &TreeConfig| strategy(config, TAIKO_DEVNET.clone()).synchronous;
-        let task = TreeConfig::default().with_has_enough_parallelism(true);
-        assert!(!synchronous(&task));
-        assert!(synchronous(&task.clone().with_state_root_fallback(true)));
-        assert!(synchronous(&task.clone().with_has_enough_parallelism(false)));
-        assert!(!synchronous(&task.with_has_enough_parallelism(false).with_skip_state_root(true)));
-    }
-
-    /// Strategy over a test provider for `config` and `chain_spec`.
     fn strategy(
         config: &TreeConfig,
         chain_spec: Arc<TaikoChainSpec>,
@@ -477,7 +434,6 @@ mod tests {
         )
     }
 
-    /// Devnet chain spec with Unzen activating at timestamp 10.
     fn unzen_at_10() -> Arc<TaikoChainSpec> {
         let mut chain_spec = TAIKO_DEVNET.as_ref().clone();
         chain_spec.inner.hardforks.insert(TaikoHardfork::Unzen, ForkCondition::Timestamp(10));
@@ -493,6 +449,8 @@ mod tests {
         assert!(!sparse.roots_through_provider(10, &parent));
         let fallback = strategy(&task.clone().with_state_root_fallback(true), unzen_at_10());
         assert!(fallback.roots_through_provider(10, &parent));
+        let few_threads = strategy(&task.clone().with_has_enough_parallelism(false), unzen_at_10());
+        assert!(few_threads.roots_through_provider(10, &parent));
         let skipped = strategy(&task.with_skip_state_root(true), unzen_at_10());
         assert!(!skipped.roots_through_provider(9, &parent));
     }

@@ -571,7 +571,9 @@ where
         let provider = self.provider.clone();
         let stored_head_is_canonical = move || -> eyre::Result<bool> {
             let latest = storage.provider_ro()?.get_latest_block()?;
-            Ok(provider.block_hash(latest.number)? == Some(latest.hash))
+            // The provider also finds replaced blocks on disk above the chain's head.
+            Ok(latest.number <= provider.best_block_number()? &&
+                provider.block_hash(latest.number)? == Some(latest.hash))
         };
 
         self.task_executor

@@ -1107,7 +1107,7 @@ fn proof_history_follows_a_staged_sync_reorg() -> eyre::Result<()> {
             let (node, storage) = launch_test_node_with_proofs(spec.clone(), tree, 0).await?;
             let head = extend_chain(&node, &spec, 10, 3).await?[2].block.hash();
             let latest = || storage.provider_ro()?.get_latest_block();
-            while latest()?.hash != head ||
+            while latest().ok().is_none_or(|block| block.hash != head) ||
                 node.provider.database_provider_ro()?.best_block_number()? != blocks_on_disk
             {
                 tokio::time::sleep(Duration::from_millis(20)).await;

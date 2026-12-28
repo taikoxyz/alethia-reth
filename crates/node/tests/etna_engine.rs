@@ -1075,3 +1075,47 @@ fn proof_history_follows_a_reorg_of_queued_blocks() -> eyre::Result<()> {
         Ok(())
     })
 }
+
+/// Staged sync replaces canonical blocks without a canonical notification.
+#[test]
+fn proof_history_follows_a_staged_sync_reorg() -> eyre::Result<()> {
+    use reth::network::{NetworkInfo, Peers};
+    use reth_node_api::TreeConfig;
+    use reth_optimism_trie::{OpProofsProviderRO, OpProofsStore};
+    use std::time::Duration;
+    run_live_test(async {
+        let spec = fixture_chain_spec();
+        let (node, storage) =
+            launch_test_node_with_proofs(spec.clone(), TreeConfig::default(), 0).await?;
+        let peer = launch_test_node(spec.clone()).await?;
+        let mut heads = Vec::new();
+        // A gap of more than 32 blocks makes the node use staged sync.
+        for (builder, timestamp, blocks) in [(&node, 10, 3), (&peer, 11, 40)] {
+            let client = builder.auth_server_handle().http_client();
+            let mut parent = spec.genesis_header().clone();
+            for height in 0..blocks {
+                let grandparent = if height < 2 { 0 } else { timestamp + height - 2 };
+                let attrs = fixture_attributes(timestamp + height);
+                let built = build_on(&client, spec.clone(), &parent, grandparent, attrs).await?;
+                canonicalize(&client, spec.genesis_hash(), &built).await?;
+                parent = built.block.header().clone();
+            }
+            heads.push(parent.hash_slow());
+        }
+        let latest = || storage.provider_ro()?.get_latest_block();
+        while latest()?.hash != heads[0] {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        node.network.add_peer(*peer.network.peer_id(), peer.network.local_addr());
+        let client = node.auth_server_handle().http_client();
+        for _ in 0..60 {
+            // Without a finalized block, staged sync targets the head.
+            fcu(&client, B256::ZERO, heads[1]).await?;
+            if latest()?.hash == heads[1] {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        eyre::bail!("stored {:?}, want {}", latest(), heads[1])
+    })
+}

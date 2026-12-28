@@ -377,11 +377,15 @@ where
         // Notifications were missed, so the stored bounds are unvalidated until reconciliation
         // succeeds; stop serving proof-history state in the meantime.
         self.readiness.set_not_ready();
-        if !self.reconcile_or_wait().await? {
+        let earliest = self.storage.provider_ro()?.get_earliest_block()?;
+        let action = self.startup_action()?;
+        if matches!(action, ProofHistoryStartupAction::WaitForCanonicalLatest { .. }) {
+            // Unlike at startup, the chain in memory is complete, so the stored head was replaced.
+            self.unwind_to_earliest(earliest).await?;
+        } else if !self.reconcile_or_wait().await? {
             return Err(eyre!(
-                "proof-history reconciliation cannot proceed while sync workers are running \
-                 (canonical state moved backwards without a notification); restart the node to \
-                 recover"
+                "canonical chain moved below the proof-history earliest block {} without a notification; restart the node to recover",
+                earliest.number
             ));
         }
         self.readiness.set_ready();
@@ -770,7 +774,8 @@ where
                     // Nothing stored is replaced, so the new branch is a plain commit.
                     self.handle_chain_committed(new, latest, collector, sync_wake).await?
                 } else {
-                    self.handle_chain_reorged(old, new, earliest, latest.number, collector)?
+                    self.handle_chain_reorged(old, new, earliest, latest, collector, sync_wake)
+                        .await?
                 }
             }
         }
@@ -842,16 +847,27 @@ where
     }
 
     /// Handles a canonical chain reorg notification. An empty `new` chain is a plain revert.
-    fn handle_chain_reorged(
+    async fn handle_chain_reorged(
         &self,
         old: &Chain<Primitives>,
         new: &Chain<Primitives>,
         earliest_stored: BlockNumHash,
-        latest_stored: u64,
+        latest: BlockNumHash,
         collector: &LiveTrieCollector<'_, Node::Evm, Node::Provider, Storage>,
+        sync_wake: &Notify,
     ) -> eyre::Result<()> {
-        if old.first().number() > latest_stored {
+        if old.first().number() > latest.number {
             return Ok(());
+        }
+
+        // The storage cannot check the fork block, because it keeps no hash for it. The fork block
+        // is the stored one if the stored head is on the old branch, or on the new one, which the
+        // backfill can store first.
+        let has_stored_head = |chain: &Chain<Primitives>| {
+            chain.blocks().get(&latest.number).is_some_and(|block| block.hash() == latest.hash)
+        };
+        if !has_stored_head(old) && !has_stored_head(new) {
+            return self.recover_missed_notifications(sync_wake).await;
         }
 
         ensure_canonical_update_above_earliest(

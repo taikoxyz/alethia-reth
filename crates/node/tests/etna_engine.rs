@@ -1,6 +1,6 @@
 mod support;
 use alethia_reth_primitives::payload::attributes::TaikoPayloadAttributes;
-use alloy_primitives::{B256, b256};
+use alloy_primitives::{Address, B256, Bytes, b256, keccak256};
 use reth_chainspec::EthChainSpec;
 use support::*;
 
@@ -1074,4 +1074,97 @@ fn proof_history_follows_a_reorg_of_queued_blocks() -> eyre::Result<()> {
         }
         Ok(())
     })
+}
+
+/// Staged sync replaces canonical blocks without a canonical notification. The replaced blocks can
+/// be in memory or on disk, and a reorg of the new branch can follow at once.
+#[test]
+fn proof_history_follows_a_staged_sync_reorg() -> eyre::Result<()> {
+    use reth::network::{NetworkInfo, Peers};
+    use reth_node_api::TreeConfig;
+    use reth_optimism_trie::{OpProofsProviderRO, OpProofsStore};
+    use reth_storage_api::{BlockNumReader, DatabaseProviderFactory};
+    use std::time::Duration;
+    run_live_test(async {
+        let spec = fixture_chain_spec();
+        let genesis = spec.genesis_hash();
+        let peer = launch_test_node(spec.clone()).await?;
+        // A gap of more than 32 blocks makes the node use staged sync.
+        let branch = extend_chain(&peer, &spec, 11, 40).await?;
+        let (first, peer_head) = (branch[0].block.header(), branch[39].block.hash());
+        let client = peer.auth_server_handle().http_client();
+        let fork = build_on(&client, spec.clone(), first, 0, fixture_attributes(100)).await?;
+        fcu(&client, genesis, peer_head).await?;
+        let persist_all = TreeConfig::default()
+            .with_num_state_masking_blocks(0)
+            .with_memory_block_buffer_target(0)
+            .with_persistence_threshold(0);
+        for (tree, blocks_on_disk, reorg) in [
+            (TreeConfig::default(), 0, None),
+            (persist_all, 3, None),
+            (TreeConfig::default(), 0, Some(&fork)),
+        ] {
+            let (node, storage) = launch_test_node_with_proofs(spec.clone(), tree, 0).await?;
+            let head = extend_chain(&node, &spec, 10, 3).await?[2].block.hash();
+            let latest = || storage.provider_ro()?.get_latest_block();
+            while latest().ok().is_none_or(|block| block.hash != head) ||
+                node.provider.database_provider_ro()?.best_block_number()? != blocks_on_disk
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            node.network.add_peer(*peer.network.peer_id(), peer.network.local_addr());
+            let client = node.auth_server_handle().http_client();
+            // The backfill stops at the head on disk, which can be the block below the fork.
+            let want = match reorg {
+                Some(fork) => vec![first.hash_slow(), fork.block.hash()],
+                None => vec![peer_head],
+            };
+            let follow_peer = async {
+                while node.provider.best_block_number()? != 40 {
+                    // Without a finalized block, staged sync targets the head.
+                    fcu(&client, B256::ZERO, peer_head).await?;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                if let Some(fork) = reorg {
+                    canonicalize(&client, genesis, fork).await?;
+                }
+                while !want.contains(&latest()?.hash) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                eyre::Ok(())
+            };
+            tokio::time::timeout(Duration::from_secs(20), follow_peer).await.map_err(|_| {
+                eyre::eyre!("{blocks_on_disk} blocks on disk: stored {:?}, want {want:?}", latest())
+            })??;
+            let proof: serde_json::Value = node
+                .rpc_server_handle()
+                .http_client()
+                .unwrap()
+                .request("eth_getProof", (Address::ZERO, [B256::ZERO; 0], "0x1"))
+                .await?;
+            let root: Bytes = serde_json::from_value(proof["accountProof"][0].clone())?;
+            assert_eq!(keccak256(root), first.state_root, "{blocks_on_disk} blocks on disk");
+        }
+        Ok(())
+    })
+}
+
+/// Builds `blocks` empty blocks on genesis, one second apart, and returns them.
+async fn extend_chain(
+    node: &TestNode,
+    spec: &std::sync::Arc<alethia_reth_chainspec::spec::TaikoChainSpec>,
+    timestamp: u64,
+    blocks: u64,
+) -> eyre::Result<Vec<Built>> {
+    let client = node.auth_server_handle().http_client();
+    let mut branch = Vec::<Built>::new();
+    for height in 0..blocks {
+        let parent = branch.last().map_or(spec.genesis_header(), |built| built.block.header());
+        let grandparent = if height < 2 { 0 } else { timestamp + height - 2 };
+        let attrs = fixture_attributes(timestamp + height);
+        let built = build_on(&client, spec.clone(), parent, grandparent, attrs).await?;
+        canonicalize(&client, spec.genesis_hash(), &built).await?;
+        branch.push(built);
+    }
+    Ok(branch)
 }

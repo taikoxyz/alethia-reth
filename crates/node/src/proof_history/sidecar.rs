@@ -64,8 +64,8 @@ fn log_prune_join_result(result: Result<(), task::JoinError>) {
 /// Number of blocks the proof-history sync task executes in one batch.
 const PROOF_HISTORY_SYNC_BATCH_SIZE: u64 = 50;
 
-/// Delay between startup retries, retries after a sync-loop error, and polls of the executed head
-/// while caught up.
+/// Delay between startup retries, checks for a replaced stored head, retries after a sync-loop
+/// error, and polls of the executed head while caught up.
 const PROOF_HISTORY_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Number of proof-history blocks pruned in one pruning transaction.
@@ -182,12 +182,6 @@ where
     write_lock: Arc<Mutex<()>>,
 }
 
-/// Returns whether a committed chain starting at `first_block` leaves no gap above the stored
-/// proof-history head, so its blocks can be consumed directly from the notification.
-const fn committed_chain_is_contiguous(first_block: u64, latest_stored: u64) -> bool {
-    first_block <= latest_stored.saturating_add(1)
-}
-
 /// Ensures a canonical reorg or revert does not replace the retained proof-history anchor.
 fn ensure_canonical_update_above_earliest(
     update_kind: &'static str,
@@ -245,8 +239,8 @@ where
             LiveTrieCollector::new(self.evm_config.clone(), self.provider.clone(), &self.storage);
         let mut notifications = self.provider.subscribe_to_canonical_state();
         let mut sync_wake = self.try_start().await?;
-        let mut retry_interval = time::interval(PROOF_HISTORY_POLL_INTERVAL);
-        retry_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut poll_interval = time::interval(PROOF_HISTORY_POLL_INTERVAL);
+        poll_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         loop {
             tokio::select! {
@@ -258,7 +252,7 @@ where
                             warn!(
                                 target: "reth::taiko::proof_history",
                                 skipped,
-                                "proof-history sidecar lagged canonical notifications; reconciling storage"
+                                "proof-history sidecar lagged canonical notifications"
                             );
                             // Replace the lagged receiver before reconciliation. The old
                             // receiver's retained suffix is no longer useful after storage is
@@ -266,7 +260,8 @@ where
                             // recovery brings storage back in line with canonical state.
                             notifications = self.provider.subscribe_to_canonical_state();
                             if let Some(wake) = sync_wake.as_ref() {
-                                self.recover_from_lag(wake).await?;
+                                let _write_guard = self.write_lock.lock().await;
+                                self.recover_missed_notifications(wake).await?;
                             }
                             continue;
                         }
@@ -282,8 +277,23 @@ where
                     self.handle_notification(notification, &collector, wake).await?;
                 }
                 _ = &mut shutdown => break,
-                _ = retry_interval.tick(), if sync_wake.is_none() => {
-                    sync_wake = self.try_start().await?;
+                _ = poll_interval.tick() => {
+                    let Some(wake) = sync_wake.as_ref() else {
+                        sync_wake = self.try_start().await?;
+                        continue;
+                    };
+                    let _write_guard = self.write_lock.lock().await;
+                    match self.stored_head_replaced() {
+                        // reth queues a reorg's notification before it writes the new branch to
+                        // disk, so an empty queue means that none is coming.
+                        Ok(true) if notifications.is_empty() => {
+                            self.recover_missed_notifications(wake).await?;
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            error!(target: "reth::taiko::proof_history", ?error, "failed to check the stored proof-history head");
+                        }
+                    }
                 }
             }
         }
@@ -297,7 +307,7 @@ where
     /// earliest block was reorged out, the storage is marked for a rebuild on the next start.
     /// `None` means retry later.
     async fn try_start(&self) -> eyre::Result<Option<Arc<Notify>>> {
-        if !self.reconcile_or_wait().await? {
+        if !self.reconcile_or_wait(self.startup_action()?).await? {
             return Ok(None);
         }
         if self.config.backfill_window_only {
@@ -343,17 +353,42 @@ where
         Ok(Some(sync_wake))
     }
 
-    /// Reconciles proof-history storage after missing canonical notifications.
-    async fn recover_from_lag(&self, sync_wake: &Notify) -> eyre::Result<()> {
-        let _write_guard = self.write_lock.lock().await;
+    /// Returns whether the chain has another block at the stored head's height, on disk as well as
+    /// in memory. Staged sync replaces blocks without a canonical notification.
+    fn stored_head_replaced(&self) -> eyre::Result<bool> {
+        let latest = self.storage.provider_ro()?.get_latest_block()?;
+        let disk = self.provider.database_provider_ro()?;
+        // Staged sync writes the headers first and moves both heads when it is done.
+        if disk.best_block_number()?.min(self.provider.best_block_number()?) < latest.number {
+            return Ok(false);
+        }
+        let on_disk = disk.block_hash(latest.number)?;
+        Ok(on_disk.is_some_and(|hash| hash != latest.hash) &&
+            on_disk == self.provider.block_hash(latest.number)?)
+    }
+
+    /// Reconciles proof-history storage after missing canonical notifications. The caller holds
+    /// `write_lock`.
+    async fn recover_missed_notifications(&self, sync_wake: &Notify) -> eyre::Result<()> {
+        warn!(
+            target: "reth::taiko::proof_history",
+            "missed canonical notifications; reconciling proof-history storage"
+        );
         // Notifications were missed, so the stored bounds are unvalidated until reconciliation
         // succeeds; stop serving proof-history state in the meantime.
         self.readiness.set_not_ready();
-        if !self.reconcile_or_wait().await? {
+        let earliest = self.storage.provider_ro()?.get_earliest_block()?;
+        let action = match self.startup_action()? {
+            // At startup the chain may still be catching up. Here it moved back.
+            ProofHistoryStartupAction::WaitForCanonicalLatest { .. } => {
+                ProofHistoryStartupAction::UnwindToEarliest { earliest }
+            }
+            action => action,
+        };
+        if !self.reconcile_or_wait(action).await? {
             return Err(eyre!(
-                "proof-history reconciliation cannot proceed while sync workers are running \
-                 (canonical state moved backwards during a notification lag); restart the node to \
-                 recover"
+                "canonical chain moved below the proof-history earliest block {} without a notification; restart the node to recover",
+                earliest.number
             ));
         }
         self.readiness.set_ready();
@@ -361,9 +396,9 @@ where
         Ok(())
     }
 
-    /// Reconciles current proof-history bounds against the canonical database.
-    async fn reconcile_or_wait(&self) -> eyre::Result<bool> {
-        match self.startup_action()? {
+    /// Reconciles proof-history storage with `action`. Returns `false` if it has to wait.
+    async fn reconcile_or_wait(&self, action: ProofHistoryStartupAction) -> eyre::Result<bool> {
+        match action {
             ProofHistoryStartupAction::Uninitialized => self.initialize_or_wait().await,
             ProofHistoryStartupAction::Ready => {
                 self.ensure_initialized()?;
@@ -532,6 +567,14 @@ where
         let prune_interval = self.config.prune_interval;
         let retention_window = self.config.window;
         let write_lock = self.write_lock.clone();
+        let storage = self.storage.clone();
+        let provider = self.provider.clone();
+        let stored_head_is_canonical = move || -> eyre::Result<bool> {
+            let latest = storage.provider_ro()?.get_latest_block()?;
+            // The provider also finds replaced blocks on disk above the chain's head.
+            Ok(latest.number <= provider.best_block_number()? &&
+                provider.block_hash(latest.number)? == Some(latest.hash))
+        };
 
         self.task_executor
             .spawn_critical_with_graceful_shutdown_signal(
@@ -557,6 +600,13 @@ where
                             }
                             _ = interval.tick() => {
                                 let _write_guard = write_lock.lock().await;
+                                // The pruner takes the hash of the new earliest block from the
+                                // chain, which must not label the state of a replaced block.
+                                let canonical = stored_head_is_canonical();
+                                if !matches!(canonical, Ok(true)) {
+                                    warn!(target: "reth::taiko::proof_history", ?canonical, "skipped a prune because the stored head is not canonical");
+                                    continue;
+                                }
                                 let pruner = pruner.clone();
                                 // Blocking work cannot be aborted: shutdown waits here for the prune,
                                 // so no write transaction is torn down.
@@ -735,14 +785,15 @@ where
 
         match &notification {
             CanonStateNotification::Commit { new } => {
-                self.handle_chain_committed(new, latest.number, collector, sync_wake)?
+                self.handle_chain_committed(new, latest, collector, sync_wake).await?
             }
             CanonStateNotification::Reorg { old, new } => {
                 if old.first().number() > latest.number && !new.is_empty() {
                     // Nothing stored is replaced, so the new branch is a plain commit.
-                    self.handle_chain_committed(new, latest.number, collector, sync_wake)?
+                    self.handle_chain_committed(new, latest, collector, sync_wake).await?
                 } else {
-                    self.handle_chain_reorged(old, new, earliest, latest.number, collector)?
+                    self.handle_chain_reorged(old, new, earliest, latest, collector, sync_wake)
+                        .await?
                 }
             }
         }
@@ -751,23 +802,31 @@ where
     }
 
     /// Handles a canonical chain commit notification.
-    fn handle_chain_committed(
+    async fn handle_chain_committed(
         &self,
         new: &Chain<Primitives>,
-        latest_stored: u64,
+        latest: BlockNumHash,
         collector: &LiveTrieCollector<'_, Node::Evm, Node::Provider, Storage>,
         sync_wake: &Notify,
     ) -> eyre::Result<()> {
-        if new.tip().number() <= latest_stored {
+        if new.tip().number() <= latest.number {
             return Ok(());
         }
 
-        if committed_chain_is_contiguous(new.first().number(), latest_stored) {
-            for block_number in latest_stored.saturating_add(1)..=new.tip().number() {
-                self.process_block(block_number, new, collector)?;
-            }
-        } else {
+        let Some(next) = new.blocks().get(&(latest.number + 1)) else {
+            // The backfill closes the gap.
             sync_wake.notify_one();
+            return Ok(());
+        };
+        // Staged sync unwound the stored head if the commit builds on another branch. A commit that
+        // a queued reorg replaced again does not count, and `process_block` skips it.
+        if next.parent_hash() != latest.hash &&
+            self.provider.block_hash(next.number())? == Some(next.hash())
+        {
+            return self.recover_missed_notifications(sync_wake).await;
+        }
+        for block_number in next.number()..=new.tip().number() {
+            self.process_block(block_number, new, collector)?;
         }
 
         Ok(())
@@ -806,16 +865,27 @@ where
     }
 
     /// Handles a canonical chain reorg notification. An empty `new` chain is a plain revert.
-    fn handle_chain_reorged(
+    async fn handle_chain_reorged(
         &self,
         old: &Chain<Primitives>,
         new: &Chain<Primitives>,
         earliest_stored: BlockNumHash,
-        latest_stored: u64,
+        latest: BlockNumHash,
         collector: &LiveTrieCollector<'_, Node::Evm, Node::Provider, Storage>,
+        sync_wake: &Notify,
     ) -> eyre::Result<()> {
-        if old.first().number() > latest_stored {
+        if old.first().number() > latest.number {
             return Ok(());
+        }
+
+        // The storage cannot check the fork block, because it keeps no hash for it. The fork block
+        // is the stored one if the stored head is on the old branch, or on the new one, which the
+        // backfill can store first.
+        let has_stored_head = |chain: &Chain<Primitives>| {
+            chain.blocks().get(&latest.number).is_some_and(|block| block.hash() == latest.hash)
+        };
+        if !has_stored_head(old) && !has_stored_head(new) {
+            return self.recover_missed_notifications(sync_wake).await;
         }
 
         ensure_canonical_update_above_earliest(
@@ -879,29 +949,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        ProofHistoryStartupAction, committed_chain_is_contiguous,
-        ensure_canonical_update_above_earliest, proof_history_startup_action,
+        ProofHistoryStartupAction, ensure_canonical_update_above_earliest,
+        proof_history_startup_action,
     };
     use alloy_eips::BlockNumHash;
     use alloy_primitives::B256;
 
     fn hash(byte: u8) -> B256 {
         B256::with_last_byte(byte)
-    }
-
-    #[test]
-    fn committed_chain_contiguity_accepts_next_block_and_overlaps() {
-        // The next block extends stored history directly.
-        assert!(committed_chain_is_contiguous(101, 100));
-        // A commit whose chain starts at or below the stored head (e.g. buffered notifications
-        // overlapping blocks the backfill already stored) leaves no gap either; the per-block
-        // loop starts above the stored head and consumes only the new suffix.
-        assert!(committed_chain_is_contiguous(95, 100));
-    }
-
-    #[test]
-    fn committed_chain_contiguity_rejects_gaps() {
-        assert!(!committed_chain_is_contiguous(102, 100));
     }
 
     #[test]

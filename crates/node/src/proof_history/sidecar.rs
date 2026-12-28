@@ -64,8 +64,8 @@ fn log_prune_join_result(result: Result<(), task::JoinError>) {
 /// Number of blocks the proof-history sync task executes in one batch.
 const PROOF_HISTORY_SYNC_BATCH_SIZE: u64 = 50;
 
-/// Delay between startup retries, retries after a sync-loop error, and polls of the executed head
-/// while caught up.
+/// Delay between startup retries, checks for a replaced stored head, retries after a sync-loop
+/// error, and polls of the executed head while caught up.
 const PROOF_HISTORY_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Number of proof-history blocks pruned in one pruning transaction.
@@ -245,8 +245,8 @@ where
             LiveTrieCollector::new(self.evm_config.clone(), self.provider.clone(), &self.storage);
         let mut notifications = self.provider.subscribe_to_canonical_state();
         let mut sync_wake = self.try_start().await?;
-        let mut retry_interval = time::interval(PROOF_HISTORY_POLL_INTERVAL);
-        retry_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut poll_interval = time::interval(PROOF_HISTORY_POLL_INTERVAL);
+        poll_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         loop {
             tokio::select! {
@@ -266,7 +266,7 @@ where
                             // recovery brings storage back in line with canonical state.
                             notifications = self.provider.subscribe_to_canonical_state();
                             if let Some(wake) = sync_wake.as_ref() {
-                                self.recover_from_lag(wake).await?;
+                                self.recover_missed_notifications(wake).await?;
                             }
                             continue;
                         }
@@ -282,8 +282,20 @@ where
                     self.handle_notification(notification, &collector, wake).await?;
                 }
                 _ = &mut shutdown => break,
-                _ = retry_interval.tick(), if sync_wake.is_none() => {
-                    sync_wake = self.try_start().await?;
+                _ = poll_interval.tick() => {
+                    let Some(wake) = sync_wake.as_ref() else {
+                        sync_wake = self.try_start().await?;
+                        continue;
+                    };
+                    // reth queues a reorg's notification before it writes the new branch to disk,
+                    // so an empty queue means that none is coming.
+                    if self.stored_head_replaced()? && notifications.is_empty() {
+                        warn!(
+                            target: "reth::taiko::proof_history",
+                            "staged sync replaced the stored proof-history head; reconciling storage"
+                        );
+                        self.recover_missed_notifications(wake).await?;
+                    }
                 }
             }
         }
@@ -343,8 +355,23 @@ where
         Ok(Some(sync_wake))
     }
 
+    /// Returns whether reth replaced the stored head on disk. Staged sync does so without a
+    /// canonical notification.
+    fn stored_head_replaced(&self) -> eyre::Result<bool> {
+        let latest = self.storage.provider_ro()?.get_latest_block()?;
+        let on_disk = self.provider.database_provider_ro()?.block_hash(latest.number)?;
+        // The action waits for a running staged sync to finish, and is `Ready` if a block in
+        // memory at that height matches the stored head.
+        Ok(on_disk.is_some_and(|hash| hash != latest.hash) &&
+            matches!(
+                self.startup_action()?,
+                ProofHistoryStartupAction::UnwindToEarliest { .. } |
+                    ProofHistoryStartupAction::RebuildRequired { .. }
+            ))
+    }
+
     /// Reconciles proof-history storage after missing canonical notifications.
-    async fn recover_from_lag(&self, sync_wake: &Notify) -> eyre::Result<()> {
+    async fn recover_missed_notifications(&self, sync_wake: &Notify) -> eyre::Result<()> {
         let _write_guard = self.write_lock.lock().await;
         // Notifications were missed, so the stored bounds are unvalidated until reconciliation
         // succeeds; stop serving proof-history state in the meantime.
@@ -352,7 +379,7 @@ where
         if !self.reconcile_or_wait().await? {
             return Err(eyre!(
                 "proof-history reconciliation cannot proceed while sync workers are running \
-                 (canonical state moved backwards during a notification lag); restart the node to \
+                 (canonical state moved backwards without a notification); restart the node to \
                  recover"
             ));
         }

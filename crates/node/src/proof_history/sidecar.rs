@@ -795,8 +795,11 @@ where
             sync_wake.notify_one();
             return Ok(());
         };
-        if next.parent_hash() != latest.hash {
-            // Staged sync unwound the stored head, and the commit builds on another branch.
+        // Staged sync unwound the stored head if the commit builds on another branch. A commit that
+        // a queued reorg replaced again does not count, and `process_block` skips it.
+        if next.parent_hash() != latest.hash &&
+            self.provider.block_hash(next.number())? == Some(next.hash())
+        {
             return self.recover_missed_notifications(sync_wake).await;
         }
         for block_number in next.number()..=new.tip().number() {

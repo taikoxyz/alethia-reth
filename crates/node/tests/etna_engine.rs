@@ -1114,7 +1114,11 @@ fn proof_history_follows_a_staged_sync_reorg() -> eyre::Result<()> {
             }
             node.network.add_peer(*peer.network.peer_id(), peer.network.local_addr());
             let client = node.auth_server_handle().http_client();
-            let want = reorg.map_or(peer_head, |fork| fork.block.hash());
+            // The backfill stops at the head on disk, which can be the block below the fork.
+            let want = match reorg {
+                Some(fork) => vec![first.hash_slow(), fork.block.hash()],
+                None => vec![peer_head],
+            };
             let follow_peer = async {
                 while node.provider.best_block_number()? != 40 {
                     // Without a finalized block, staged sync targets the head.
@@ -1124,13 +1128,13 @@ fn proof_history_follows_a_staged_sync_reorg() -> eyre::Result<()> {
                 if let Some(fork) = reorg {
                     canonicalize(&client, genesis, fork).await?;
                 }
-                while latest()?.hash != want {
+                while !want.contains(&latest()?.hash) {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
                 eyre::Ok(())
             };
             tokio::time::timeout(Duration::from_secs(20), follow_peer).await.map_err(|_| {
-                eyre::eyre!("{blocks_on_disk} blocks on disk: stored {:?}, want {want}", latest())
+                eyre::eyre!("{blocks_on_disk} blocks on disk: stored {:?}, want {want:?}", latest())
             })??;
             let proof: serde_json::Value = node
                 .rpc_server_handle()

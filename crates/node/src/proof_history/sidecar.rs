@@ -307,7 +307,7 @@ where
     /// earliest block was reorged out, the storage is marked for a rebuild on the next start.
     /// `None` means retry later.
     async fn try_start(&self) -> eyre::Result<Option<Arc<Notify>>> {
-        if !self.reconcile_or_wait().await? {
+        if !self.reconcile_or_wait(self.startup_action()?).await? {
             return Ok(None);
         }
         if self.config.backfill_window_only {
@@ -378,11 +378,14 @@ where
         // succeeds; stop serving proof-history state in the meantime.
         self.readiness.set_not_ready();
         let earliest = self.storage.provider_ro()?.get_earliest_block()?;
-        let action = self.startup_action()?;
-        if matches!(action, ProofHistoryStartupAction::WaitForCanonicalLatest { .. }) {
-            // Unlike at startup, the chain in memory is complete, so the stored head was replaced.
-            self.unwind_to_earliest(earliest).await?;
-        } else if !self.reconcile_or_wait().await? {
+        let action = match self.startup_action()? {
+            // At startup the chain may still be catching up. Here it moved back.
+            ProofHistoryStartupAction::WaitForCanonicalLatest { .. } => {
+                ProofHistoryStartupAction::UnwindToEarliest { earliest }
+            }
+            action => action,
+        };
+        if !self.reconcile_or_wait(action).await? {
             return Err(eyre!(
                 "canonical chain moved below the proof-history earliest block {} without a notification; restart the node to recover",
                 earliest.number
@@ -393,9 +396,9 @@ where
         Ok(())
     }
 
-    /// Reconciles current proof-history bounds against the canonical database.
-    async fn reconcile_or_wait(&self) -> eyre::Result<bool> {
-        match self.startup_action()? {
+    /// Reconciles proof-history storage with `action`. Returns `false` if it has to wait.
+    async fn reconcile_or_wait(&self, action: ProofHistoryStartupAction) -> eyre::Result<bool> {
+        match action {
             ProofHistoryStartupAction::Uninitialized => self.initialize_or_wait().await,
             ProofHistoryStartupAction::Ready => {
                 self.ensure_initialized()?;
@@ -564,6 +567,12 @@ where
         let prune_interval = self.config.prune_interval;
         let retention_window = self.config.window;
         let write_lock = self.write_lock.clone();
+        let storage = self.storage.clone();
+        let provider = self.provider.clone();
+        let stored_head_is_canonical = move || -> eyre::Result<bool> {
+            let latest = storage.provider_ro()?.get_latest_block()?;
+            Ok(provider.block_hash(latest.number)? == Some(latest.hash))
+        };
 
         self.task_executor
             .spawn_critical_with_graceful_shutdown_signal(
@@ -589,6 +598,13 @@ where
                             }
                             _ = interval.tick() => {
                                 let _write_guard = write_lock.lock().await;
+                                // The pruner takes the hash of the new earliest block from the
+                                // chain, which must not label the state of a replaced block.
+                                let canonical = stored_head_is_canonical();
+                                if !matches!(canonical, Ok(true)) {
+                                    warn!(target: "reth::taiko::proof_history", ?canonical, "skipped a prune because the stored head is not canonical");
+                                    continue;
+                                }
                                 let pruner = pruner.clone();
                                 // Blocking work cannot be aborted: shutdown waits here for the prune,
                                 // so no write transaction is torn down.

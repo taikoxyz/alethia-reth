@@ -182,12 +182,6 @@ where
     write_lock: Arc<Mutex<()>>,
 }
 
-/// Returns whether a committed chain starting at `first_block` leaves no gap above the stored
-/// proof-history head, so its blocks can be consumed directly from the notification.
-const fn committed_chain_is_contiguous(first_block: u64, latest_stored: u64) -> bool {
-    first_block <= latest_stored.saturating_add(1)
-}
-
 /// Ensures a canonical reorg or revert does not replace the retained proof-history anchor.
 fn ensure_canonical_update_above_earliest(
     update_kind: &'static str,
@@ -258,7 +252,7 @@ where
                             warn!(
                                 target: "reth::taiko::proof_history",
                                 skipped,
-                                "proof-history sidecar lagged canonical notifications; reconciling storage"
+                                "proof-history sidecar lagged canonical notifications"
                             );
                             // Replace the lagged receiver before reconciliation. The old
                             // receiver's retained suffix is no longer useful after storage is
@@ -266,6 +260,7 @@ where
                             // recovery brings storage back in line with canonical state.
                             notifications = self.provider.subscribe_to_canonical_state();
                             if let Some(wake) = sync_wake.as_ref() {
+                                let _write_guard = self.write_lock.lock().await;
                                 self.recover_missed_notifications(wake).await?;
                             }
                             continue;
@@ -287,14 +282,17 @@ where
                         sync_wake = self.try_start().await?;
                         continue;
                     };
-                    // reth queues a reorg's notification before it writes the new branch to disk,
-                    // so an empty queue means that none is coming.
-                    if self.stored_head_replaced()? && notifications.is_empty() {
-                        warn!(
-                            target: "reth::taiko::proof_history",
-                            "staged sync replaced the stored proof-history head; reconciling storage"
-                        );
-                        self.recover_missed_notifications(wake).await?;
+                    let _write_guard = self.write_lock.lock().await;
+                    match self.stored_head_replaced() {
+                        // reth queues a reorg's notification before it writes the new branch to
+                        // disk, so an empty queue means that none is coming.
+                        Ok(true) if notifications.is_empty() => {
+                            self.recover_missed_notifications(wake).await?;
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            error!(target: "reth::taiko::proof_history", ?error, "failed to check the stored proof-history head");
+                        }
                     }
                 }
             }
@@ -355,24 +353,27 @@ where
         Ok(Some(sync_wake))
     }
 
-    /// Returns whether reth replaced the stored head on disk. Staged sync does so without a
-    /// canonical notification.
+    /// Returns whether the chain has another block at the stored head's height, on disk as well as
+    /// in memory. Staged sync replaces blocks without a canonical notification.
     fn stored_head_replaced(&self) -> eyre::Result<bool> {
         let latest = self.storage.provider_ro()?.get_latest_block()?;
-        let on_disk = self.provider.database_provider_ro()?.block_hash(latest.number)?;
-        // The action waits for a running staged sync to finish, and is `Ready` if a block in
-        // memory at that height matches the stored head.
+        let disk = self.provider.database_provider_ro()?;
+        // Staged sync writes the headers first and moves both heads when it is done.
+        if disk.best_block_number()?.min(self.provider.best_block_number()?) < latest.number {
+            return Ok(false);
+        }
+        let on_disk = disk.block_hash(latest.number)?;
         Ok(on_disk.is_some_and(|hash| hash != latest.hash) &&
-            matches!(
-                self.startup_action()?,
-                ProofHistoryStartupAction::UnwindToEarliest { .. } |
-                    ProofHistoryStartupAction::RebuildRequired { .. }
-            ))
+            on_disk == self.provider.block_hash(latest.number)?)
     }
 
-    /// Reconciles proof-history storage after missing canonical notifications.
+    /// Reconciles proof-history storage after missing canonical notifications. The caller holds
+    /// `write_lock`.
     async fn recover_missed_notifications(&self, sync_wake: &Notify) -> eyre::Result<()> {
-        let _write_guard = self.write_lock.lock().await;
+        warn!(
+            target: "reth::taiko::proof_history",
+            "missed canonical notifications; reconciling proof-history storage"
+        );
         // Notifications were missed, so the stored bounds are unvalidated until reconciliation
         // succeeds; stop serving proof-history state in the meantime.
         self.readiness.set_not_ready();
@@ -762,12 +763,12 @@ where
 
         match &notification {
             CanonStateNotification::Commit { new } => {
-                self.handle_chain_committed(new, latest.number, collector, sync_wake)?
+                self.handle_chain_committed(new, latest, collector, sync_wake).await?
             }
             CanonStateNotification::Reorg { old, new } => {
                 if old.first().number() > latest.number && !new.is_empty() {
                     // Nothing stored is replaced, so the new branch is a plain commit.
-                    self.handle_chain_committed(new, latest.number, collector, sync_wake)?
+                    self.handle_chain_committed(new, latest, collector, sync_wake).await?
                 } else {
                     self.handle_chain_reorged(old, new, earliest, latest.number, collector)?
                 }
@@ -778,23 +779,28 @@ where
     }
 
     /// Handles a canonical chain commit notification.
-    fn handle_chain_committed(
+    async fn handle_chain_committed(
         &self,
         new: &Chain<Primitives>,
-        latest_stored: u64,
+        latest: BlockNumHash,
         collector: &LiveTrieCollector<'_, Node::Evm, Node::Provider, Storage>,
         sync_wake: &Notify,
     ) -> eyre::Result<()> {
-        if new.tip().number() <= latest_stored {
+        if new.tip().number() <= latest.number {
             return Ok(());
         }
 
-        if committed_chain_is_contiguous(new.first().number(), latest_stored) {
-            for block_number in latest_stored.saturating_add(1)..=new.tip().number() {
-                self.process_block(block_number, new, collector)?;
-            }
-        } else {
+        let Some(next) = new.blocks().get(&(latest.number + 1)) else {
+            // The backfill closes the gap.
             sync_wake.notify_one();
+            return Ok(());
+        };
+        if next.parent_hash() != latest.hash {
+            // Staged sync unwound the stored head, and the commit builds on another branch.
+            return self.recover_missed_notifications(sync_wake).await;
+        }
+        for block_number in next.number()..=new.tip().number() {
+            self.process_block(block_number, new, collector)?;
         }
 
         Ok(())
@@ -906,29 +912,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        ProofHistoryStartupAction, committed_chain_is_contiguous,
-        ensure_canonical_update_above_earliest, proof_history_startup_action,
+        ProofHistoryStartupAction, ensure_canonical_update_above_earliest,
+        proof_history_startup_action,
     };
     use alloy_eips::BlockNumHash;
     use alloy_primitives::B256;
 
     fn hash(byte: u8) -> B256 {
         B256::with_last_byte(byte)
-    }
-
-    #[test]
-    fn committed_chain_contiguity_accepts_next_block_and_overlaps() {
-        // The next block extends stored history directly.
-        assert!(committed_chain_is_contiguous(101, 100));
-        // A commit whose chain starts at or below the stored head (e.g. buffered notifications
-        // overlapping blocks the backfill already stored) leaves no gap either; the per-block
-        // loop starts above the stored head and consumes only the new suffix.
-        assert!(committed_chain_is_contiguous(95, 100));
-    }
-
-    #[test]
-    fn committed_chain_contiguity_rejects_gaps() {
-        assert!(!committed_chain_is_contiguous(102, 100));
     }
 
     #[test]

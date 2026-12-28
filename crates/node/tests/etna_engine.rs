@@ -1076,46 +1076,69 @@ fn proof_history_follows_a_reorg_of_queued_blocks() -> eyre::Result<()> {
     })
 }
 
-/// Staged sync replaces canonical blocks without a canonical notification.
+/// Staged sync replaces canonical blocks without a canonical notification, whether the replaced
+/// blocks were still in memory or already on disk.
 #[test]
 fn proof_history_follows_a_staged_sync_reorg() -> eyre::Result<()> {
     use reth::network::{NetworkInfo, Peers};
     use reth_node_api::TreeConfig;
     use reth_optimism_trie::{OpProofsProviderRO, OpProofsStore};
+    use reth_storage_api::{BlockNumReader, DatabaseProviderFactory};
     use std::time::Duration;
     run_live_test(async {
         let spec = fixture_chain_spec();
-        let (node, storage) =
-            launch_test_node_with_proofs(spec.clone(), TreeConfig::default(), 0).await?;
         let peer = launch_test_node(spec.clone()).await?;
-        let mut heads = Vec::new();
         // A gap of more than 32 blocks makes the node use staged sync.
-        for (builder, timestamp, blocks) in [(&node, 10, 3), (&peer, 11, 40)] {
-            let client = builder.auth_server_handle().http_client();
-            let mut parent = spec.genesis_header().clone();
-            for height in 0..blocks {
-                let grandparent = if height < 2 { 0 } else { timestamp + height - 2 };
-                let attrs = fixture_attributes(timestamp + height);
-                let built = build_on(&client, spec.clone(), &parent, grandparent, attrs).await?;
-                canonicalize(&client, spec.genesis_hash(), &built).await?;
-                parent = built.block.header().clone();
+        let peer_head = extend_chain(&peer, &spec, 11, 40).await?;
+        let persist_all = TreeConfig::default()
+            .with_num_state_masking_blocks(0)
+            .with_memory_block_buffer_target(0)
+            .with_persistence_threshold(0);
+        for (tree, blocks_on_disk) in [(TreeConfig::default(), 0), (persist_all, 3)] {
+            let (node, storage) = launch_test_node_with_proofs(spec.clone(), tree, 0).await?;
+            let head = extend_chain(&node, &spec, 10, 3).await?;
+            let latest = || storage.provider_ro()?.get_latest_block();
+            while latest()?.hash != head ||
+                node.provider.database_provider_ro()?.best_block_number()? != blocks_on_disk
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            heads.push(parent.hash_slow());
+            node.network.add_peer(*peer.network.peer_id(), peer.network.local_addr());
+            let client = node.auth_server_handle().http_client();
+            let follow_peer = async {
+                while latest()?.hash != peer_head {
+                    // Without a finalized block, staged sync targets the head.
+                    fcu(&client, B256::ZERO, peer_head).await?;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                eyre::Ok(())
+            };
+            tokio::time::timeout(Duration::from_secs(20), follow_peer).await.map_err(|_| {
+                eyre::eyre!(
+                    "{blocks_on_disk} blocks on disk: stored {:?}, want {peer_head}",
+                    latest()
+                )
+            })??;
         }
-        let latest = || storage.provider_ro()?.get_latest_block();
-        while latest()?.hash != heads[0] {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        node.network.add_peer(*peer.network.peer_id(), peer.network.local_addr());
-        let client = node.auth_server_handle().http_client();
-        for _ in 0..60 {
-            // Without a finalized block, staged sync targets the head.
-            fcu(&client, B256::ZERO, heads[1]).await?;
-            if latest()?.hash == heads[1] {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-        eyre::bail!("stored {:?}, want {}", latest(), heads[1])
+        Ok(())
     })
+}
+
+/// Builds `blocks` empty blocks on genesis, one second apart, and returns the hash of the last one.
+async fn extend_chain(
+    node: &TestNode,
+    spec: &std::sync::Arc<alethia_reth_chainspec::spec::TaikoChainSpec>,
+    timestamp: u64,
+    blocks: u64,
+) -> eyre::Result<B256> {
+    let client = node.auth_server_handle().http_client();
+    let mut parent = spec.genesis_header().clone();
+    for height in 0..blocks {
+        let grandparent = if height < 2 { 0 } else { timestamp + height - 2 };
+        let attrs = fixture_attributes(timestamp + height);
+        let built = build_on(&client, spec.clone(), &parent, grandparent, attrs).await?;
+        canonicalize(&client, spec.genesis_hash(), &built).await?;
+        parent = built.block.header().clone();
+    }
+    Ok(parent.hash_slow())
 }

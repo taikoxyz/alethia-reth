@@ -160,6 +160,9 @@ impl TaikoCli {
             self.inner.logs.log_file_directory =
                 self.inner.logs.log_file_directory.join(chain_spec.inner.chain.to_string());
         }
+        if matches!(self.inner.command, Commands::Node(_)) {
+            self.inner.logs.apply_node_defaults();
+        }
         // Kept alive so that all logs are flushed to disk.
         let _guard = self.inner.logs.init_tracing()?;
         info!(target: "reth::taiko::cli", "Initialized tracing, debug log directory: {}", self.inner.logs.log_file_directory);

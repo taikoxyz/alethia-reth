@@ -9,7 +9,6 @@ use alloy_consensus::{
 };
 use alloy_hardforks::{EthereumHardfork, ForkCondition};
 use alloy_primitives::{Address, Bytes, FixedBytes, Signature, U256};
-use reth_consensus_common::validation::MAX_RLP_BLOCK_SIZE;
 use reth_ethereum_primitives::{Block, EthPrimitives, Receipt, TransactionSigned};
 
 #[derive(Debug)]
@@ -262,11 +261,14 @@ fn test_validate_block_pre_execution_rejects_non_empty_ommers_body() {
 
 #[test]
 fn block_body_must_match_the_withdrawals_root_before_etna() {
+    // A custom genesis file can leave Shanghai out.
+    let mut without_shanghai = TAIKO_MAINNET.as_ref().clone();
+    without_shanghai.inner.hardforks.insert(EthereumHardfork::Shanghai, ForkCondition::Never);
     let empty = Some(EMPTY_WITHDRAWALS);
-    for chain_spec in [pre_unzen_chain_spec(), devnet_chain_spec()] {
+    for chain_spec in [without_shanghai, devnet_chain_spec()] {
         let consensus = test_consensus(chain_spec);
         let validate = |withdrawals_root, withdrawals: Option<Vec<_>>| {
-            let header = Header { withdrawals_root, ..canonical_unzen_header() };
+            let header = Header { withdrawals_root, ..Default::default() };
             let body = BlockBody { withdrawals: withdrawals.map(Into::into), ..Default::default() };
             consensus.validate_block_pre_execution(&SealedBlock::<Block>::seal_slow(Block {
                 header,

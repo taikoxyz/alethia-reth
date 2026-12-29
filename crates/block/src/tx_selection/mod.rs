@@ -96,8 +96,8 @@ const SMALL_TRANSACTION_GAS_LIMIT: u64 = 1_000_000;
 
 /// Selects and executes transactions from the pool.
 ///
-/// Before Etna, Golden Touch transactions are left out, because the anchor takes the account's next
-/// nonce.
+/// Before Etna, all Golden Touch transactions are left out, because the anchor takes the account's
+/// next nonce.
 ///
 /// # Zk gas overflows
 ///
@@ -493,20 +493,25 @@ pub(super) mod tests {
         let accounts = [(golden_touch, 0), (BENCH_INCLUDED_CALLER, 0)];
         let pool = testing_pool();
         add_to_pool(&pool, txs.clone());
-        let unzen = unzen_executor(db_with_contracts(&accounts), unzen_execution_ctx());
-        let etna = etna_executor(db_with_contracts(&accounts), etna_execution_ctx(B256::ZERO));
 
-        for (executor, selected) in [(unzen, &txs[2..]), (etna, &txs[..])] {
-            let outcome = select_and_execute_pool_transactions(
-                &mut executor_backed_builder(executor),
-                &pool,
-                &overflow_test_config(1, B256::ZERO),
-                &ZkOverflowMemory::default(),
-                || false,
-            )
-            .unwrap();
-            let SelectionOutcome::Completed(lists) = outcome else { panic!("selection cancelled") };
-            assert_eq!(list_hashes(&lists[0]), hashes(selected));
+        for locals in [vec![], accounts.map(|(account, _)| account).to_vec()] {
+            let config = TxSelectionConfig { locals, ..overflow_test_config(1, B256::ZERO) };
+            let unzen = unzen_executor(db_with_contracts(&accounts), unzen_execution_ctx());
+            let etna = etna_executor(db_with_contracts(&accounts), etna_execution_ctx(B256::ZERO));
+            for (executor, selected) in [(unzen, &txs[2..]), (etna, &txs[..])] {
+                let outcome = select_and_execute_pool_transactions(
+                    &mut executor_backed_builder(executor),
+                    &pool,
+                    &config,
+                    &ZkOverflowMemory::default(),
+                    || false,
+                )
+                .unwrap();
+                let SelectionOutcome::Completed(lists) = outcome else {
+                    panic!("selection cancelled")
+                };
+                assert_eq!(list_hashes(&lists[0]), hashes(selected), "{:?}", config.locals);
+            }
         }
     }
 

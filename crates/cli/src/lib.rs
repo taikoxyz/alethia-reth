@@ -315,17 +315,20 @@ mod tests {
     #[test]
     fn only_the_node_command_writes_log_files_by_default() {
         // State masking is refused right after logging starts, so no node is launched.
-        let node = ["node", "--engine.num-state-masking-blocks", "1"].as_slice();
-        for (command, writes_logs) in [(node, true), (["dump-genesis"].as_slice(), false)] {
+        let node = "node --engine.num-state-masking-blocks 1";
+        let node_without_files = format!("{node} --log.file.max-files 0");
+        for (command, writes_logs) in
+            [(node, true), (&node_without_files, false), ("dump-genesis", false)]
+        {
             let dir = tempfile::tempdir().unwrap();
             let logs = ["--chain", "devnet", "--log.file.directory", dir.path().to_str().unwrap()];
-            let args = ["alethia-reth"].iter().chain(command).chain(&logs);
+            let args = ["alethia-reth"].into_iter().chain(command.split(' ')).chain(logs);
             let cli = TaikoCli::try_parse_args_from(args).expect("args should parse");
 
             let result = cli.run(async |_, _| Ok(()));
 
-            assert_eq!(result.is_err(), writes_logs, "{command:?}: {result:?}");
-            assert_eq!(dir.path().join("167001/reth.log").exists(), writes_logs, "{command:?}");
+            assert_eq!(result.is_err(), command.starts_with("node"), "{command}: {result:?}");
+            assert_eq!(dir.path().join("167001/reth.log").exists(), writes_logs, "{command}");
         }
     }
 

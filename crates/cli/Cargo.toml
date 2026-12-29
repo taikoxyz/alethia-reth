@@ -26,3 +26,4 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 alloy-hardforks = { workspace = true }
+tempfile = { workspace = true }

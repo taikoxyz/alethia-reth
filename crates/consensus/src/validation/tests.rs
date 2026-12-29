@@ -259,6 +259,33 @@ fn test_validate_block_pre_execution_rejects_non_empty_ommers_body() {
     ));
 }
 
+#[test]
+fn block_body_must_match_the_withdrawals_root_before_etna() {
+    let empty = Some(EMPTY_WITHDRAWALS);
+    for chain_spec in [pre_unzen_chain_spec(), devnet_chain_spec()] {
+        let consensus = test_consensus(chain_spec);
+        let validate = |withdrawals_root, withdrawals: Option<Vec<_>>| {
+            let header = Header { withdrawals_root, ..canonical_unzen_header() };
+            let body = BlockBody { withdrawals: withdrawals.map(Into::into), ..Default::default() };
+            consensus.validate_block_pre_execution(&SealedBlock::<Block>::seal_slow(Block {
+                header,
+                body,
+            }))
+        };
+
+        validate(empty, Some(vec![])).expect("an empty list matches the empty root");
+        for (withdrawals_root, withdrawals) in [
+            (empty, Some(vec![Default::default()])),
+            (empty, None),
+            (Some(B256::with_last_byte(1)), Some(vec![])),
+            (None, None),
+        ] {
+            let result = validate(withdrawals_root, withdrawals.clone());
+            assert!(result.is_err(), "root {withdrawals_root:?}, body {withdrawals:?}");
+        }
+    }
+}
+
 fn make_blob_tx() -> TransactionSigned {
     let signature = Signature::new(U256::from(1), U256::from(2), false);
     Signed::new_unchecked(TxEip4844::default(), signature, B256::ZERO).into()

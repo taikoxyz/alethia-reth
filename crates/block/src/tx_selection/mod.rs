@@ -3,7 +3,9 @@
 //! This module provides a unified interface for selecting and executing transactions
 //! from the mempool, used by both the payload builder and the RPC pre-building endpoint.
 
-use alethia_reth_primitives::{etna::etna_tx_length, transaction::is_allowed_tx_type};
+use alethia_reth_primitives::{
+    addresses::TAIKO_GOLDEN_TOUCH_ADDRESS, etna::etna_tx_length, transaction::is_allowed_tx_type,
+};
 use alloy_consensus::transaction::Recovered;
 use alloy_eips::Encodable2718;
 use alloy_primitives::{Address, B256};
@@ -94,6 +96,9 @@ const SMALL_TRANSACTION_GAS_LIMIT: u64 = 1_000_000;
 
 /// Selects and executes transactions from the pool.
 ///
+/// Before Etna, Golden Touch transactions are left out, because the anchor takes the account's next
+/// nonce.
+///
 /// # Zk gas overflows
 ///
 /// A transaction that overflows the block zk gas budget is left out, together with its sender's
@@ -143,6 +148,7 @@ where
     let mut best_txs = pool
         .best_transactions_with_attributes(BestTransactionsAttributes::new(config.base_fee, None));
 
+    let requires_legacy_anchor = builder.executor().requires_legacy_anchor();
     let mut list_start = builder.executor().block_gas();
     let mut lists = vec![ExecutedTxList::default()];
     // Per-list state for adaptive DA size calibration.
@@ -158,7 +164,10 @@ where
             break;
         }
 
-        if !config.locals.is_empty() && !config.locals.contains(&pool_tx.sender()) {
+        let sender = pool_tx.sender();
+        if (requires_legacy_anchor && sender == Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS)) ||
+            (!config.locals.is_empty() && !config.locals.contains(&sender))
+        {
             // Mark as underpriced to skip this transaction and its dependents
             best_txs.mark_invalid(&pool_tx, InvalidPoolTransactionError::Underpriced);
             continue;

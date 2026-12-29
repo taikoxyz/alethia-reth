@@ -9,6 +9,7 @@ use alloy_consensus::{
 };
 use alloy_hardforks::{EthereumHardfork, ForkCondition};
 use alloy_primitives::{Address, Bytes, FixedBytes, Signature, U256};
+use reth_consensus_common::validation::MAX_RLP_BLOCK_SIZE;
 use reth_ethereum_primitives::{Block, EthPrimitives, Receipt, TransactionSigned};
 
 #[derive(Debug)]

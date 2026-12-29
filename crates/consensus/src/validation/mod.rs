@@ -10,9 +10,9 @@ use alloy_hardforks::EthereumHardforks;
 use alloy_primitives::B256;
 use reth_consensus::{Consensus, ConsensusError, FullConsensus, HeaderValidator, ReceiptRootBloom};
 use reth_consensus_common::validation::{
-    MAX_RLP_BLOCK_SIZE, validate_against_parent_hash_number, validate_against_parent_timestamp,
-    validate_body_against_header, validate_header_base_fee, validate_header_extra_data,
-    validate_header_gas,
+    validate_against_parent_hash_number, validate_against_parent_timestamp,
+    validate_block_pre_execution, validate_body_against_header, validate_header_base_fee,
+    validate_header_extra_data, validate_header_gas,
 };
 use reth_ethereum_consensus::validate_block_post_execution;
 use reth_execution_types::BlockExecutionResult;
@@ -103,10 +103,9 @@ impl<B: Block> Consensus<B> for TaikoBeaconConsensus {
 
     /// Validate a block without regard for state:
     ///
-    /// - Compares the ommer hash in the block header to the block body
-    /// - Compares the transactions root in the block header to the block body
-    /// - Rejects blob transactions, and withdrawals in Etna block bodies
-    /// - Enforces the Osaka encoded block size limit
+    /// - Rejects ommers, blob transactions, and withdrawals in Etna block bodies
+    /// - Runs reth's checks: the ommers hash, the transactions root and the withdrawals root must
+    ///   match the body, and Osaka limits the encoded block size
     fn validate_block_pre_execution(&self, block: &SealedBlock<B>) -> Result<(), ConsensusError> {
         let ommers_hash = block.ommers_hash();
 
@@ -117,28 +116,8 @@ impl<B: Block> Consensus<B> for TaikoBeaconConsensus {
             ));
         }
 
-        let body_ommers_hash =
-            block.body().calculate_ommers_root().unwrap_or(EMPTY_OMMER_ROOT_HASH);
-        if body_ommers_hash != EMPTY_OMMER_ROOT_HASH {
-            return Err(ConsensusError::BodyOmmersHashDiff(
-                GotExpected { got: body_ommers_hash, expected: EMPTY_OMMER_ROOT_HASH }.into(),
-            ));
-        }
-
-        if self.chain_spec.is_osaka_active_at_timestamp(block.timestamp()) {
-            let rlp_length = block.rlp_length();
-            if rlp_length > MAX_RLP_BLOCK_SIZE {
-                return Err(ConsensusError::BlockTooLarge {
-                    rlp_length,
-                    max_rlp_length: MAX_RLP_BLOCK_SIZE,
-                });
-            }
-        }
-
-        if let Err(error) = block.ensure_transaction_root_valid() {
-            return Err(ConsensusError::BodyTransactionRootDiff(error.into()));
-        }
         validate_no_blob_transactions(block.body().transactions())?;
+        validate_block_pre_execution(block, &self.chain_spec)?;
 
         // Etna execution never applies body withdrawals, so a body carrying them would otherwise
         // import unchanged on paths that skip `newPayloadV5` conversion.

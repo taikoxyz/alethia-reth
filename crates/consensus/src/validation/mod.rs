@@ -105,7 +105,8 @@ impl<B: Block> Consensus<B> for TaikoBeaconConsensus {
     ///
     /// - Compares the ommer hash in the block header to the block body
     /// - Compares the transactions root in the block header to the block body
-    /// - Compares the withdrawals root in the block header to the block body, on every fork
+    /// - Compares the withdrawals root in the block header to the block body once Shanghai is
+    ///   active, which is from genesis on every Taiko network
     /// - Rejects blob transactions, and withdrawals in Etna block bodies
     /// - Enforces the Osaka encoded block size limit
     fn validate_block_pre_execution(&self, block: &SealedBlock<B>) -> Result<(), ConsensusError> {
@@ -140,7 +141,9 @@ impl<B: Block> Consensus<B> for TaikoBeaconConsensus {
             return Err(ConsensusError::BodyTransactionRootDiff(error.into()));
         }
         validate_no_blob_transactions(block.body().transactions())?;
-        validate_shanghai_withdrawals(block)?;
+        if self.chain_spec.is_shanghai_active_at_timestamp(block.timestamp()) {
+            validate_shanghai_withdrawals(block)?;
+        }
 
         // Etna execution never applies body withdrawals, so a body carrying them would otherwise
         // import unchanged on paths that skip `newPayloadV5` conversion.

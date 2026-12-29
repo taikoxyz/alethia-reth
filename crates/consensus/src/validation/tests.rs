@@ -261,31 +261,33 @@ fn test_validate_block_pre_execution_rejects_non_empty_ommers_body() {
 
 #[test]
 fn block_body_must_match_the_withdrawals_root_before_etna() {
-    // A custom genesis file can leave Shanghai out.
-    let mut without_shanghai = TAIKO_MAINNET.as_ref().clone();
-    without_shanghai.inner.hardforks.insert(EthereumHardfork::Shanghai, ForkCondition::Never);
+    let validate = |chain_spec: &TaikoChainSpec, withdrawals_root, withdrawals: Option<Vec<_>>| {
+        let header = Header { withdrawals_root, ..Default::default() };
+        let body = BlockBody { withdrawals: withdrawals.map(Into::into), ..Default::default() };
+        test_consensus(chain_spec.clone())
+            .validate_block_pre_execution(&SealedBlock::<Block>::seal_slow(Block { header, body }))
+    };
     let empty = Some(EMPTY_WITHDRAWALS);
-    for chain_spec in [without_shanghai, devnet_chain_spec()] {
-        let consensus = test_consensus(chain_spec);
-        let validate = |withdrawals_root, withdrawals: Option<Vec<_>>| {
-            let header = Header { withdrawals_root, ..Default::default() };
-            let body = BlockBody { withdrawals: withdrawals.map(Into::into), ..Default::default() };
-            consensus.validate_block_pre_execution(&SealedBlock::<Block>::seal_slow(Block {
-                header,
-                body,
-            }))
-        };
 
-        validate(empty, Some(vec![])).expect("an empty list matches the empty root");
+    for chain_spec in [&TAIKO_MAINNET, &TAIKO_DEVNET] {
+        validate(chain_spec, empty, Some(vec![])).expect("an empty list matches the empty root");
         for (withdrawals_root, withdrawals) in [
             (empty, Some(vec![Default::default()])),
             (empty, None),
             (Some(B256::with_last_byte(1)), Some(vec![])),
             (None, None),
         ] {
-            let result = validate(withdrawals_root, withdrawals.clone());
+            let result = validate(chain_spec, withdrawals_root, withdrawals.clone());
             assert!(result.is_err(), "root {withdrawals_root:?}, body {withdrawals:?}");
         }
+    }
+
+    // A custom genesis file can leave Shanghai out. Blocks are still built with an empty list, and
+    // reth's storage returns them without it.
+    let mut without_shanghai = devnet_chain_spec();
+    without_shanghai.inner.hardforks.insert(EthereumHardfork::Shanghai, ForkCondition::Never);
+    for withdrawals in [Some(vec![]), None] {
+        validate(&without_shanghai, empty, withdrawals).expect("no rule before Shanghai");
     }
 }
 

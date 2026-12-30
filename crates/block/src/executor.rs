@@ -428,6 +428,9 @@ pub trait TxSelectionExecutor {
     /// Returns whether the block zk gas budget can still pay another transaction's intrinsic
     /// charge. Always true without a zk gas meter.
     fn can_fit_another_transaction_zk_gas(&self) -> bool;
+
+    /// Returns whether the block has to start with the Golden Touch anchor transaction.
+    fn requires_legacy_anchor(&self) -> bool;
 }
 
 impl TxSelectionExecutor for TaikoBlockExecutor<'_> {
@@ -439,6 +442,11 @@ impl TxSelectionExecutor for TaikoBlockExecutor<'_> {
     /// Asks the EVM meter whether the finalized block budget covers one more intrinsic charge.
     fn can_fit_another_transaction_zk_gas(&self) -> bool {
         self.evm.meter().is_none_or(|meter| meter.can_fit_tx_intrinsic())
+    }
+
+    /// True on every fork before Etna.
+    fn requires_legacy_anchor(&self) -> bool {
+        !self.spec.is_etna_active(self.evm.block().timestamp.to())
     }
 }
 

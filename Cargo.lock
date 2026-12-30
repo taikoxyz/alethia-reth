@@ -161,6 +161,7 @@ dependencies = [
  "reth-ethereum",
  "reth-node-builder",
  "reth-storage-api",
+ "tempfile",
  "tracing",
 ]
 

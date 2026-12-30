@@ -3,7 +3,9 @@
 //! This module provides a unified interface for selecting and executing transactions
 //! from the mempool, used by both the payload builder and the RPC pre-building endpoint.
 
-use alethia_reth_primitives::{etna::etna_tx_length, transaction::is_allowed_tx_type};
+use alethia_reth_primitives::{
+    addresses::TAIKO_GOLDEN_TOUCH_ADDRESS, etna::etna_tx_length, transaction::is_allowed_tx_type,
+};
 use alloy_consensus::transaction::Recovered;
 use alloy_eips::Encodable2718;
 use alloy_primitives::{Address, B256};
@@ -94,6 +96,9 @@ const SMALL_TRANSACTION_GAS_LIMIT: u64 = 1_000_000;
 
 /// Selects and executes transactions from the pool.
 ///
+/// Before Etna, all Golden Touch transactions are left out, because the anchor takes the account's
+/// next nonce.
+///
 /// # Zk gas overflows
 ///
 /// A transaction that overflows the block zk gas budget is left out, together with its sender's
@@ -143,6 +148,7 @@ where
     let mut best_txs = pool
         .best_transactions_with_attributes(BestTransactionsAttributes::new(config.base_fee, None));
 
+    let requires_legacy_anchor = builder.executor().requires_legacy_anchor();
     let mut list_start = builder.executor().block_gas();
     let mut lists = vec![ExecutedTxList::default()];
     // Per-list state for adaptive DA size calibration.
@@ -158,7 +164,10 @@ where
             break;
         }
 
-        if !config.locals.is_empty() && !config.locals.contains(&pool_tx.sender()) {
+        let sender = pool_tx.sender();
+        if (requires_legacy_anchor && sender == Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS)) ||
+            (!config.locals.is_empty() && !config.locals.contains(&sender))
+        {
             // Mark as underpriced to skip this transaction and its dependents
             best_txs.mark_invalid(&pool_tx, InvalidPoolTransactionError::Underpriced);
             continue;
@@ -339,6 +348,7 @@ pub(super) mod tests {
         recovered_tx_with_input, unzen_execution_ctx, unzen_executor,
     };
     use alethia_reth_evm::zk_gas::unzen::{BLOCK_ZK_GAS_LIMIT, TX_INTRINSIC_ZK_GAS};
+    use alethia_reth_primitives::addresses::TAIKO_GOLDEN_TOUCH_ADDRESS;
 
     const BENCH_INVALID_CALLER: Address = Address::with_last_byte(0x30);
     const BENCH_INCLUDED_CALLER: Address = Address::with_last_byte(0x31);
@@ -472,6 +482,36 @@ pub(super) mod tests {
                 &ZkOverflowMemory::default(),
             );
             assert_eq!(lists[0].transactions.len(), selected, "reserved {reserved_zk_gas}");
+        }
+    }
+
+    #[test]
+    fn tx_selection_leaves_out_golden_touch_only_before_etna() {
+        let golden_touch = Address::from(TAIKO_GOLDEN_TOUCH_ADDRESS);
+        let txs = [(golden_touch, 0, 20), (golden_touch, 1, 20), (BENCH_INCLUDED_CALLER, 0, 10)]
+            .map(|(caller, nonce, tip)| recovered_tx(caller, BENCH_SUCCESS_TARGET, nonce, tip));
+        let accounts = [(golden_touch, 0), (BENCH_INCLUDED_CALLER, 0)];
+        let pool = testing_pool();
+        add_to_pool(&pool, txs.clone());
+
+        for locals in [vec![], accounts.map(|(account, _)| account).to_vec()] {
+            let config = TxSelectionConfig { locals, ..overflow_test_config(1, B256::ZERO) };
+            let unzen = unzen_executor(db_with_contracts(&accounts), unzen_execution_ctx());
+            let etna = etna_executor(db_with_contracts(&accounts), etna_execution_ctx(B256::ZERO));
+            for (executor, selected) in [(unzen, &txs[2..]), (etna, &txs[..])] {
+                let outcome = select_and_execute_pool_transactions(
+                    &mut executor_backed_builder(executor),
+                    &pool,
+                    &config,
+                    &ZkOverflowMemory::default(),
+                    || false,
+                )
+                .unwrap();
+                let SelectionOutcome::Completed(lists) = outcome else {
+                    panic!("selection cancelled")
+                };
+                assert_eq!(list_hashes(&lists[0]), hashes(selected), "{:?}", config.locals);
+            }
         }
     }
 

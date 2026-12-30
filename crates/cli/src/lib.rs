@@ -160,6 +160,9 @@ impl TaikoCli {
             self.inner.logs.log_file_directory =
                 self.inner.logs.log_file_directory.join(chain_spec.inner.chain.to_string());
         }
+        if matches!(self.inner.command, Commands::Node(_)) {
+            self.inner.logs.apply_node_defaults();
+        }
         // Kept alive so that all logs are flushed to disk.
         let _guard = self.inner.logs.init_tracing()?;
         info!(target: "reth::taiko::cli", "Initialized tracing, debug log directory: {}", self.inner.logs.log_file_directory);
@@ -307,6 +310,26 @@ mod tests {
         let Commands::Node(node) = cli.inner.command else { panic!("expected node command") };
 
         assert_eq!(node.engine.num_state_masking_blocks(), 0);
+    }
+
+    #[test]
+    fn only_the_node_command_writes_log_files_by_default() {
+        // State masking is refused right after logging starts, so no node is launched.
+        let node = "node --engine.num-state-masking-blocks 1";
+        let node_without_files = format!("{node} --log.file.max-files 0");
+        for (command, writes_logs) in
+            [(node, true), (&node_without_files, false), ("dump-genesis", false)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let logs = ["--chain", "devnet", "--log.file.directory", dir.path().to_str().unwrap()];
+            let args = ["alethia-reth"].into_iter().chain(command.split(' ')).chain(logs);
+            let cli = TaikoCli::try_parse_args_from(args).expect("args should parse");
+
+            let result = cli.run(async |_, _| Ok(()));
+
+            assert_eq!(result.is_err(), command.starts_with("node"), "{command}: {result:?}");
+            assert_eq!(dir.path().join("167001/reth.log").exists(), writes_logs, "{command}");
+        }
     }
 
     #[test]

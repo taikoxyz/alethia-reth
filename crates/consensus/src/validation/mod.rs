@@ -12,7 +12,7 @@ use reth_consensus::{Consensus, ConsensusError, FullConsensus, HeaderValidator, 
 use reth_consensus_common::validation::{
     MAX_RLP_BLOCK_SIZE, validate_against_parent_hash_number, validate_against_parent_timestamp,
     validate_body_against_header, validate_header_base_fee, validate_header_extra_data,
-    validate_header_gas,
+    validate_header_gas, validate_shanghai_withdrawals,
 };
 use reth_ethereum_consensus::validate_block_post_execution;
 use reth_execution_types::BlockExecutionResult;
@@ -105,6 +105,8 @@ impl<B: Block> Consensus<B> for TaikoBeaconConsensus {
     ///
     /// - Compares the ommer hash in the block header to the block body
     /// - Compares the transactions root in the block header to the block body
+    /// - Compares the withdrawals root in the block header to the block body once Shanghai is
+    ///   active, which is from genesis on every Taiko network
     /// - Rejects blob transactions, and withdrawals in Etna block bodies
     /// - Enforces the Osaka encoded block size limit
     fn validate_block_pre_execution(&self, block: &SealedBlock<B>) -> Result<(), ConsensusError> {
@@ -139,6 +141,9 @@ impl<B: Block> Consensus<B> for TaikoBeaconConsensus {
             return Err(ConsensusError::BodyTransactionRootDiff(error.into()));
         }
         validate_no_blob_transactions(block.body().transactions())?;
+        if self.chain_spec.is_shanghai_active_at_timestamp(block.timestamp()) {
+            validate_shanghai_withdrawals(block)?;
+        }
 
         // Etna execution never applies body withdrawals, so a body carrying them would otherwise
         // import unchanged on paths that skip `newPayloadV5` conversion.

@@ -160,12 +160,11 @@ impl TaikoCli {
             self.inner.logs.log_file_directory =
                 self.inner.logs.log_file_directory.join(chain_spec.inner.chain.to_string());
         }
-        if matches!(self.inner.command, Commands::Node(_)) {
-            self.inner.logs.apply_node_defaults();
-        }
         // Kept alive so that all logs are flushed to disk.
         let _guard = self.inner.logs.init_tracing()?;
-        info!(target: "reth::taiko::cli", "Initialized tracing, debug log directory: {}", self.inner.logs.log_file_directory);
+        if self.inner.logs.effective_log_file_max_files() > 0 {
+            info!(target: "reth::taiko::cli", "Initialized tracing, debug log directory: {}", self.inner.logs.log_file_directory);
+        }
 
         // Install the prometheus recorder to be sure to record all metrics
         let _ = install_prometheus_recorder();
@@ -313,22 +312,17 @@ mod tests {
     }
 
     #[test]
-    fn only_the_node_command_writes_log_files_by_default() {
-        // State masking is refused right after logging starts, so no node is launched.
-        let node = "node --engine.num-state-masking-blocks 1";
-        let node_without_files = format!("{node} --log.file.max-files 0");
-        for (command, writes_logs) in
-            [(node, true), (&node_without_files, false), ("dump-genesis", false)]
-        {
+    fn log_files_are_written_only_on_request() {
+        for (max_files, writes_logs) in [(None, false), (Some("--log.file.max-files=1"), true)] {
             let dir = tempfile::tempdir().unwrap();
             let logs = ["--chain", "devnet", "--log.file.directory", dir.path().to_str().unwrap()];
-            let args = ["alethia-reth"].into_iter().chain(command.split(' ')).chain(logs);
+            // State masking is refused right after logging starts, so no node is launched.
+            let node = ["alethia-reth", "node", "--engine.num-state-masking-blocks", "1"];
+            let args = node.into_iter().chain(logs).chain(max_files);
             let cli = TaikoCli::try_parse_args_from(args).expect("args should parse");
 
-            let result = cli.run(async |_, _| Ok(()));
-
-            assert_eq!(result.is_err(), command.starts_with("node"), "{command}: {result:?}");
-            assert_eq!(dir.path().join("167001/reth.log").exists(), writes_logs, "{command}");
+            assert!(cli.run(async |_, _| Ok(())).is_err());
+            assert_eq!(dir.path().join("167001/reth.log").exists(), writes_logs, "{max_files:?}");
         }
     }
 

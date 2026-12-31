@@ -55,14 +55,10 @@ impl EvmConfigSelector<TaikoEvmTypes> for TaikoConfigSelector {
 /// Gas that Etna adds to each cold account access and to each access-list address. It is flat
 /// because evm2 learns a code's length only after reading it. A charge by length could run out of
 /// gas after the read, which leaves the code in the witness for the price of the access alone.
-const ETNA_COLD_ACCOUNT_SURCHARGE: u32 = 2_048;
+pub(crate) const ETNA_COLD_ACCOUNT_SURCHARGE: u32 = 2_048;
 
-/// Amsterdam's price for a cold account, on top of the warm access price.
-pub(crate) const AMSTERDAM_COLD_ACCOUNT_GAS: u32 = 2_900;
-
-/// Etna's price for a cold account, on top of the warm access price.
-pub(crate) const ETNA_COLD_ACCOUNT_GAS: u32 =
-    AMSTERDAM_COLD_ACCOUNT_GAS + ETNA_COLD_ACCOUNT_SURCHARGE;
+/// Etna's price for a cold account, on top of the warm access price. Amsterdam's is 2,900.
+const ETNA_COLD_ACCOUNT_GAS: u32 = 2_900 + ETNA_COLD_ACCOUNT_SURCHARGE;
 
 /// Etna's price for an access-list address. Amsterdam's is 4,180.
 const ETNA_ACCESS_LIST_ADDRESS_GAS: u32 = 4_180 + ETNA_COLD_ACCOUNT_SURCHARGE;
@@ -95,8 +91,8 @@ impl TaikoEvmFactory {
         if !spec.is_enabled_in(TaikoSpecId::UNZEN) {
             version.features.insert(EvmFeatures::EIP7702);
         }
-        // `evm_env` keeps Amsterdam's price because the transaction pool charges the recipient at
-        // it, as transaction preparation does.
+        // `evm_env` keeps Amsterdam's price because the transaction pool computes the recipient's
+        // charge from it.
         if spec.is_enabled_in(TaikoSpecId::ETNA) {
             version.gas_params.set(GasId::ColdAccountAdditionalCost, ETNA_COLD_ACCOUNT_GAS);
         }

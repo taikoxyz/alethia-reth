@@ -8,13 +8,12 @@ use evm2::{
     handler::{GasSettlement, TxHandlerHooks},
     interpreter::GasTracker,
     registry::{HandlerResult, TxRegistry, TxRequest, handler},
-    version::GasId,
 };
 
 use crate::{
     alloy::TAIKO_GOLDEN_TOUCH_ADDRESS,
     evm::{TaikoEvmExtraExecutionCtx, TaikoEvmTypes},
-    factory::{AMSTERDAM_COLD_ACCOUNT_GAS, ETNA_COLD_ACCOUNT_GAS},
+    factory::ETNA_COLD_ACCOUNT_SURCHARGE,
     spec::TaikoSpecId,
 };
 pub use alethia_reth_primitives::addresses::get_treasury_address;
@@ -99,12 +98,10 @@ fn prepare<Tx>(
         }
     }
     if host.config_spec_id().is_enabled_in(TaikoSpecId::ETNA) {
-        // Etna has no anchor. The intrinsic gas charges the recipient at the cold account price,
-        // which Etna raises only for the accounts that execution reaches.
-        host.gas_params_mut().set(GasId::ColdAccountAdditionalCost, AMSTERDAM_COLD_ACCOUNT_GAS);
-        let prepared = prepare_eth(req);
-        req.host.gas_params_mut().set(GasId::ColdAccountAdditionalCost, ETNA_COLD_ACCOUNT_GAS);
-        return prepared;
+        // evm2 charges every recipient except the sender at the cold account price.
+        let charged = req.envelope.to().is_some_and(|to| to != caller);
+        host.ext_mut().recipient_surcharge =
+            if charged { u64::from(ETNA_COLD_ACCOUNT_SURCHARGE) } else { 0 };
     }
     if !is_anchor(host, caller, req.envelope) {
         return prepare_eth(req);
@@ -127,6 +124,20 @@ fn prepare<Tx>(
 pub struct TaikoEvmHandler;
 
 impl TxHandlerHooks<TaikoEvmTypes> for TaikoEvmHandler {
+    /// Keeps Amsterdam's charge for the recipient, which the calldata floor also contains.
+    fn adjust_intrinsic_gas(
+        host: &mut Host<'_>,
+        _tx: &TxEnvelope,
+        intrinsic: &mut u64,
+        _initial_state_gas: &mut u64,
+        floor_gas: &mut u64,
+    ) -> HandlerResult<()> {
+        let surcharge = host.ext().recipient_surcharge;
+        *intrinsic -= surcharge;
+        *floor_gas = floor_gas.saturating_sub(surcharge);
+        Ok(())
+    }
+
     /// Deduct the effective gas cost unless the sender matches the legacy anchor snapshot.
     fn before_execution(
         host: &mut Host<'_>,

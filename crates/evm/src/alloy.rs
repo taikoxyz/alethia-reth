@@ -807,6 +807,31 @@ mod tests {
     }
 
     #[test]
+    fn etna_inspector_can_simulate_a_transaction_during_execution() {
+        /// Simulates its transaction at the first step and keeps the gas used.
+        struct Simulator(Option<RecoveredTxEnvelope>, u64);
+
+        impl Inspector<TaikoEvmTypes> for Simulator {
+            fn step(&mut self, interp: &mut Interpreter<'_, '_, TaikoEvmTypes>) {
+                if let Some(tx) = self.0.take() {
+                    self.1 = interp.host().call_tx(&tx).unwrap().tx_gas_used();
+                }
+            }
+        }
+
+        let [caller, other] = [0xA1, 0xA2].map(Address::with_last_byte);
+        let mut db = InMemoryDB::default();
+        fund(&mut db, caller);
+        fund(&mut db, other);
+        insert_code(&mut db, PROBE, [opcode::STOP]);
+        let mut evm = TaikoEvmFactory.create_evm(db, etna_env());
+        let mut simulator = Simulator(Some(user_tx(other, 15_000)), 0);
+        let result = evm.transact_with_inspector(&user_tx(caller, 100_000), &mut simulator);
+        assert!(result.unwrap().discard().is_success());
+        assert_eq!(simulator.1, 15_000);
+    }
+
+    #[test]
     fn etna_keeps_the_amsterdam_charges_for_the_recipient_and_creation() {
         let caller = Address::with_last_byte(0xA1);
         let other = TxKind::Call(Address::with_last_byte(0x99));

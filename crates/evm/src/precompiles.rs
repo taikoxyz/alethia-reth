@@ -43,7 +43,8 @@ fn etna_blake2f(
     gas: &mut GasTracker,
 ) -> PrecompileResult {
     let input = evm.message_input(message);
-    if let Some(rounds) = input.first_chunk() {
+    // evm2 rejects every other length.
+    if let (Some(rounds), 213) = (input.first_chunk(), input.len()) {
         gas.spend(u64::from(u32::from_be_bytes(*rounds)) * (ETNA_BLAKE2F_ROUND_GAS - 1))?;
     }
     blake2::run(input, gas)
@@ -82,6 +83,7 @@ mod tests {
     use evm2::{
         TxResult,
         evm::{InMemoryDB, SYSTEM_ADDRESS},
+        interpreter::InstrStop::{PrecompileError, PrecompileOOG},
     };
 
     use super::*;
@@ -103,7 +105,7 @@ mod tests {
     }
 
     fn assert_price(spec: TaikoSpecId, address: u8, input: &[u8], price: u64) -> Bytes {
-        assert!(run(spec, address, input, price - 1).is_halt(), "{spec:?} {price}");
+        assert_eq!(run(spec, address, input, price - 1).stop, PrecompileOOG, "{spec:?} {price}");
         for gas in [price, price + 1_000_000] {
             let result = run(spec, address, input, gas);
             assert!(result.is_success(), "{spec:?} {price}: {result:?}");
@@ -138,9 +140,12 @@ mod tests {
         assert_eq!(assert_price(TaikoSpecId::ETNA, 9, &input, 24), hash);
 
         input[..4].fill(0xff);
-        assert!(run(TaikoSpecId::ETNA, 9, &input, 2 * u64::from(u32::MAX) - 1).is_halt());
-        assert!(run(TaikoSpecId::ETNA, 9, &input[..212], u64::MAX).is_halt());
-        assert!(run(TaikoSpecId::ETNA, 9, &[], u64::MAX).is_halt());
+        let gas = 2 * u64::from(u32::MAX) - 1;
+        assert_eq!(run(TaikoSpecId::ETNA, 9, &input, gas).stop, PrecompileOOG);
+        // A wrong length is an input error at any gas, not an out-of-gas halt.
+        for len in [0, 4, 212] {
+            assert_eq!(run(TaikoSpecId::ETNA, 9, &input[..len], 100).stop, PrecompileError);
+        }
     }
 
     #[test]
@@ -185,7 +190,8 @@ mod tests {
         header.rotate_right(64);
         assert_price(TaikoSpecId::ETNA, 5, &header, 12_288);
 
-        assert!(run(TaikoSpecId::ETNA, 5, &modexp_input(1_025, &[3]), u64::MAX).is_halt());
-        assert!(run(TaikoSpecId::ETNA, 5, &[0xff; 96], u64::MAX).is_halt());
+        let too_long = modexp_input(1_025, &[3]);
+        assert_eq!(run(TaikoSpecId::ETNA, 5, &too_long, u64::MAX).stop, PrecompileError);
+        assert_eq!(run(TaikoSpecId::ETNA, 5, &[0xff; 96], u64::MAX - 1).stop, PrecompileOOG);
     }
 }

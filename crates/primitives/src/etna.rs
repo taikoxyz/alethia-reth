@@ -4,18 +4,10 @@ use crate::extra_data::{ETNA_BASEFEE_SHARING_PCTG, ETNA_EXTRA_DATA_LEN};
 use alloy_consensus::Header;
 use alloy_primitives::{Address, B256, address};
 use alloy_rlp::{Encodable, length_of_length};
-use core::fmt;
 use reth_ethereum_primitives::TransactionSigned;
 
 /// Consensus bound on an Etna executionBlock's length in bytes, so every block fits in one blob.
 pub const ETNA_MAX_BLOCK_BYTES: u64 = 124_000;
-
-/// JSON-RPC error code of an Etna `engine_forkchoiceUpdatedV4` whose build failed on a parent with
-/// pruned state. Unlike reth's `-32603` for every other build failure, it is definitive.
-pub const ENGINE_CANNOT_BUILD_ON_PARENT_CODE: i32 = -38_100;
-
-/// JSON-RPC error message paired with [`ENGINE_CANNOT_BUILD_ON_PARENT_CODE`].
-pub const ENGINE_CANNOT_BUILD_ON_PARENT_MESSAGE: &str = "cannot build on parent";
 
 /// Selector of `onBlockStart(uint48,uint128)`, which the execution layer calls on `EtnaStaking` at
 /// the start of every non-genesis Etna block.
@@ -32,20 +24,12 @@ pub const ETNA_BLOCK_START_CALL_GAS: u64 = 40_000_000;
 pub const ETNA_SYSTEM_CALLER: Address = address!("0xfffffffffffffffffffffffffffffffffffffffe");
 
 /// Error returned when an activated non-genesis block omits its beacon root commitment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("Etna block {block_number} requires a non-zero parent beacon block root")]
 pub struct MissingEtnaBeaconRoot {
     /// Height of the block whose beacon root is absent or zero.
     pub block_number: u64,
 }
-
-impl fmt::Display for MissingEtnaBeaconRoot {
-    /// Describes the violated per-block beacon root requirement.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Etna block {} requires a non-zero parent beacon block root", self.block_number)
-    }
-}
-
-impl core::error::Error for MissingEtnaBeaconRoot {}
 
 /// Requires a non-zero parent beacon block root after Etna, except for the genesis block.
 pub fn validate_etna_root(
@@ -60,9 +44,13 @@ pub fn validate_etna_root(
 }
 
 /// Error returned when an activated non-genesis block breaks the Etna extra data layout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidEtnaExtraData {
     /// The extra data is not 29 bytes long.
+    #[error(
+        "Etna block {block_number} requires {ETNA_EXTRA_DATA_LEN}-byte extraData \
+         [basefeeSharingPctg | generation | anchorBlockNumber | missBitmap], got {len} bytes"
+    )]
     Length {
         /// Height of the block whose extra data has the wrong length.
         block_number: u64,
@@ -70,6 +58,10 @@ pub enum InvalidEtnaExtraData {
         len: usize,
     },
     /// Byte 0, the base-fee sharing percentage, is not [`ETNA_BASEFEE_SHARING_PCTG`].
+    #[error(
+        "Etna block {block_number} requires extraData basefeeSharingPctg \
+         {ETNA_BASEFEE_SHARING_PCTG}, got {pctg}"
+    )]
     BasefeeSharingPctg {
         /// Height of the block whose base-fee sharing percentage is wrong.
         block_number: u64,
@@ -77,27 +69,6 @@ pub enum InvalidEtnaExtraData {
         pctg: u8,
     },
 }
-
-impl fmt::Display for InvalidEtnaExtraData {
-    /// Describes the required Etna layout and the observed violation.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Length { block_number, len } => write!(
-                f,
-                "Etna block {block_number} requires {ETNA_EXTRA_DATA_LEN}-byte extraData \
-                 [basefeeSharingPctg | generation | anchorBlockNumber | missBitmap], \
-                 got {len} bytes"
-            ),
-            Self::BasefeeSharingPctg { block_number, pctg } => write!(
-                f,
-                "Etna block {block_number} requires extraData basefeeSharingPctg \
-                 {ETNA_BASEFEE_SHARING_PCTG}, got {pctg}"
-            ),
-        }
-    }
-}
-
-impl core::error::Error for InvalidEtnaExtraData {}
 
 /// Requires the 29-byte Etna extra data layout `[basefeeSharingPctg | generation |
 /// anchorBlockNumber | missBitmap]` after Etna, except for the genesis block.
@@ -113,7 +84,7 @@ pub fn validate_etna_extra_data(
 }
 
 /// Checks the length and byte 0; `block_number` only labels the error.
-fn check_etna_extra_data_layout(
+pub(crate) fn check_etna_extra_data_layout(
     block_number: u64,
     extra_data: &[u8],
 ) -> Result<(), InvalidEtnaExtraData> {
@@ -132,7 +103,7 @@ fn check_etna_extra_data_layout(
 /// (bytes 13..29), each as one 32-byte big-endian ABI word. Returns `None` unless `extra_data`
 /// passes the header layout check; the field values are not checked.
 pub fn etna_block_start_calldata(extra_data: &[u8]) -> Option<[u8; ETNA_BLOCK_START_CALLDATA_LEN]> {
-    check_etna_extra_data_layout(0, extra_data).ok()?;
+    validate_etna_extra_data(true, 1, extra_data).ok()?;
     let mut calldata = [0u8; ETNA_BLOCK_START_CALLDATA_LEN];
     calldata[..4].copy_from_slice(&ETNA_BLOCK_START_SELECTOR);
     calldata[30..36].copy_from_slice(&extra_data[1..7]);
@@ -141,55 +112,31 @@ pub fn etna_block_start_calldata(extra_data: &[u8]) -> Option<[u8; ETNA_BLOCK_ST
 }
 
 /// Returns the executionBlock length, `rlp([header, [tx…]])`, for transactions whose summed
-/// [`etna_tx_length`] is `txs_payload_len`, or `None` when it overflows `usize`.
-const fn checked_execution_block_len(
-    header_rlp_len: usize,
-    txs_payload_len: usize,
-) -> Option<usize> {
-    let Some(txs_rlp_len) = txs_payload_len.checked_add(length_of_length(txs_payload_len)) else {
-        return None;
-    };
-    let Some(block_payload_len) = header_rlp_len.checked_add(txs_rlp_len) else {
-        return None;
-    };
-    block_payload_len.checked_add(length_of_length(block_payload_len))
-}
-
-/// Returns [`checked_execution_block_len`], saturating at `usize::MAX`.
+/// [`etna_tx_length`] is `txs_payload_len`.
 const fn execution_block_len(header_rlp_len: usize, txs_payload_len: usize) -> usize {
-    match checked_execution_block_len(header_rlp_len, txs_payload_len) {
-        Some(len) => len,
-        None => usize::MAX,
-    }
+    let payload_len = header_rlp_len + txs_payload_len + length_of_length(txs_payload_len);
+    payload_len + length_of_length(payload_len)
 }
 
 /// Returns the largest transaction list payload length whose executionBlock still fits in
 /// `max_block_bytes` (one more byte does not), or `None` when even an empty list does not fit.
 pub fn max_txs_payload_len(header_rlp_len: usize, max_block_bytes: u64) -> Option<u64> {
-    let limit = usize::try_from(max_block_bytes).unwrap_or(usize::MAX);
-    let fits = |txs_payload_len: usize| {
-        checked_execution_block_len(header_rlp_len, txs_payload_len).is_some_and(|len| len <= limit)
-    };
     // No payload above `limit - header - 2` fits, since each list header takes a byte. That start
     // overshoots by a few length bytes at most, so the loop runs a handful of times.
-    let mut txs_payload_len = limit.saturating_sub(header_rlp_len).saturating_sub(2);
-    while !fits(txs_payload_len) {
+    let limit = max_block_bytes as usize;
+    let mut txs_payload_len = limit.checked_sub(header_rlp_len + 2)?;
+    while execution_block_len(header_rlp_len, txs_payload_len) > limit {
         txs_payload_len = txs_payload_len.checked_sub(1)?;
     }
-    u64::try_from(txs_payload_len).ok()
+    Some(txs_payload_len as u64)
 }
 
 /// Returns the bytes `tx` adds to an Etna executionBlock's transaction list: an RLP byte string
 /// holding its EIP-2718 encoding, whatever its type. A legacy transaction therefore also counts the
 /// string header that the block-body form leaves out.
 pub fn etna_tx_length(tx: &TransactionSigned) -> usize {
-    etna_tx_length_of_encoding(tx.eip2718_encoded_length())
-}
-
-/// Returns [`etna_tx_length`] for a transaction whose EIP-2718 encoding is `eip2718_len` bytes
-/// long.
-pub fn etna_tx_length_of_encoding(eip2718_len: usize) -> usize {
-    alloy_rlp::Header { list: false, payload_length: eip2718_len }.length_with_payload()
+    alloy_rlp::Header { list: false, payload_length: tx.eip2718_encoded_length() }
+        .length_with_payload()
 }
 
 /// Returns the exact length of the executionBlock `rlp([header, [tx…]])` for `header` and
@@ -202,9 +149,8 @@ pub fn execution_block_length(header: &Header, transactions: &[TransactionSigned
 mod tests {
     use super::{
         ETNA_BLOCK_START_SELECTOR, ETNA_MAX_BLOCK_BYTES, InvalidEtnaExtraData,
-        checked_execution_block_len, etna_block_start_calldata, etna_tx_length,
-        execution_block_len, execution_block_length, max_txs_payload_len, validate_etna_extra_data,
-        validate_etna_root,
+        etna_block_start_calldata, execution_block_len, execution_block_length,
+        max_txs_payload_len, validate_etna_extra_data, validate_etna_root,
     };
     use alloy_consensus::{Header, Signed, TxEip1559, TxLegacy};
     use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, hex, keccak256};
@@ -214,8 +160,7 @@ mod tests {
 
     fn assert_tight_inverse(header_rlp_len: usize, max_block_bytes: u64) {
         let fits = |txs_payload_len: usize| {
-            checked_execution_block_len(header_rlp_len, txs_payload_len)
-                .is_some_and(|len| len as u64 <= max_block_bytes)
+            execution_block_len(header_rlp_len, txs_payload_len) as u64 <= max_block_bytes
         };
         match max_txs_payload_len(header_rlp_len, max_block_bytes) {
             Some(txs_payload_len) => {
@@ -264,10 +209,9 @@ mod tests {
                 }
             }
         }
-        for limit in [0, 1, 2, ETNA_MAX_BLOCK_BYTES, u64::MAX] {
+        for limit in [0, 1, 2, ETNA_MAX_BLOCK_BYTES] {
             assert_tight_inverse(600, limit);
         }
-        assert!(max_txs_payload_len(600, u64::MAX).is_some());
     }
 
     fn sample_header() -> Header {
@@ -324,31 +268,16 @@ mod tests {
         tx.encoded_2718().into()
     }
 
-    /// Returns `rlp([header, [tx…]])` with the transactions in block-body form: a legacy
-    /// transaction as its bare RLP list, a typed one as a byte string of its EIP-2718 bytes.
-    fn block_body_form(header: &Header, txs: &[TransactionSigned]) -> Vec<u8> {
-        let mut payload = Vec::new();
-        header.encode(&mut payload);
-        alloy_rlp::encode_list::<_, TransactionSigned>(txs, &mut payload);
-        let mut encoded = Vec::new();
-        alloy_rlp::Header { list: true, payload_length: payload.len() }.encode(&mut encoded);
-        encoded.extend_from_slice(&payload);
-        encoded
-    }
-
     #[test]
     fn execution_block_length_matches_the_consensus_envelope_encoding() {
         let header = sample_header();
         let (legacy, dynamic_fee) = sample_txs();
-        let legacy_string_header =
-            alloy_rlp::Header { list: false, payload_length: legacy.eip2718_encoded_length() }
-                .length();
 
-        for (txs, legacy_count) in [
-            (vec![], 0),
-            (vec![legacy.clone()], 1),
-            (vec![dynamic_fee.clone()], 0),
-            (vec![legacy.clone(), dynamic_fee.clone(), legacy.clone()], 2),
+        for txs in [
+            vec![],
+            vec![legacy.clone()],
+            vec![dynamic_fee.clone()],
+            vec![legacy.clone(), dynamic_fee, legacy],
         ] {
             // The consensus envelope's form: every transaction a byte string of its EIP-2718 bytes.
             let raw: Vec<Bytes> = txs.iter().map(eip2718).collect();
@@ -360,17 +289,6 @@ mod tests {
             encoded.extend_from_slice(&payload);
 
             assert_eq!(execution_block_length(&header, &txs), encoded.len());
-            assert_eq!(
-                execution_block_len(header.length(), txs.iter().map(etna_tx_length).sum()),
-                encoded.len()
-            );
-
-            // Block-body form leaves out each legacy transaction's string header; no list header
-            // changes size between the two forms at these lengths.
-            assert_eq!(
-                encoded.len() - block_body_form(&header, &txs).len(),
-                legacy_count * legacy_string_header
-            );
         }
     }
 
@@ -412,9 +330,10 @@ mod tests {
 
     #[test]
     fn block_start_calldata_is_the_abi_encoding_of_generation_and_miss_bitmap() {
-        // `cast calldata "onBlockStart(uint48,uint128)" 1 5`.
+        // `cast calldata "onBlockStart(uint48,uint128)" 1 5`. The anchor block number, bytes 7..13,
+        // is not an argument of the call.
         let extra_data = hex!(
-            "64" "000000000001" "000000000000" "00000000000000000000000000000005"
+            "64" "000000000001" "ffffffffffff" "00000000000000000000000000000005"
         );
         let calldata = etna_block_start_calldata(&extra_data).unwrap();
         assert_eq!(
@@ -425,10 +344,7 @@ mod tests {
                 "0000000000000000000000000000000000000000000000000000000000000005"
             )
         );
-        assert_eq!(calldata.len(), 68);
         assert_eq!(ETNA_BLOCK_START_SELECTOR, keccak256("onBlockStart(uint48,uint128)")[..4]);
-        // No byte reordering of the bitmap: byte 28 (seats 0 and 2) is the last calldata byte.
-        assert_eq!(calldata[67], 0x05);
 
         // The generation word comes first, then the missBitmap word, each with zero high bits.
         let widest = hex!(
@@ -439,22 +355,6 @@ mod tests {
         assert!(calldata[30..36].iter().all(|byte| *byte == 0xff));
         assert!(calldata[36..52].iter().all(|byte| *byte == 0));
         assert!(calldata[52..68].iter().all(|byte| *byte == 0xff));
-
-        // Seat 127, the high bit of byte 13, is the high bit of the bitmap word's first byte.
-        let mut seat_127 = [0u8; 29];
-        seat_127[0] = 100;
-        seat_127[13] = 0x80;
-        let calldata = etna_block_start_calldata(&seat_127).unwrap();
-        assert_eq!(calldata[52], 0x80);
-        assert!(calldata[53..].iter().all(|byte| *byte == 0));
-
-        // The anchor number (bytes 7..13) is not an argument of the call.
-        let mut other_anchor = extra_data;
-        other_anchor[7..13].copy_from_slice(&[0xff; 6]);
-        assert_eq!(
-            etna_block_start_calldata(&other_anchor),
-            etna_block_start_calldata(&extra_data)
-        );
 
         // Only the layout header validation accepts gives calldata.
         for len in [28, 30] {

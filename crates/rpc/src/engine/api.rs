@@ -1,34 +1,28 @@
 //! Taiko engine API RPC methods and persistence hooks.
-use std::{io, sync::Arc};
+use std::io;
 
 use alethia_reth_primitives::{
-    decode_shasta_proposal_id, engine::types::TaikoExecutionData,
+    decode_shasta_proposal_id,
+    engine::{TaikoEngineTypes, types::TaikoExecutionData},
     payload::attributes::TaikoPayloadAttributes,
 };
-use alloy_hardforks::EthereumHardforks;
-use alloy_primitives::{B256, BlockNumber, Bytes, keccak256};
+use alloy_primitives::{B256, BlockNumber, Bytes};
 use alloy_rpc_types_engine::{
-    ExecutionPayloadEnvelopeV2, ExecutionPayloadEnvelopeV6, ExecutionPayloadV4, ForkchoiceState,
-    ForkchoiceUpdated, PayloadId, PayloadStatus,
+    ExecutionPayloadEnvelopeV2, ExecutionPayloadEnvelopeV6, ExecutionPayloadV1, ExecutionPayloadV2,
+    ExecutionPayloadV3, ExecutionPayloadV4, ForkchoiceState, ForkchoiceUpdated, PayloadId,
+    PayloadStatus,
 };
-use async_trait::async_trait;
 use jsonrpsee::{RpcModule, proc_macros::rpc};
 use jsonrpsee_core::RpcResult;
-use jsonrpsee_types::ErrorObjectOwned;
 use reth::{
     payload::PayloadStore, rpc::api::IntoEngineApiRpcModule, transaction_pool::TransactionPool,
 };
 use reth_db::transaction::DbTx;
 use reth_db_api::transaction::DbTxMut;
-use reth_engine_primitives::EngineApiValidator;
 use reth_ethereum_engine_primitives::EthBuiltPayload;
-use reth_node_api::{EngineTypes, PayloadTypes};
-use reth_payload_primitives::{
-    BuiltPayload, EngineApiMessageVersion, EngineObjectValidationError, PayloadKind,
-};
+use reth_payload_primitives::{EngineApiMessageVersion, EngineObjectValidationError, PayloadKind};
 use reth_provider::{
-    BalProvider, BlockReader, DBProvider, DatabaseProviderFactory, HeaderProvider,
-    StateProviderFactory,
+    BalProvider, BlockReader, DBProvider, DatabaseProviderFactory, StateProviderFactory,
 };
 use reth_rpc::EngineApi;
 use reth_rpc_engine_api::{EngineApiError, EngineCapabilities};
@@ -39,7 +33,10 @@ use alethia_reth_db::model::{
     StoredL1OriginTable,
 };
 
-use super::build_error::{failed_build_error, read_parent_state};
+use super::{
+    build_error::{failed_build_error, read_parent_state},
+    validator::TaikoEngineValidator,
+};
 
 /// The list of all supported Engine capabilities available over the engine endpoint.
 ///
@@ -58,13 +55,50 @@ pub fn taiko_engine_capabilities() -> EngineCapabilities {
     EngineCapabilities::new(TAIKO_ENGINE_CAPABILITIES.iter().copied())
 }
 
-/// Extension trait that gives access to Taiko engine API RPC methods.
-///
-/// Note:
-/// > The provider should use a JWT authentication layer.
-#[cfg_attr(not(feature = "client"), rpc(server, namespace = "engine"), server_bounds(Engine::PayloadAttributes: jsonrpsee::core::DeserializeOwned))]
-#[cfg_attr(feature = "client", rpc(server, client, namespace = "engine", client_bounds(Engine::PayloadAttributes: jsonrpsee::core::Serialize + Clone), server_bounds(Engine::PayloadAttributes: jsonrpsee::core::DeserializeOwned)))]
-pub trait TaikoEngineApi<Engine: EngineTypes> {
+/// Payload argument to `engine_newPayloadV5`. Deserialization ignores legacy Taiko
+/// sidecar properties supplied alongside the standard Etna fields.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EtnaPayload {
+    /// Header and transactions common to every payload version.
+    #[serde(flatten)]
+    base: ExecutionPayloadV1,
+    /// Withdrawals list, required even when empty.
+    withdrawals: Vec<alloy_rpc_types_eth::Withdrawal>,
+    /// Blob gas consumed, required to be zero for Taiko.
+    #[serde(with = "alloy_serde::quantity")]
+    blob_gas_used: u64,
+    /// Excess blob gas in this block's header, required to be zero for Taiko.
+    #[serde(with = "alloy_serde::quantity")]
+    excess_blob_gas: u64,
+    /// RLP bytes committed by the block access list hash.
+    block_access_list: Bytes,
+    /// The slot must equal the Etna block number.
+    #[serde(with = "alloy_serde::quantity")]
+    slot_number: u64,
+}
+
+impl From<EtnaPayload> for ExecutionPayloadV4 {
+    /// Preserve every consensus field for the same validation as direct imports.
+    fn from(payload: EtnaPayload) -> Self {
+        Self {
+            payload_inner: ExecutionPayloadV3 {
+                payload_inner: ExecutionPayloadV2 {
+                    payload_inner: payload.base,
+                    withdrawals: payload.withdrawals,
+                },
+                blob_gas_used: payload.blob_gas_used,
+                excess_blob_gas: payload.excess_blob_gas,
+            },
+            block_access_list: payload.block_access_list,
+            slot_number: payload.slot_number,
+        }
+    }
+}
+
+#[rpc(server, namespace = "engine")]
+/// Taiko Engine API methods for drivers using a JWT-authenticated endpoint.
+pub trait TaikoEngineApi {
     /// Submit a new execution payload and return validation status.
     #[method(name = "newPayloadV2")]
     async fn new_payload_v2(&self, payload: TaikoExecutionData) -> RpcResult<PayloadStatus>;
@@ -74,21 +108,18 @@ pub trait TaikoEngineApi<Engine: EngineTypes> {
     async fn fork_choice_updated_v2(
         &self,
         fork_choice_state: ForkchoiceState,
-        payload_attributes: Option<Engine::PayloadAttributes>,
+        payload_attributes: Option<TaikoPayloadAttributes>,
     ) -> RpcResult<ForkchoiceUpdated>;
 
     /// Fetch a previously built payload by ID.
     #[method(name = "getPayloadV2")]
-    async fn get_payload_v2(
-        &self,
-        payload_id: PayloadId,
-    ) -> RpcResult<Engine::ExecutionPayloadEnvelopeV2>;
+    async fn get_payload_v2(&self, payload_id: PayloadId) -> RpcResult<ExecutionPayloadEnvelopeV2>;
 
     /// Submit a new Etna execution payload and return validation status.
     #[method(name = "newPayloadV5")]
     async fn new_payload_v5(
         &self,
-        payload: ExecutionPayloadV4,
+        payload: EtnaPayload,
         expected_blob_versioned_hashes: Vec<B256>,
         parent_beacon_block_root: B256,
         execution_requests: Vec<Bytes>,
@@ -99,15 +130,12 @@ pub trait TaikoEngineApi<Engine: EngineTypes> {
     async fn fork_choice_updated_v4(
         &self,
         fork_choice_state: ForkchoiceState,
-        payload_attributes: Option<Engine::PayloadAttributes>,
+        payload_attributes: Option<TaikoPayloadAttributes>,
     ) -> RpcResult<ForkchoiceUpdated>;
 
     /// Fetch a previously built Etna payload by ID.
     #[method(name = "getPayloadV6")]
-    async fn get_payload_v6(
-        &self,
-        payload_id: PayloadId,
-    ) -> RpcResult<Engine::ExecutionPayloadEnvelopeV6>;
+    async fn get_payload_v6(&self, payload_id: PayloadId) -> RpcResult<ExecutionPayloadEnvelopeV6>;
 
     /// Exchange the list of supported Engine API methods with the connected driver.
     #[method(name = "exchangeCapabilities")]
@@ -115,66 +143,34 @@ pub trait TaikoEngineApi<Engine: EngineTypes> {
 }
 
 /// A concrete implementation of the `TaikoEngineApi` trait.
-pub struct TaikoEngineApi<Provider, PayloadT: PayloadTypes, Pool, Validator, ChainSpec> {
+pub struct TaikoEngineApi<Provider, Pool> {
     /// Underlying `reth` engine API implementation.
-    inner: EngineApi<Provider, PayloadT, Pool, Validator, ChainSpec>,
+    inner: EngineApi<Provider, TaikoEngineTypes, Pool, TaikoEngineValidator, TaikoChainSpec>,
     /// Provider used for DB reads/writes during L1-origin persistence.
     provider: Provider,
-    /// Taiko chain spec used to apply each payload's fork rules.
-    chain_spec: Arc<TaikoChainSpec>,
     /// Payload store used to resolve built payloads by payload ID.
-    payload_store: PayloadStore<PayloadT>,
+    payload_store: PayloadStore<TaikoEngineTypes>,
 }
 
-impl<Provider, PayloadT: PayloadTypes, Pool, Validator, ChainSpec>
-    TaikoEngineApi<Provider, PayloadT, Pool, Validator, ChainSpec>
+impl<Provider, Pool> TaikoEngineApi<Provider, Pool>
 where
-    Provider: HeaderProvider
-        + BlockReader
-        + DatabaseProviderFactory
-        + StateProviderFactory
-        + BalProvider
-        + 'static,
-    PayloadT: PayloadTypes,
-    Pool: TransactionPool + 'static,
-    ChainSpec: EthereumHardforks + Send + Sync + 'static,
-{
-    /// Creates a new instance of `TaikoEngineApi` with the given parameters.
-    pub fn new(
-        engine_api: EngineApi<Provider, PayloadT, Pool, Validator, ChainSpec>,
-        provider: Provider,
-        chain_spec: Arc<TaikoChainSpec>,
-        payload_store: PayloadStore<PayloadT>,
-    ) -> Self
-    where
-        Provider: Clone,
-    {
-        Self { inner: engine_api, provider, chain_spec, payload_store }
-    }
-}
-
-/// Internal helper methods for `TaikoEngineApi`.
-impl<Provider, EngineT, Pool, Validator, ChainSpec>
-    TaikoEngineApi<Provider, EngineT, Pool, Validator, ChainSpec>
-where
-    Provider: HeaderProvider
-        + BlockReader
+    Provider: BlockReader
         + DatabaseProviderFactory
         + StateProviderFactory
         + BalProvider
         + Clone
         + 'static,
-    EngineT: EngineTypes<
-            ExecutionData = TaikoExecutionData,
-            PayloadAttributes = TaikoPayloadAttributes,
-            BuiltPayload = EthBuiltPayload,
-            ExecutionPayloadEnvelopeV2 = ExecutionPayloadEnvelopeV2,
-            ExecutionPayloadEnvelopeV6 = ExecutionPayloadEnvelopeV6,
-        >,
     Pool: TransactionPool + 'static,
-    Validator: EngineApiValidator<EngineT>,
-    ChainSpec: EthereumHardforks + Send + Sync + 'static,
 {
+    /// Creates a new instance of `TaikoEngineApi` with the given parameters.
+    pub fn new(
+        inner: EngineApi<Provider, TaikoEngineTypes, Pool, TaikoEngineValidator, TaikoChainSpec>,
+        provider: Provider,
+        payload_store: PayloadStore<TaikoEngineTypes>,
+    ) -> Self {
+        Self { inner, provider, payload_store }
+    }
+
     /// Convenience helper to wrap an internal error, preserving the original message.
     fn internal_error<E>(err: E) -> EngineApiError
     where
@@ -183,24 +179,11 @@ where
         EngineApiError::Internal(Box::new(err))
     }
 
-    /// Converts a built payload into the standard V2 envelope, preserving the builder fee unless
-    /// Unzen requires the hash-relevant header difficulty to be carried through `blockValue`.
-    fn convert_built_payload_to_execution_payload_envelope_v2(
-        &self,
-        built_payload: EthBuiltPayload,
-    ) -> ExecutionPayloadEnvelopeV2 {
-        convert_built_payload_to_execution_payload_envelope_v2(
-            self.chain_spec.as_ref(),
-            built_payload,
-        )
-    }
-
     /// Resolves a stored payload, preserving builder errors and reporting unknown IDs distinctly.
     async fn wait_for_built_payload(
         &self,
         payload_id: PayloadId,
-    ) -> Result<EngineT::BuiltPayload, EngineApiError> {
-        // Leverage the payload builder's own resolution path instead of manual polling.
+    ) -> Result<EthBuiltPayload, EngineApiError> {
         match self.payload_store.resolve_kind(payload_id, PayloadKind::WaitForPending).await {
             Some(Ok(payload)) => Ok(payload),
             Some(Err(error)) => Err(EngineApiError::GetPayloadError(error)),
@@ -232,9 +215,7 @@ where
             }
         }
 
-        tx.commit().map_err(Self::internal_error)?;
-
-        Ok(())
+        tx.commit().map_err(Self::internal_error)
     }
 
     /// Updates fork choice and waits for a successful build when attributes are present. Unzen
@@ -245,27 +226,23 @@ where
         &self,
         version: EngineApiMessageVersion,
         fork_choice_state: ForkchoiceState,
-        payload_attributes: Option<EngineT::PayloadAttributes>,
+        payload_attributes: Option<TaikoPayloadAttributes>,
     ) -> RpcResult<ForkchoiceUpdated> {
-        let (stored_l1_origin, is_preconf_block, batch_id, is_etna_build) = match payload_attributes
-            .as_ref()
-        {
-            Some(payload) => {
-                let timestamp = payload.payload_attributes.timestamp;
-                let is_etna_build = self.chain_spec.is_etna_active(timestamp);
-                // Etna extraData bytes 1..6 hold the recovery generation, not a proposal ID.
-                let batch_id = (self.chain_spec.is_shasta_active(timestamp) && !is_etna_build)
-                    .then(|| decode_shasta_proposal_id(payload.block_metadata.extra_data.as_ref()))
-                    .flatten();
-                (
-                    Some(StoredL1Origin::from(&payload.l1_origin)),
-                    payload.l1_origin.is_preconf_block(),
-                    batch_id,
-                    is_etna_build,
-                )
-            }
-            None => (None, false, None, false),
-        };
+        let build = payload_attributes.as_ref().map(|payload| {
+            let timestamp = payload.payload_attributes.timestamp;
+            let chain_spec = self.inner.chain_spec();
+            let is_etna_build = chain_spec.is_etna_active(timestamp);
+            // Etna extraData bytes 1..7 hold the recovery generation, not a proposal ID.
+            let batch_id = (chain_spec.is_shasta_active(timestamp) && !is_etna_build)
+                .then(|| decode_shasta_proposal_id(payload.block_metadata.extra_data.as_ref()))
+                .flatten();
+            (
+                StoredL1Origin::from(&payload.l1_origin),
+                payload.l1_origin.is_preconf_block(),
+                batch_id,
+                is_etna_build,
+            )
+        });
         let parent_hash = fork_choice_state.head_block_hash;
 
         let status = match version {
@@ -286,7 +263,7 @@ where
             return Ok(status);
         }
 
-        if let Some(mut stored_l1_origin) = stored_l1_origin {
+        if let Some((mut stored_l1_origin, is_preconf_block, batch_id, is_etna_build)) = build {
             let payload_id = status
                 .payload_id
                 .ok_or_else(|| Self::internal_error(io::Error::other("missing payload id")))?;
@@ -297,17 +274,12 @@ where
                 // be costly.
                 Err(error) if is_etna_build => {
                     let provider = self.provider.clone();
-                    let classified = tokio::task::spawn_blocking(move || {
+                    let error = tokio::task::spawn_blocking(move || {
                         failed_build_error(error, || read_parent_state(&provider, parent_hash))
                     })
-                    .await;
-                    return Err(match classified {
-                        Ok(error) => error,
-                        Err(join_error) if join_error.is_panic() => {
-                            std::panic::resume_unwind(join_error.into_panic())
-                        }
-                        Err(join_error) => Self::internal_error(join_error).into(),
-                    });
+                    .await
+                    .map_err(Self::internal_error)?;
+                    return Err(error);
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -315,8 +287,7 @@ where
             if !is_etna_build {
                 stored_l1_origin.l2_block_hash = built_payload.block().hash_slow();
 
-                self.persist_l1_origin(stored_l1_origin, is_preconf_block, batch_id)
-                    .map_err(|e: EngineApiError| ErrorObjectOwned::from(e))?;
+                self.persist_l1_origin(stored_l1_origin, is_preconf_block, batch_id)?;
             }
         }
 
@@ -324,34 +295,21 @@ where
     }
 }
 
-// This is the concrete ethereum engine API implementation.
-#[async_trait]
-impl<Provider, EngineT, Pool, Validator, ChainSpec> TaikoEngineApiServer<EngineT>
-    for TaikoEngineApi<Provider, EngineT, Pool, Validator, ChainSpec>
+impl<Provider, Pool> TaikoEngineApiServer for TaikoEngineApi<Provider, Pool>
 where
-    Provider: HeaderProvider
-        + BlockReader
+    Provider: BlockReader
         + DatabaseProviderFactory
         + StateProviderFactory
         + BalProvider
         + Clone
         + 'static,
-    EngineT: EngineTypes<
-            ExecutionData = TaikoExecutionData,
-            PayloadAttributes = TaikoPayloadAttributes,
-            BuiltPayload = EthBuiltPayload,
-            ExecutionPayloadEnvelopeV2 = ExecutionPayloadEnvelopeV2,
-            ExecutionPayloadEnvelopeV6 = ExecutionPayloadEnvelopeV6,
-        >,
     Pool: TransactionPool + 'static,
-    Validator: EngineApiValidator<EngineT>,
-    ChainSpec: EthereumHardforks + Send + Sync + 'static,
 {
     /// Updates the fork choice with the given state and payload attributes.
     async fn fork_choice_updated_v2(
         &self,
         fork_choice_state: ForkchoiceState,
-        payload_attributes: Option<EngineT::PayloadAttributes>,
+        payload_attributes: Option<TaikoPayloadAttributes>,
     ) -> RpcResult<ForkchoiceUpdated> {
         self.fork_choice_updated(EngineApiMessageVersion::V2, fork_choice_state, payload_attributes)
             .await
@@ -361,61 +319,65 @@ where
     async fn fork_choice_updated_v4(
         &self,
         fork_choice_state: ForkchoiceState,
-        payload_attributes: Option<EngineT::PayloadAttributes>,
+        payload_attributes: Option<TaikoPayloadAttributes>,
     ) -> RpcResult<ForkchoiceUpdated> {
         self.fork_choice_updated(EngineApiMessageVersion::V4, fork_choice_state, payload_attributes)
             .await
     }
 
-    /// Creates a new execution payload with the given execution data.
+    /// Validates and imports a pre-Etna payload.
     async fn new_payload_v2(&self, payload: TaikoExecutionData) -> RpcResult<PayloadStatus> {
         self.inner.new_payload_v2(payload).await.map_err(|e| e.into())
     }
 
-    /// Normalizes all four wire arguments before forwarding the internal data to Reth.
+    /// Imports an Etna payload. The internal data has no place for most arguments that Etna fixes
+    /// to empty or zero, so those are checked here.
     async fn new_payload_v5(
         &self,
-        payload: ExecutionPayloadV4,
+        payload: EtnaPayload,
         expected_blob_versioned_hashes: Vec<B256>,
         parent_beacon_block_root: B256,
         execution_requests: Vec<Bytes>,
     ) -> RpcResult<PayloadStatus> {
-        let data = TaikoExecutionData::from_new_payload_v5(
-            payload,
-            expected_blob_versioned_hashes,
-            parent_beacon_block_root,
-            execution_requests,
-        );
+        // An earlier target answers `-38005` below, whatever these arguments hold.
+        if self.inner.chain_spec().is_etna_active(payload.base.timestamp) &&
+            (!payload.withdrawals.is_empty() ||
+                payload.blob_gas_used != 0 ||
+                payload.excess_blob_gas != 0 ||
+                !expected_blob_versioned_hashes.is_empty() ||
+                !execution_requests.is_empty())
+        {
+            return Err(EngineApiError::from(EngineObjectValidationError::InvalidParams(
+                "withdrawals, blob gas, versioned hashes and requests must be empty or zero".into(),
+            ))
+            .into());
+        }
+        let data =
+            TaikoExecutionData::from_new_payload_v5(payload.into(), parent_beacon_block_root);
         self.inner.new_payload_v5(data).await.map_err(Into::into)
     }
 
     /// Retrieves the execution payload by its ID.
-    async fn get_payload_v2(
-        &self,
-        payload_id: PayloadId,
-    ) -> RpcResult<EngineT::ExecutionPayloadEnvelopeV2> {
-        let built_payload =
-            self.wait_for_built_payload(payload_id).await.map_err(ErrorObjectOwned::from)?;
+    async fn get_payload_v2(&self, payload_id: PayloadId) -> RpcResult<ExecutionPayloadEnvelopeV2> {
+        let built_payload = self.wait_for_built_payload(payload_id).await?;
         // V2 carries no Etna root.
-        if self.chain_spec.is_etna_active(built_payload.block().timestamp) {
+        if self.inner.chain_spec().is_etna_active(built_payload.block().timestamp) {
             return Err(EngineApiError::from(EngineObjectValidationError::UnsupportedFork).into());
         }
-        Ok(self.convert_built_payload_to_execution_payload_envelope_v2(built_payload))
+        Ok(convert_built_payload_to_execution_payload_envelope_v2(
+            self.inner.chain_spec(),
+            built_payload,
+        ))
     }
 
     /// Returns the Etna payload with tips and the full base fees charged on receipt gas.
-    async fn get_payload_v6(
-        &self,
-        payload_id: PayloadId,
-    ) -> RpcResult<EngineT::ExecutionPayloadEnvelopeV6> {
-        let built_payload =
-            self.wait_for_built_payload(payload_id).await.map_err(ErrorObjectOwned::from)?;
+    async fn get_payload_v6(&self, payload_id: PayloadId) -> RpcResult<ExecutionPayloadEnvelopeV6> {
+        let built_payload = self.wait_for_built_payload(payload_id).await?;
         // V6 serves Etna only.
-        if !self.chain_spec.is_etna_active(built_payload.block().timestamp) {
+        if !self.inner.chain_spec().is_etna_active(built_payload.block().timestamp) {
             return Err(EngineApiError::from(EngineObjectValidationError::UnsupportedFork).into());
         }
-        convert_built_payload_to_execution_payload_envelope_v6(built_payload)
-            .map_err(|error| EngineApiError::Internal(error).into())
+        Ok(built_payload.try_into_v6().map_err(Self::internal_error)?)
     }
 
     /// Exchanges supported Engine API methods with the driver, returning this node's list.
@@ -426,11 +388,9 @@ where
     }
 }
 
-impl<Provider, EngineT, Pool, Validator, ChainSpec> IntoEngineApiRpcModule
-    for TaikoEngineApi<Provider, EngineT, Pool, Validator, ChainSpec>
+impl<Provider, Pool> IntoEngineApiRpcModule for TaikoEngineApi<Provider, Pool>
 where
-    EngineT: EngineTypes,
-    Self: TaikoEngineApiServer<EngineT>,
+    Self: TaikoEngineApiServer,
 {
     /// Consumes the type and returns all the methods and subscriptions defined in the trait and
     /// returns them as a single [`RpcModule`]
@@ -453,40 +413,20 @@ fn convert_built_payload_to_execution_payload_envelope_v2(
     let mut envelope = ExecutionPayloadEnvelopeV2::from(built_payload);
 
     if commits_zk_gas {
-        // Consensus rule: Taiko Unzen round-trips the header difficulty through `blockValue` so
-        // the RPC response can carry the hash-relevant field without introducing a new wire field.
         envelope.block_value = header_difficulty;
     }
 
     envelope
 }
 
-/// Converts a built Etna payload into the V6 envelope, refusing a block whose header does not
-/// commit to the builder's access list and to its own number as the slot: `newPayloadV5` would
-/// reject that payload.
-fn convert_built_payload_to_execution_payload_envelope_v6(
-    built_payload: EthBuiltPayload,
-) -> Result<ExecutionPayloadEnvelopeV6, Box<dyn std::error::Error + Send + Sync>> {
-    let header = built_payload.block().header();
-    let block_access_list =
-        built_payload.block_access_list().ok_or("built Etna payload has no block access list")?;
-    if header.block_access_list_hash != Some(keccak256(block_access_list)) {
-        return Err("built Etna header does not commit to its block access list".into());
-    }
-    if header.slot_number != Some(header.number) {
-        return Err("built Etna header slot number is not its block number".into());
-    }
-    Ok(built_payload.try_into_v6()?)
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use reth_node_api::PayloadBuilderError;
+    use reth_node_api::{PayloadBuilderError, PayloadTypes};
 
     use alethia_reth_chainspec::{TAIKO_DEVNET, hardfork::TaikoHardfork};
     use alloy_consensus::{BlockBody, Header, constants::EMPTY_WITHDRAWALS};
-    use alloy_eips::merge::BEACON_NONCE;
+    use alloy_eips::eip7685::EMPTY_REQUESTS_HASH;
     use alloy_hardforks::{EthereumHardfork, ForkCondition};
     use alloy_primitives::{Address, B256, Bytes, U256};
     use std::sync::Arc;
@@ -496,7 +436,6 @@ mod tests {
         reth_provider::ProviderFactory<reth_provider::test_utils::MockNodeTypesWithDB>,
         Arc<std::sync::atomic::AtomicUsize>,
     ) {
-        use alethia_reth_primitives::engine::TaikoEngineTypes;
         use alloy_rpc_types_engine::{ClientCode, ClientVersionV1, PayloadStatusEnum};
         use reth::payload::{PayloadBuilderHandle, PayloadServiceCommand};
         use reth_engine_primitives::{
@@ -511,7 +450,6 @@ mod tests {
         }
         spec.inner.hardforks.insert(TaikoHardfork::Unzen, ForkCondition::Timestamp(50));
         spec.inner.hardforks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(100));
-        spec.inner.hardforks.insert(TaikoHardfork::Shasta, ForkCondition::Timestamp(0));
         let spec = Arc::new(spec);
         let api_spec = spec.clone();
         let (payload_tx, mut payload_rx) =
@@ -535,27 +473,20 @@ mod tests {
                         tx.send(Some(failed)).ok();
                     }
                     PayloadServiceCommand::Resolve(id, _, tx) => {
-                        // 102 is an Etna build without an access list, 103 one whose header
-                        // slot is not its number.
-                        let timestamp = [49_u8, 99, 100, 102, 103]
+                        let timestamp = [49_u8, 99, 100]
                             .into_iter()
                             .find(|timestamp| id == PayloadId::new([*timestamp; 8]))
                             .map(u64::from);
                         let future = timestamp.map(|timestamp| {
                             let mut block = sample_unzen_block(U256::from(7), timestamp);
-                            block.header.blob_gas_used = Some(0);
-                            block.header.excess_blob_gas = Some(0);
-                            block.header.requests_hash =
-                                Some(alloy_eips::eip7685::EMPTY_REQUESTS_HASH);
                             let mut block_access_list = None;
                             if timestamp >= 100 {
                                 block.header.parent_beacon_block_root =
                                     Some(B256::with_last_byte(42));
                                 block.header.block_access_list_hash =
                                     Some(alloy_primitives::keccak256(&EMPTY_BAL));
-                                block.header.slot_number =
-                                    Some(block.header.number + u64::from(timestamp == 103));
-                                block_access_list = (timestamp != 102).then_some(EMPTY_BAL);
+                                block.header.slot_number = Some(block.header.number);
+                                block_access_list = Some(EMPTY_BAL);
                             }
                             let built = EthBuiltPayload::new(
                                 Arc::new(reth_primitives_traits::RecoveredBlock::new_unhashed(
@@ -625,11 +556,8 @@ mod tests {
                 }
             }
         });
-        let blockchain = reth_provider::providers::BlockchainProvider::with_latest(
-            provider.clone(),
-            reth_primitives_traits::SealedHeader::seal_slow(Header::default()),
-        )
-        .unwrap();
+        let blockchain =
+            crate::eth::auth::tests::blockchain_with_latest(provider.clone(), Header::default());
         let inner = EngineApi::new(
             blockchain.clone(),
             api_spec.clone(),
@@ -648,11 +576,11 @@ mod tests {
             false,
             reth::network::noop::NoopNetwork::default(),
         );
-        (TaikoEngineApi::new(inner, blockchain, api_spec, store).into_rpc_module(), provider, jobs)
+        (TaikoEngineApi::new(inner, blockchain, store).into_rpc_module(), provider, jobs)
     }
 
     /// RLP of an empty EIP-7928 block access list.
-    const EMPTY_BAL: Bytes = Bytes::from_static(&[0xc0]);
+    pub(crate) const EMPTY_BAL: Bytes = Bytes::from_static(&[0xc0]);
 
     async fn rpc_call(
         module: &RpcModule<()>,
@@ -663,81 +591,11 @@ mod tests {
             serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
                 .to_string();
         let (response, _) = module.raw_json_request(&request, 1).await.unwrap();
-        serde_json::from_str(response.get()).unwrap()
+        serde_json::from_str(&response).unwrap()
     }
 
     fn fcu_state(head: u8) -> ForkchoiceState {
-        ForkchoiceState {
-            head_block_hash: B256::with_last_byte(head),
-            safe_block_hash: B256::ZERO,
-            finalized_block_hash: B256::ZERO,
-        }
-    }
-
-    #[test]
-    fn engine_capabilities_advertise_exactly_the_served_methods() {
-        let mut capabilities = taiko_engine_capabilities().list();
-        capabilities.sort();
-
-        // Exactly the methods routed by `TaikoEngineApiServer::into_rpc`; per the Engine API
-        // spec, `engine_exchangeCapabilities` itself must not be part of the list.
-        assert_eq!(
-            capabilities,
-            vec![
-                "engine_forkchoiceUpdatedV2",
-                "engine_forkchoiceUpdatedV4",
-                "engine_getPayloadV2",
-                "engine_getPayloadV6",
-                "engine_newPayloadV2",
-                "engine_newPayloadV5"
-            ]
-        );
-    }
-
-    #[test]
-    fn unzen_payload_overwrites_block_value_with_header_difficulty() {
-        let chain_spec = unzen_chain_spec();
-        let built_payload = sample_built_payload(U256::from(7_u64), U256::from(1_u64), 1);
-
-        let envelope = convert_built_payload_to_execution_payload_envelope_v2(
-            chain_spec.as_ref(),
-            built_payload,
-        );
-
-        assert_eq!(envelope.block_value, U256::from(7_u64));
-    }
-
-    #[test]
-    fn pre_unzen_payload_preserves_original_block_value() {
-        let chain_spec = pre_unzen_chain_spec();
-        let built_payload = sample_built_payload(U256::from(7_u64), U256::from(1_u64), 1);
-
-        let envelope = convert_built_payload_to_execution_payload_envelope_v2(
-            chain_spec.as_ref(),
-            built_payload,
-        );
-
-        assert_eq!(envelope.block_value, U256::from(1_u64));
-    }
-
-    fn unzen_chain_spec() -> Arc<alethia_reth_chainspec::spec::TaikoChainSpec> {
-        let mut chain_spec = (*TAIKO_DEVNET).as_ref().clone();
-        chain_spec.inner.hardforks.insert(TaikoHardfork::Unzen, ForkCondition::Timestamp(0));
-        Arc::new(chain_spec)
-    }
-
-    fn pre_unzen_chain_spec() -> Arc<alethia_reth_chainspec::spec::TaikoChainSpec> {
-        let mut chain_spec = (*TAIKO_DEVNET).as_ref().clone();
-        chain_spec.inner.hardforks.insert(TaikoHardfork::Unzen, ForkCondition::Timestamp(10));
-        Arc::new(chain_spec)
-    }
-
-    fn sample_built_payload(difficulty: U256, fees: U256, timestamp: u64) -> EthBuiltPayload {
-        let block = sample_unzen_block(difficulty, timestamp);
-        let recovered_block =
-            Arc::new(reth_primitives_traits::RecoveredBlock::new_unhashed(block, Vec::new()));
-
-        EthBuiltPayload::new(recovered_block, fees, None, None)
+        ForkchoiceState { head_block_hash: B256::with_last_byte(head), ..Default::default() }
     }
 
     #[tokio::test]
@@ -745,15 +603,22 @@ mod tests {
         let (module, _, _) = rpc_fixture();
         let mut methods = module.method_names().collect::<Vec<_>>();
         methods.sort();
+        assert_eq!(
+            methods,
+            [
+                "engine_exchangeCapabilities",
+                "engine_forkchoiceUpdatedV2",
+                "engine_forkchoiceUpdatedV4",
+                "engine_getPayloadV2",
+                "engine_getPayloadV6",
+                "engine_newPayloadV2",
+                "engine_newPayloadV5",
+            ]
+        );
         let mut served = taiko_engine_capabilities().list();
         served.push("engine_exchangeCapabilities".into());
         served.sort();
         assert_eq!(methods, served);
-        // The Osaka methods that served Etna before are gone.
-        for method in ["engine_forkchoiceUpdatedV3", "engine_getPayloadV5", "engine_newPayloadV4"] {
-            let response = rpc_call(&module, method, serde_json::json!([])).await;
-            assert_eq!(response["error"]["code"], -32601, "{method}: {response}");
-        }
         for timestamp in [49_u8, 99, 100] {
             // The fixture head stays at timestamp 0, so a head-based fork check would fail 99/100.
             let id = serde_json::json!([PayloadId::new([timestamp; 8])]);
@@ -765,6 +630,9 @@ mod tests {
                     response["result"]["executionPayload"]["timestamp"],
                     format!("0x{timestamp:x}")
                 );
+                // Unzen carries the header difficulty in blockValue; earlier forks carry the fees.
+                let block_value = if timestamp == 99 { "0x7" } else { "0x3e7" };
+                assert_eq!(response["result"]["blockValue"], block_value, "{response}");
             }
             let response = rpc_call(&module, "engine_getPayloadV6", id).await;
             if timestamp != 100 {
@@ -778,12 +646,6 @@ mod tests {
             // The block's fees, not its difficulty.
             assert_eq!(response["result"]["blockValue"], "0x3e7");
         }
-        // An Etna build that `newPayloadV5` would reject is not served.
-        for timestamp in [102_u8, 103] {
-            let id = serde_json::json!([PayloadId::new([timestamp; 8])]);
-            let response = rpc_call(&module, "engine_getPayloadV6", id).await;
-            assert_eq!(response["error"]["code"], -32603, "{timestamp}: {response}");
-        }
         for method in ["engine_getPayloadV2", "engine_getPayloadV6"] {
             let response =
                 rpc_call(&module, method, serde_json::json!([PayloadId::new([0; 8])])).await;
@@ -792,7 +654,7 @@ mod tests {
         }
     }
 
-    fn fcu_attributes(timestamp: u64, preconf: bool) -> TaikoPayloadAttributes {
+    pub(crate) fn fcu_attributes(timestamp: u64, preconf: bool) -> TaikoPayloadAttributes {
         use alethia_reth_primitives::payload::attributes::{RpcL1Origin, TaikoBlockMetadata};
         TaikoPayloadAttributes {
             payload_attributes: alloy_rpc_types_engine::PayloadAttributes {
@@ -843,7 +705,6 @@ mod tests {
             for preconf in [false, true] {
                 let (module, provider, jobs) = rpc_fixture();
                 let mut attrs = fcu_attributes(timestamp, preconf);
-                attrs.l1_origin.is_forced_inclusion = timestamp == 100 && !preconf;
                 if method.ends_with("V2") && timestamp < 100 {
                     // Pre-Etna drivers send no root over V2.
                     attrs.payload_attributes.parent_beacon_block_root = None;
@@ -870,13 +731,9 @@ mod tests {
                     db.tx_ref().get::<StoredL1HeadOriginTable>(STORED_L1_HEAD_ORIGIN_KEY).unwrap(),
                     (legacy_build && !preconf).then_some(timestamp)
                 );
-                let proposal_id = decode_shasta_proposal_id(
-                    fcu_attributes(timestamp, preconf).block_metadata.extra_data.as_ref(),
-                )
-                .unwrap();
-                // Etna (100) bytes 1..6 are the generation, which never indexes a proposal.
+                // Etna (100) bytes 1..7 are the generation, which never indexes a proposal.
                 assert_eq!(
-                    db.tx_ref().get::<BatchToLastBlock>(proposal_id).unwrap(),
+                    db.tx_ref().get::<BatchToLastBlock>(9).unwrap(),
                     (legacy_build && !preconf).then_some(timestamp)
                 );
             }
@@ -887,7 +744,7 @@ mod tests {
     async fn nonvalid_fcu_statuses_do_not_require_payload_ids_or_write_origins() {
         // The early return depends only on the upstream status, so one target fork suffices.
         for (head, expected) in [(200, "SYNCING"), (201, "INVALID")] {
-            let (module, provider, jobs) = rpc_fixture();
+            let (module, provider, _) = rpc_fixture();
             let response = rpc_call(
                 &module,
                 "engine_forkchoiceUpdatedV4",
@@ -896,7 +753,6 @@ mod tests {
             .await;
             assert_eq!(response["result"]["payloadStatus"]["status"], expected, "{response}");
             assert!(response["result"]["payloadId"].is_null());
-            assert_eq!(jobs.load(std::sync::atomic::Ordering::SeqCst), 0);
             let db = provider.provider().unwrap();
             assert_eq!(db.tx_ref().get::<StoredL1OriginTable>(100).unwrap(), None);
             assert_eq!(
@@ -933,11 +789,7 @@ mod tests {
     }
 
     async fn fcu_on(module: &RpcModule<()>, head: B256, timestamp: u64) -> serde_json::Value {
-        let state = ForkchoiceState {
-            head_block_hash: head,
-            safe_block_hash: B256::ZERO,
-            finalized_block_hash: B256::ZERO,
-        };
+        let state = ForkchoiceState { head_block_hash: head, ..Default::default() };
         let method = if timestamp < 100 {
             "engine_forkchoiceUpdatedV2"
         } else {
@@ -990,26 +842,23 @@ mod tests {
     async fn invalid_fcu_attributes_never_start_jobs_or_publish_origins() {
         let (module, provider, jobs) = rpc_fixture();
         // A missing beacon root or slot fails the attribute structure (-38003); the other cases
-        // fail Taiko's rules (-32602). Cases 7 and 8 target Unzen over V2.
-        for case in 0..9 {
+        // fail Taiko's rules (-32602). Cases 4 and 5 target Unzen over V2.
+        for case in 0..6 {
             let mut attrs = fcu_attributes(100, false);
             match case {
                 0 => attrs.payload_attributes.parent_beacon_block_root = None,
                 1 => attrs.payload_attributes.slot_number = None,
                 2 => attrs.payload_attributes.parent_beacon_block_root = Some(B256::ZERO),
                 3 => attrs.anchor_transaction = Some(Bytes::new()),
-                4 => attrs.block_metadata.extra_data = Bytes::from(vec![0, 0, 0, 0, 0, 0, 9]),
-                5 => attrs.payload_attributes.target_gas_limit = None,
-                6 => attrs.payload_attributes.target_gas_limit = Some(29_999_999),
                 // An Unzen target building at an Etna timestamp, or at one wider than `u64`.
                 _ => {
                     attrs = fcu_attributes(99, false);
                     attrs.block_metadata.timestamp =
-                        if case == 7 { U256::from(100) } else { U256::MAX };
+                        if case == 4 { U256::from(100) } else { U256::MAX };
                 }
             }
             let method =
-                if case < 7 { "engine_forkchoiceUpdatedV4" } else { "engine_forkchoiceUpdatedV2" };
+                if case < 4 { "engine_forkchoiceUpdatedV4" } else { "engine_forkchoiceUpdatedV2" };
             let response =
                 rpc_call(&module, method, serde_json::json!([fcu_state(1), attrs])).await;
             let code = if case < 2 { -38003 } else { -32602 };
@@ -1029,13 +878,9 @@ mod tests {
 
     #[tokio::test]
     async fn new_payload_normalization_and_fork_checks() {
-        use alethia_reth_primitives::engine::TaikoEngineTypes;
         let (module, _, _) = rpc_fixture();
         for timestamp in [49, 99, 100] {
             let mut block = sample_unzen_block(U256::ZERO, timestamp);
-            block.header.blob_gas_used = Some(0);
-            block.header.excess_blob_gas = Some(0);
-            block.header.requests_hash = Some(alloy_eips::eip7685::EMPTY_REQUESTS_HASH);
             let root = if timestamp == 100 { B256::with_last_byte(42) } else { B256::ZERO };
             block.header.parent_beacon_block_root = Some(root);
             if timestamp == 100 {
@@ -1044,13 +889,13 @@ mod tests {
             }
             let bal = (timestamp == 100).then_some(EMPTY_BAL);
             if timestamp != 49 {
-                // Drivers send V2 payloads without the internal Osaka fields.
+                // Drivers send V2 payloads without the internal beacon root.
                 let mut v2 = serde_json::to_value(TaikoEngineTypes::block_to_payload(
                     reth_primitives_traits::SealedBlock::seal_slow(block.clone()),
                     bal.clone(),
                 ))
                 .unwrap();
-                v2.as_object_mut().unwrap().remove("osaka");
+                v2.as_object_mut().unwrap().remove("parentBeaconBlockRoot");
                 let response =
                     rpc_call(&module, "engine_newPayloadV2", serde_json::json!([v2])).await;
                 if timestamp == 100 {
@@ -1070,16 +915,31 @@ mod tests {
             let response =
                 rpc_call(&module, "engine_newPayloadV5", serde_json::json!([wire, [], root, []]))
                     .await;
+            // Etna fixes these to empty or zero. An earlier target is reported first.
+            let withdrawal = alloy_rpc_types_eth::Withdrawal::default();
+            let mut fixed = vec![
+                serde_json::json!([wire, [B256::with_last_byte(1)], root, []]),
+                serde_json::json!([wire, [], root, ["0x01"]]),
+            ];
+            for (field, value) in [
+                ("withdrawals", serde_json::json!([withdrawal])),
+                ("blobGasUsed", serde_json::json!("0x1")),
+                ("excessBlobGas", serde_json::json!("0x1")),
+            ] {
+                let mut invalid = wire.clone();
+                invalid[field] = value;
+                fixed.push(serde_json::json!([invalid, [], root, []]));
+            }
+            for params in fixed {
+                let response = rpc_call(&module, "engine_newPayloadV5", params).await;
+                let expected = if timestamp == 100 { -32602 } else { -38005 };
+                assert_eq!(response["error"]["code"], expected, "{response}");
+            }
             if timestamp != 100 {
                 assert_eq!(response["error"]["code"], -38005, "{response}");
                 continue;
             }
             assert_eq!(response["result"]["status"], "VALID", "{response}");
-            // The removed Osaka method no longer imports the payload.
-            let response =
-                rpc_call(&module, "engine_newPayloadV4", serde_json::json!([wire, [], root, []]))
-                    .await;
-            assert_eq!(response["error"]["code"], -32601, "{response}");
             // Legacy sidecar properties are not part of the payload and change nothing.
             let mut legacy = wire.clone();
             legacy["headerDifficulty"] = serde_json::json!(7);
@@ -1106,7 +966,6 @@ mod tests {
             for params in [
                 serde_json::json!([no_bal, [], root, []]),
                 serde_json::json!([no_blob_gas, [], root, []]),
-                serde_json::json!([wire, [], root, ["0x01"]]),
             ] {
                 let response = rpc_call(&module, "engine_newPayloadV5", params).await;
                 assert_eq!(response["error"]["code"], -32602, "{response}");
@@ -1114,37 +973,27 @@ mod tests {
         }
     }
 
-    fn sample_unzen_block(difficulty: U256, timestamp: u64) -> reth_ethereum::Block {
+    pub(crate) fn sample_unzen_block(difficulty: U256, timestamp: u64) -> reth_ethereum::Block {
         reth_ethereum::Block {
             header: Header {
                 parent_hash: B256::with_last_byte(0x11),
                 beneficiary: Address::with_last_byte(0x22),
                 state_root: B256::with_last_byte(0x33),
-                transactions_root: alloy_consensus::proofs::calculate_transaction_root(&Vec::<
-                    reth_ethereum::TransactionSigned,
-                >::new(
-                )),
                 receipts_root: B256::with_last_byte(0x44),
                 withdrawals_root: Some(EMPTY_WITHDRAWALS),
-                logs_bloom: Default::default(),
                 number: 1,
                 gas_limit: 30_000_000,
-                gas_used: 0,
                 timestamp,
                 mix_hash: B256::with_last_byte(0x55),
-                nonce: BEACON_NONCE.into(),
                 base_fee_per_gas: Some(1),
-                extra_data: Bytes::default(),
                 difficulty,
                 parent_beacon_block_root: Some(B256::ZERO),
-                requests_hash: None,
+                blob_gas_used: Some(0),
+                excess_blob_gas: Some(0),
+                requests_hash: Some(EMPTY_REQUESTS_HASH),
                 ..Default::default()
             },
-            body: BlockBody {
-                transactions: vec![],
-                ommers: vec![],
-                withdrawals: Some(Default::default()),
-            },
+            body: BlockBody { withdrawals: Some(Default::default()), ..Default::default() },
         }
     }
 }

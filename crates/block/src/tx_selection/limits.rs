@@ -2,78 +2,12 @@
 
 use alloy_consensus::transaction::Recovered;
 use alloy_rlp::{encode_list, list_length};
-use core::fmt;
 use flate2::{Compression, write::ZlibEncoder};
 use reth_ethereum_primitives::TransactionSigned;
-use reth_evm::block::{BlockExecutionError, InternalBlockExecutionError};
-use reth_transaction_pool::error::{InvalidPoolTransactionError, PoolTransactionError};
-use std::{
-    error::Error,
-    fmt::{Display, Formatter},
-    io::Write,
-};
+use reth_transaction_pool::error::InvalidPoolTransactionError;
+use std::io::Write;
 
 use super::{ExecutedTxList, TxSelectionConfig};
-
-/// Error raised when the DA size limit would be exceeded.
-#[derive(Debug)]
-struct DaLimitExceeded {
-    /// The DA size that was calculated.
-    size: u64,
-    /// The DA size limit that was exceeded.
-    limit: u64,
-}
-
-impl Display for DaLimitExceeded {
-    /// Formats the DA limit exceeded error message.
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "transaction list DA size {} exceeds limit {}", self.size, self.limit)
-    }
-}
-
-impl Error for DaLimitExceeded {}
-
-impl PoolTransactionError for DaLimitExceeded {
-    /// Indicates that this error does not represent a bad transaction.
-    fn is_bad_transaction(&self) -> bool {
-        false
-    }
-
-    /// Allows downcasting to the concrete error type.
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
-/// Error raised when a transaction does not fit the list's transaction byte budget.
-#[derive(Debug)]
-struct BlockBytesExceeded {
-    /// The transaction byte size that exceeded the budget.
-    size: u64,
-    /// The transaction byte budget that was exceeded.
-    limit: u64,
-}
-
-impl Display for BlockBytesExceeded {
-    /// Formats the byte budget exceeded error message.
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "transaction list byte size {} exceeds limit {}", self.size, self.limit)
-    }
-}
-
-impl Error for BlockBytesExceeded {}
-
-impl PoolTransactionError for BlockBytesExceeded {
-    /// Indicates that this error does not represent a bad transaction.
-    fn is_bad_transaction(&self) -> bool {
-        false
-    }
-
-    /// Allows downcasting to the concrete error type.
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
 
 /// Tracks the observed ratio between actual and estimated DA sizes.
 #[derive(Debug, Clone)]
@@ -100,24 +34,10 @@ const DA_RATIO_SAMPLE_MID_PCT: u64 = 50;
 /// High watermark percentage to sample actual/estimated ratio.
 const DA_RATIO_SAMPLE_HIGH_PCT: u64 = 80;
 
-/// Returns the zlib compression settings used by taiko-client-rs.
-fn zlib_compression() -> Compression {
-    Compression::default()
-}
-
-/// Creates an internal error for when the transaction list invariant is violated.
-pub(super) fn lists_empty_error() -> BlockExecutionError {
-    BlockExecutionError::Internal(InternalBlockExecutionError::msg(
-        "tx selection invariant violated: lists is empty",
-    ))
-}
-
 /// Returns true if we should run a full zlib size check for the candidate.
 fn should_check_zlib_da_size(config: &TxSelectionConfig, estimated_after: u64) -> bool {
     // Inclusive boundary: trigger once we're within guard bytes of the limit.
-    config.da_size_zlib_guard_bytes > 0 &&
-        estimated_after.saturating_add(config.da_size_zlib_guard_bytes) >=
-            config.max_da_bytes_per_list
+    estimated_after.saturating_add(config.da_size_zlib_guard_bytes) >= config.max_da_bytes_per_list
 }
 
 /// Returns the threshold for triggering ratio sampling at the given percentage.
@@ -157,18 +77,13 @@ fn adjusted_estimate(estimated_after: u64, state: &DaRatioState) -> u64 {
 
 /// Returns the zlib-compressed byte length of `rlp_bytes` using the protocol's compression
 /// settings, or `u64::MAX` if compression fails.
-///
-/// This is the single definition of "compressed tx-list size" used for transaction selection
-/// (DA limiting), so every selection path measures the same way.
-pub fn zlib_compressed_len(rlp_bytes: &[u8]) -> u64 {
-    let mut encoder = ZlibEncoder::new(Vec::new(), zlib_compression());
-    if encoder.write_all(rlp_bytes).is_err() {
-        return u64::MAX;
-    }
-    match encoder.finish() {
-        Ok(data) => u64::try_from(data.len()).unwrap_or(u64::MAX),
-        Err(_) => u64::MAX,
-    }
+fn zlib_compressed_len(rlp_bytes: &[u8]) -> u64 {
+    // Same settings as taiko-client-rs.
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(rlp_bytes)
+        .and_then(|()| encoder.finish())
+        .map_or(u64::MAX, |data| data.len() as u64)
 }
 
 /// Returns the zlib-compressed byte size for the list plus the candidate.
@@ -202,14 +117,10 @@ fn exceeds_da_limit(
         return None;
     }
 
-    let mut run_zlib = should_check_zlib_da_size(config, estimated_after);
-    if !run_zlib {
-        run_zlib = adjusted_estimate(estimated_after, state) > limit ||
-            should_sample_ratio(state, estimated_after, limit);
-    }
-
+    let run_zlib = should_check_zlib_da_size(config, estimated_after) ||
+        adjusted_estimate(estimated_after, state) > limit ||
+        should_sample_ratio(state, estimated_after, limit);
     if run_zlib {
-        // This is intentionally late-bound and only triggered near the limit.
         let actual = zlib_tx_list_size_bytes(list, tx);
         update_ratio_state(state, estimated_after, actual, limit);
         if actual > limit {
@@ -220,26 +131,8 @@ fn exceeds_da_limit(
     None
 }
 
-/// Which per-list limits a candidate transaction would exceed if added to a list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ListLimitCheck {
-    /// Whether the list's gas used plus the candidate's gas limit exceeds the per-list gas limit.
-    pub(super) exceeds_gas: bool,
-    /// The DA size (estimated or actual) that exceeds the per-list DA limit, if any.
-    pub(super) exceeds_da: Option<u64>,
-    /// The Etna executionBlock size of the list's transactions plus the candidate, if it exceeds
-    /// [`TxSelectionConfig::max_tx_bytes_per_list`].
-    pub(super) exceeds_bytes: Option<u64>,
-}
-
-impl ListLimitCheck {
-    /// Returns true if the candidate exceeds at least one per-list limit.
-    pub(super) const fn exceeds_any(&self) -> bool {
-        self.exceeds_gas || self.exceeds_da.is_some() || self.exceeds_bytes.is_some()
-    }
-}
-
-/// Returns which per-list limits the list would exceed with the candidate added.
+/// Returns the pool error for the first per-list limit that the list would exceed with the
+/// candidate added, if any: gas, then DA size, then transaction bytes.
 pub(super) fn exceeds_list_limits(
     list: &ExecutedTxList,
     tx: &Recovered<TransactionSigned>,
@@ -248,48 +141,38 @@ pub(super) fn exceeds_list_limits(
     tx_bytes: u64,
     state: &mut DaRatioState,
     config: &TxSelectionConfig,
-) -> ListLimitCheck {
-    let exceeds_gas = tx_gas_limit > list.gas.available(config.gas_limit_per_list);
+) -> Option<InvalidPoolTransactionError> {
+    // Checked first because the check also updates the observed DA ratio.
     let exceeds_da = exceeds_da_limit(list, tx, tx_da_estimated, state, config);
+    if tx_gas_limit > list.gas.available(config.gas_limit_per_list) {
+        return Some(InvalidPoolTransactionError::ExceedsGasLimit(
+            tx_gas_limit,
+            config.gas_limit_per_list,
+        ));
+    }
+    if let Some(size) = exceeds_da {
+        return Some(oversized_error(size, config.max_da_bytes_per_list));
+    }
     let bytes_after = list.total_tx_bytes.saturating_add(tx_bytes);
-    let exceeds_bytes =
-        config.max_tx_bytes_per_list.and_then(|limit| (bytes_after > limit).then_some(bytes_after));
-    ListLimitCheck { exceeds_gas, exceeds_da, exceeds_bytes }
+    config
+        .max_tx_bytes_per_list
+        .filter(|limit| bytes_after > *limit)
+        .map(|limit| oversized_error(bytes_after, limit))
 }
 
-/// Wraps a DA limit error in a pool error for logging and pruning.
-pub(super) fn da_limit_error(size: u64, limit: u64) -> InvalidPoolTransactionError {
-    InvalidPoolTransactionError::Other(Box::new(DaLimitExceeded { size, limit }))
-}
-
-/// Wraps a byte budget error in a pool error that does not mark the transaction as bad.
-pub(super) fn block_bytes_error(size: u64, limit: u64) -> InvalidPoolTransactionError {
-    InvalidPoolTransactionError::Other(Box::new(BlockBytesExceeded { size, limit }))
+/// Returns the pool error for a transaction list of `size` bytes over `limit`. It does not mark
+/// the transaction as bad.
+pub(super) fn oversized_error(size: u64, limit: u64) -> InvalidPoolTransactionError {
+    InvalidPoolTransactionError::OversizedData { size: size as usize, limit: limit as usize }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{Signed, TxLegacy};
+    use crate::{testutil::recovered_tx_with_input, tx_selection::tests::overflow_test_config};
     use alloy_eips::Encodable2718;
-    use alloy_primitives::{Address, B256, Bytes, ChainId, Signature, TxHash, TxKind, U256};
+    use alloy_primitives::{Address, B256, Bytes};
     use op_alloy_flz::tx_estimated_size_fjord_bytes;
-    use reth_transaction_pool::error::PoolError;
-
-    fn make_signed_legacy_tx(input: Bytes) -> TransactionSigned {
-        let tx = TxLegacy {
-            chain_id: Some(ChainId::from(1u64)),
-            nonce: 0,
-            gas_price: 1,
-            gas_limit: 21_000,
-            to: TxKind::Call(Address::ZERO),
-            value: U256::ZERO,
-            input,
-        };
-        let signature = Signature::new(U256::from(1), U256::from(2), false);
-        let signed = Signed::new_unchecked(tx, signature, B256::ZERO);
-        signed.into()
-    }
 
     fn lcg_bytes(len: usize) -> Bytes {
         let mut out = Vec::with_capacity(len);
@@ -304,36 +187,23 @@ mod tests {
     #[test]
     fn zlib_guard_rejects_when_actual_exceeds_limit() {
         let list = ExecutedTxList::default();
-        let mut candidate = None;
-
-        for len in (64..=2048).step_by(64) {
-            let tx = make_signed_legacy_tx(lcg_bytes(len));
-            let estimated = tx_estimated_size_fjord_bytes(&tx.encoded_2718());
-            let recovered = Recovered::new_unchecked(tx, Address::ZERO);
-            let actual = zlib_tx_list_size_bytes(&list, &recovered);
-            if actual > estimated {
-                candidate = Some((recovered, estimated, actual));
-                break;
-            }
-        }
-
-        let (recovered, estimated, actual) =
-            candidate.expect("no tx found where zlib size exceeds estimate");
+        let (recovered, estimated) = (64..=2048)
+            .step_by(64)
+            .find_map(|len| {
+                let tx =
+                    recovered_tx_with_input(Address::ZERO, Address::ZERO, 0, 1, lcg_bytes(len));
+                let estimated = tx_estimated_size_fjord_bytes(&tx.encoded_2718());
+                (zlib_tx_list_size_bytes(&list, &tx) > estimated).then_some((tx, estimated))
+            })
+            .expect("no tx found where zlib size exceeds estimate");
 
         let mut state = DaRatioState::default();
         let mut config = TxSelectionConfig {
-            base_fee: 0,
-            gas_limit_per_list: u64::MAX,
             max_da_bytes_per_list: estimated,
             da_size_zlib_guard_bytes: 1,
-            max_lists: 1,
-            min_tip: 0,
-            locals: vec![],
-            state_seed: B256::ZERO,
-            max_tx_bytes_per_list: None,
+            ..overflow_test_config(1, B256::ZERO)
         };
 
-        assert!(actual > config.max_da_bytes_per_list);
         assert!(exceeds_da_limit(&list, &recovered, estimated, &mut state, &config).is_some());
 
         config.da_size_zlib_guard_bytes = 0;
@@ -343,36 +213,13 @@ mod tests {
     #[test]
     fn zlib_guard_threshold_is_inclusive() {
         let config = TxSelectionConfig {
-            base_fee: 0,
-            gas_limit_per_list: 100,
             max_da_bytes_per_list: 1_000,
             da_size_zlib_guard_bytes: 100,
-            max_lists: 1,
-            min_tip: 0,
-            locals: vec![],
-            state_seed: B256::ZERO,
-            max_tx_bytes_per_list: None,
+            ..overflow_test_config(1, B256::ZERO)
         };
 
         assert!(!should_check_zlib_da_size(&config, 899));
         assert!(should_check_zlib_da_size(&config, 900));
-    }
-
-    #[test]
-    fn block_bytes_error_is_not_a_bad_transaction() {
-        let err = block_bytes_error(124_001, 124_000);
-
-        let InvalidPoolTransactionError::Other(inner) = &err else {
-            panic!("the byte budget error should be a custom pool error")
-        };
-        assert!(!inner.is_bad_transaction());
-        let inner = inner
-            .as_any()
-            .downcast_ref::<BlockBytesExceeded>()
-            .expect("the custom pool error should be BlockBytesExceeded");
-        assert_eq!((inner.size, inner.limit), (124_001, 124_000));
-        // The pool's penalization check sees the same verdict.
-        assert!(!PoolError::new(TxHash::ZERO, err).is_bad_transaction());
     }
 
     #[test]

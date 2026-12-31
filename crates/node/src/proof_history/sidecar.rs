@@ -3,12 +3,10 @@
 use super::{
     config::ProofHistoryConfig,
     live::LiveTrieCollector,
-    opt_block,
     storage_init::{
-        DelayedProofHistoryStart, PROOF_HISTORY_BACKFILL_CHUNK_BLOCKS, ProofHistoryBackfill,
-        backfill_proof_history_window, delayed_proof_history_start, finalized_block_number,
-        initialize_proof_history_storage, proof_history_storage_needs_initialization,
-        proof_history_sync_target, request_proof_history_rebuild,
+        PROOF_HISTORY_BACKFILL_CHUNK_BLOCKS, ProofHistoryBackfill, backfill_proof_history_window,
+        finalized_window_start, initialize_proof_history_storage, proof_history_sync_target,
+        request_proof_history_rebuild,
     },
 };
 use alethia_reth_rpc::proof_state::ProofHistoryReadiness;
@@ -19,23 +17,19 @@ use eyre::eyre;
 use reth::{
     providers::{
         BlockHashReader, BlockNumReader, BlockReader, CanonStateNotification,
-        CanonStateSubscriptions, DBProvider, DatabaseProviderFactory, HeaderProvider,
-        StageCheckpointReader, TransactionVariant,
+        CanonStateSubscriptions, DatabaseProviderFactory, TransactionVariant,
     },
     tasks::{TaskExecutor, shutdown::GracefulShutdown},
 };
-use reth_db::Database;
 use reth_execution_types::Chain;
 use reth_node_api::{FullNodeComponents, NodePrimitives, NodeTypes};
 use reth_optimism_trie::{
-    OpProofStoragePruner, OpProofsBackfillStore, OpProofsStorage, OpProofsStorageError,
-    OpProofsStore,
-    api::{OpProofsProviderRO, OpProofsProviderRw},
+    BlockStateDiff, OpProofStoragePruner, OpProofsBackfillStore, OpProofsStorage,
+    OpProofsStorageError, OpProofsStore,
+    api::{OpProofsProviderRO, OpProofsProviderRw, ProofWindowRange},
 };
-use reth_storage_api::{
-    ChainStateBlockReader, ChangeSetReader, StorageChangeSetReader, StorageSettingsCache,
-};
-use reth_trie_common::{HashedPostStateSorted, SortedTrieData, updates::TrieUpdatesSorted};
+use reth_storage_api::ChainStateBlockReader;
+use reth_trie_common::SortedTrieData;
 use std::{panic, sync::Arc, time::Duration};
 use tokio::{
     sync::{Mutex, Notify, broadcast},
@@ -68,20 +62,11 @@ fn log_prune_join_result(result: Result<(), task::JoinError>) {
 }
 
 /// Number of blocks the proof-history sync task executes in one batch.
-const PROOF_HISTORY_SYNC_BATCH_SIZE: usize = 50;
+const PROOF_HISTORY_SYNC_BATCH_SIZE: u64 = 50;
 
-/// Distance from canonical tip where proof-history can process notification data directly.
-const PROOF_HISTORY_REAL_TIME_BLOCKS_THRESHOLD: u64 = 1024;
-
-/// Delay used when proof-history has no locally executable backfill work.
-const PROOF_HISTORY_SYNC_IDLE_SLEEP: Duration = Duration::from_secs(5);
-
-/// Delay used while waiting for delayed proof-history initialization to become possible.
-const PROOF_HISTORY_DELAYED_START_RETRY_INTERVAL: Duration = Duration::from_secs(5);
-
-/// Delay between polls of the node's executed head while proof-history is caught up, so a
-/// staged-sync gap is backfilled even when no live canonical notification arrives.
-const PROOF_HISTORY_HEAD_POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// Delay between startup retries, checks for a replaced stored head, retries after a sync-loop
+/// error, and polls of the executed head while caught up.
+const PROOF_HISTORY_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Number of proof-history blocks pruned in one pruning transaction.
 const PROOF_HISTORY_PRUNE_BATCH_SIZE: u64 = 200;
@@ -105,16 +90,12 @@ pub(super) enum ProofHistoryStartupAction {
         /// Earliest retained proof-history block that still matches canonical state.
         earliest: BlockNumHash,
     },
-    /// Canonical chain has not yet reached the stored earliest block; reconciliation must retry
-    /// once the chain database catches up (e.g. a chain re-sync that kept proof-history storage).
+    /// Canonical chain is below the stored earliest block; retry later.
     WaitForCanonicalEarliest {
         /// Earliest retained proof-history block number missing from the canonical chain.
         earliest: u64,
     },
-    /// Canonical chain is still behind the stored latest block; reconciliation must retry once
-    /// the node catches back up (e.g. right after a restart where the persisted head lags the
-    /// previously indexed in-memory tip), and only then compare hashes to decide between serving
-    /// as-is and unwinding.
+    /// Canonical chain is below the stored latest block; retry later.
     WaitForCanonicalLatest {
         /// Latest retained proof-history block number.
         latest: u64,
@@ -125,21 +106,17 @@ pub(super) enum ProofHistoryStartupAction {
 
 /// Determines how proof-history storage should be reconciled against canonical block hashes.
 pub(super) fn proof_history_startup_action(
-    earliest: Option<(u64, B256)>,
-    latest: Option<(u64, B256)>,
+    earliest: BlockNumHash,
+    latest: BlockNumHash,
     canonical_best: u64,
     canonical_earliest_hash: Option<B256>,
     canonical_latest_hash: Option<B256>,
 ) -> eyre::Result<ProofHistoryStartupAction> {
-    let (Some((earliest_number, earliest_hash)), Some((latest_number, latest_hash))) =
-        (earliest, latest)
-    else {
-        return Ok(ProofHistoryStartupAction::Uninitialized);
-    };
-
-    if earliest_number > latest_number {
+    if earliest.number > latest.number {
         return Err(eyre!(
-            "proof-history storage has earliest block {earliest_number} after latest block {latest_number}"
+            "proof-history storage has earliest block {} after latest block {}",
+            earliest.number,
+            latest.number
         ));
     }
 
@@ -148,11 +125,11 @@ pub(super) fn proof_history_startup_action(
     // past this point, so wait instead; a *mismatching* hash requires a rebuild below.
     let Some(canonical_earliest) = canonical_earliest_hash else {
         return Ok(ProofHistoryStartupAction::WaitForCanonicalEarliest {
-            earliest: earliest_number,
+            earliest: earliest.number,
         });
     };
-    if canonical_earliest != earliest_hash {
-        return Ok(ProofHistoryStartupAction::RebuildRequired { earliest: earliest_number });
+    if canonical_earliest != earliest.hash {
+        return Ok(ProofHistoryStartupAction::RebuildRequired { earliest: earliest.number });
     }
 
     // The stored head runs ahead of the canonical chain. This is the normal aftermath of an
@@ -160,28 +137,27 @@ pub(super) fn proof_history_startup_action(
     // head by up to the engine persistence threshold. Wait for canonical state to catch back up
     // and only then decide between `Ready` and an unwind — discarding the retained window here
     // would trade a few seconds of catch-up for days of re-execution.
-    if latest_number > canonical_best {
+    if latest.number > canonical_best {
         return Ok(ProofHistoryStartupAction::WaitForCanonicalLatest {
-            latest: latest_number,
+            latest: latest.number,
             canonical_best,
         });
     }
 
     let Some(canonical_latest) = canonical_latest_hash else {
         return Err(eyre!(
-            "canonical chain has no canonical hash for stored proof-history latest block {latest_number} at or below canonical best {canonical_best}"
+            "canonical chain has no canonical hash for stored proof-history latest block {} at or below canonical best {canonical_best}",
+            latest.number
         ));
     };
 
-    if canonical_latest == latest_hash {
+    if canonical_latest == latest.hash {
         return Ok(ProofHistoryStartupAction::Ready);
     }
 
     // The canonical chain reached the stored height with a different block: real divergence
     // (a reorg happened while the sidecar was down). Rewind to the validated earliest anchor.
-    Ok(ProofHistoryStartupAction::UnwindToEarliest {
-        earliest: BlockNumHash::new(earliest_number, earliest_hash),
-    })
+    Ok(ProofHistoryStartupAction::UnwindToEarliest { earliest })
 }
 
 /// Taiko proof-history sidecar that keeps OP proofs storage behind locally executed state.
@@ -198,21 +174,12 @@ where
     task_executor: TaskExecutor,
     /// Proof-history storage populated by the extension.
     storage: OpProofsStorage<Storage>,
-    /// Raw proof-history storage handle used for the initial current-state snapshot and the
-    /// window backfill.
-    init_storage: Storage,
     /// Runtime settings that govern proof-history retention and startup behavior.
     config: ProofHistoryConfig,
     /// Readiness flag consumed by the RPC layer; set only while storage is reconciled.
     readiness: ProofHistoryReadiness,
     /// Serializes proof-history writers across live notifications, background sync, and pruning.
     write_lock: Arc<Mutex<()>>,
-}
-
-/// Returns whether a committed chain starting at `first_block` leaves no gap above the stored
-/// proof-history head, so its blocks can be consumed directly from the notification.
-const fn committed_chain_is_contiguous(first_block: u64, latest_stored: u64) -> bool {
-    first_block <= latest_stored.saturating_add(1)
 }
 
 /// Ensures a canonical reorg or revert does not replace the retained proof-history anchor.
@@ -244,7 +211,6 @@ where
         evm_config: Node::Evm,
         task_executor: TaskExecutor,
         storage: OpProofsStorage<Storage>,
-        init_storage: Storage,
         config: ProofHistoryConfig,
         readiness: ProofHistoryReadiness,
     ) -> Self {
@@ -253,7 +219,6 @@ where
             evm_config,
             task_executor,
             storage,
-            init_storage,
             config,
             readiness,
             write_lock: Arc::new(Mutex::new(())),
@@ -264,24 +229,7 @@ where
 impl<Node, Storage, Primitives> ProofHistorySidecar<Node, Storage>
 where
     Node: FullNodeComponents<Types: NodeTypes<Primitives = Primitives>>,
-    Node::Provider: BlockHashReader
-        + BlockNumReader
-        + BlockReader
-        + CanonStateSubscriptions
-        + DatabaseProviderFactory
-        + StageCheckpointReader,
-    <Node::Provider as DatabaseProviderFactory>::Provider: BlockHashReader
-        + BlockNumReader
-        + ChainStateBlockReader
-        + ChangeSetReader
-        + DBProvider
-        + HeaderProvider
-        + StageCheckpointReader
-        + StorageChangeSetReader
-        + StorageSettingsCache
-        + Send,
-    <Node::Provider as DatabaseProviderFactory>::DB: Database,
-    <<Node::Provider as DatabaseProviderFactory>::DB as Database>::TX: Sync,
+    <Node::Provider as DatabaseProviderFactory>::Provider: ChainStateBlockReader,
     Primitives: NodePrimitives,
     Storage: OpProofsBackfillStore + Clone + Send + 'static,
 {
@@ -291,8 +239,8 @@ where
             LiveTrieCollector::new(self.evm_config.clone(), self.provider.clone(), &self.storage);
         let mut notifications = self.provider.subscribe_to_canonical_state();
         let mut sync_wake = self.try_start().await?;
-        let mut retry_interval = time::interval(PROOF_HISTORY_DELAYED_START_RETRY_INTERVAL);
-        retry_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut poll_interval = time::interval(PROOF_HISTORY_POLL_INTERVAL);
+        poll_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         loop {
             tokio::select! {
@@ -304,7 +252,7 @@ where
                             warn!(
                                 target: "reth::taiko::proof_history",
                                 skipped,
-                                "proof-history sidecar lagged canonical notifications; reconciling storage"
+                                "proof-history sidecar lagged canonical notifications"
                             );
                             // Replace the lagged receiver before reconciliation. The old
                             // receiver's retained suffix is no longer useful after storage is
@@ -312,9 +260,8 @@ where
                             // recovery brings storage back in line with canonical state.
                             notifications = self.provider.subscribe_to_canonical_state();
                             if let Some(wake) = sync_wake.as_ref() {
-                                self.recover_from_lag(wake).await?;
-                            } else {
-                                sync_wake = self.try_start().await?;
+                                let _write_guard = self.write_lock.lock().await;
+                                self.recover_missed_notifications(wake).await?;
                             }
                             continue;
                         }
@@ -330,8 +277,23 @@ where
                     self.handle_notification(notification, &collector, wake).await?;
                 }
                 _ = &mut shutdown => break,
-                _ = retry_interval.tick(), if sync_wake.is_none() => {
-                    sync_wake = self.try_start().await?;
+                _ = poll_interval.tick() => {
+                    let Some(wake) = sync_wake.as_ref() else {
+                        sync_wake = self.try_start().await?;
+                        continue;
+                    };
+                    let _write_guard = self.write_lock.lock().await;
+                    match self.stored_head_replaced() {
+                        // reth queues a reorg's notification before it writes the new branch to
+                        // disk, so an empty queue means that none is coming.
+                        Ok(true) if notifications.is_empty() => {
+                            self.recover_missed_notifications(wake).await?;
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            error!(target: "reth::taiko::proof_history", ?error, "failed to check the stored proof-history head");
+                        }
+                    }
                 }
             }
         }
@@ -341,20 +303,16 @@ where
 
     /// Reconciles storage if possible and spawns the sync and pruner tasks on first success.
     ///
-    /// In window-only mode, storage is first backfilled from reth changesets down to
-    /// `max(latest_stored, on_disk_best) - window`, the window the pruner keeps once the sync loop
-    /// reaches reth's head; this covers fresh initialization, a restart mid-backfill, a raised
-    /// window and an `UnwindToEarliest` reconciliation, and is a no-op once the window is full.
-    /// When the backfill fails because the earliest block was reorged out, the storage is marked
-    /// for a rebuild on the next start. While reth's persisted head is below the stored earliest
-    /// block the backfill cannot start yet, so this returns `None` and is retried.
+    /// Window-only mode first runs [`backfill_proof_history_window`]; if that fails because the
+    /// earliest block was reorged out, the storage is marked for a rebuild on the next start.
+    /// `None` means retry later.
     async fn try_start(&self) -> eyre::Result<Option<Arc<Notify>>> {
-        if !self.reconcile_or_wait().await? {
+        if !self.reconcile_or_wait(self.startup_action()?).await? {
             return Ok(None);
         }
         if self.config.backfill_window_only {
             let provider = self.provider.clone();
-            let storage = self.init_storage.clone();
+            let storage = self.storage.inner().clone();
             let window = self.config.window;
             let backfill_task = task::spawn_blocking(move || {
                 backfill_proof_history_window(
@@ -369,8 +327,6 @@ where
             match backfilled {
                 Ok(ProofHistoryBackfill::Complete) => {}
                 Ok(ProofHistoryBackfill::WaitForPersistedEarliest { earliest, on_disk_best }) => {
-                    // Retried on the next canonical notification or retry tick, once reth persists
-                    // past the earliest block again.
                     warn!(
                         target: "reth::taiko::proof_history",
                         earliest,
@@ -380,8 +336,8 @@ where
                     return Ok(None);
                 }
                 Err(error) => {
-                    // A reorg that replaced the initialization anchor makes every prepend fail.
-                    // Any other outcome, including a failed re-check, keeps the backfill error.
+                    // Only a reorged-out earliest block asks for a rebuild; a failed re-check
+                    // keeps the backfill error.
                     if let Ok(ProofHistoryStartupAction::RebuildRequired { earliest }) =
                         self.startup_action()
                     {
@@ -391,25 +347,48 @@ where
                 }
             }
         }
-        // Storage bounds are now validated against canonical hashes: allow the RPC layer to
-        // serve from proof-history. Workers only extend storage consistently from here on.
         self.readiness.set_ready();
         let sync_wake = self.spawn_sync_task();
         self.spawn_pruner_task();
         Ok(Some(sync_wake))
     }
 
-    /// Reconciles proof-history storage after missing canonical notifications.
-    async fn recover_from_lag(&self, sync_wake: &Notify) -> eyre::Result<()> {
-        let _write_guard = self.write_lock.lock().await;
+    /// Returns whether the chain has another block at the stored head's height, on disk as well as
+    /// in memory. Staged sync replaces blocks without a canonical notification.
+    fn stored_head_replaced(&self) -> eyre::Result<bool> {
+        let latest = self.storage.provider_ro()?.get_latest_block()?;
+        let disk = self.provider.database_provider_ro()?;
+        // Staged sync writes the headers first and moves both heads when it is done.
+        if disk.best_block_number()?.min(self.provider.best_block_number()?) < latest.number {
+            return Ok(false);
+        }
+        let on_disk = disk.block_hash(latest.number)?;
+        Ok(on_disk.is_some_and(|hash| hash != latest.hash) &&
+            on_disk == self.provider.block_hash(latest.number)?)
+    }
+
+    /// Reconciles proof-history storage after missing canonical notifications. The caller holds
+    /// `write_lock`.
+    async fn recover_missed_notifications(&self, sync_wake: &Notify) -> eyre::Result<()> {
+        warn!(
+            target: "reth::taiko::proof_history",
+            "missed canonical notifications; reconciling proof-history storage"
+        );
         // Notifications were missed, so the stored bounds are unvalidated until reconciliation
         // succeeds; stop serving proof-history state in the meantime.
         self.readiness.set_not_ready();
-        if !self.reconcile_or_wait().await? {
+        let earliest = self.storage.provider_ro()?.get_earliest_block()?;
+        let action = match self.startup_action()? {
+            // At startup the chain may still be catching up. Here it moved back.
+            ProofHistoryStartupAction::WaitForCanonicalLatest { .. } => {
+                ProofHistoryStartupAction::UnwindToEarliest { earliest }
+            }
+            action => action,
+        };
+        if !self.reconcile_or_wait(action).await? {
             return Err(eyre!(
-                "proof-history reconciliation cannot proceed while sync workers are running \
-                 (canonical state moved backwards during a notification lag); restart the node to \
-                 recover"
+                "canonical chain moved below the proof-history earliest block {} without a notification; restart the node to recover",
+                earliest.number
             ));
         }
         self.readiness.set_ready();
@@ -417,9 +396,9 @@ where
         Ok(())
     }
 
-    /// Reconciles current proof-history bounds against the canonical database.
-    async fn reconcile_or_wait(&self) -> eyre::Result<bool> {
-        match self.startup_action()? {
+    /// Reconciles proof-history storage with `action`. Returns `false` if it has to wait.
+    async fn reconcile_or_wait(&self, action: ProofHistoryStartupAction) -> eyre::Result<bool> {
+        match action {
             ProofHistoryStartupAction::Uninitialized => self.initialize_or_wait().await,
             ProofHistoryStartupAction::Ready => {
                 self.ensure_initialized()?;
@@ -430,12 +409,10 @@ where
             }
             ProofHistoryStartupAction::UnwindToEarliest { earliest } => {
                 self.unwind_to_earliest(earliest).await?;
-                self.ensure_initialized()?;
                 Ok(true)
             }
             ProofHistoryStartupAction::WaitForCanonicalEarliest { earliest } => {
-                // Common during a chain re-sync that kept proof-history storage: stay quiet at
-                // debug level, this state can last for days and resolves on its own.
+                // Can last for days during a re-sync, so log at debug level.
                 debug!(
                     target: "reth::taiko::proof_history",
                     earliest,
@@ -444,8 +421,7 @@ where
                 Ok(false)
             }
             ProofHistoryStartupAction::WaitForCanonicalLatest { latest, canonical_best } => {
-                // Expected briefly after an ungraceful restart while the driver re-derives the
-                // gap; warn so a *stuck* wait (chain unwound for good) stays visible.
+                // Warn, so that a stuck wait stays visible.
                 warn!(
                     target: "reth::taiko::proof_history",
                     latest,
@@ -459,35 +435,28 @@ where
 
     /// Computes the reconciliation action for the current proof-history storage bounds.
     fn startup_action(&self) -> eyre::Result<ProofHistoryStartupAction> {
-        let provider_ro = self.storage.provider_ro()?;
-        let earliest = opt_block(provider_ro.get_earliest_block())?;
-        let latest = opt_block(provider_ro.get_latest_block())?;
-        let canonical_best = self.provider.best_block_number()?;
-        let canonical_earliest_hash =
-            earliest.map(|(number, _)| self.provider.block_hash(number)).transpose()?.flatten();
-        let canonical_latest_hash = latest
-            .filter(|(number, _)| *number <= canonical_best)
-            .map(|(number, _)| self.provider.block_hash(number))
-            .transpose()?
-            .flatten();
+        let ProofWindowRange { earliest, latest } =
+            match self.storage.provider_ro()?.get_proof_window() {
+                Ok(window) => window,
+                Err(OpProofsStorageError::NoBlocksFound) => {
+                    return Ok(ProofHistoryStartupAction::Uninitialized);
+                }
+                Err(error) => return Err(error.into()),
+            };
 
         proof_history_startup_action(
             earliest,
             latest,
-            canonical_best,
-            canonical_earliest_hash,
-            canonical_latest_hash,
+            self.provider.best_block_number()?,
+            self.provider.block_hash(earliest.number)?,
+            self.provider.block_hash(latest.number)?,
         )
     }
 
     /// Asks the next start to rebuild proof-history storage whose earliest block `earliest` is no
     /// longer canonical, and returns the error that stops this run.
     fn request_rebuild(&self, earliest: u64) -> eyre::Report {
-        let requested = self
-            .config
-            .required_storage_path()
-            .and_then(|path| request_proof_history_rebuild(path));
-        match requested {
+        match request_proof_history_rebuild(&self.config.storage_path) {
             Ok(()) => eyre!(
                 "proof-history earliest stored block {earliest} is no longer canonical; the storage is rebuilt from scratch on the next start"
             ),
@@ -499,13 +468,7 @@ where
 
     /// Unwinds proof-history storage so its latest retained block is the canonical earliest block.
     async fn unwind_to_earliest(&self, earliest: BlockNumHash) -> eyre::Result<()> {
-        let latest = opt_block(self.storage.provider_ro()?.get_latest_block())?
-            .ok_or_else(|| eyre!("no latest proof-history block to unwind"))?
-            .0;
-        if latest <= earliest.number {
-            return Ok(());
-        }
-
+        let latest = self.storage.provider_ro()?.get_latest_block()?.number;
         info!(
             target: "reth::taiko::proof_history",
             latest,
@@ -513,18 +476,9 @@ where
             "unwinding proof-history storage to retained canonical earliest block"
         );
 
-        let unwind_block_number = earliest
-            .number
-            .checked_add(1)
-            .ok_or_else(|| eyre!("cannot unwind proof-history beyond u64::MAX block"))?;
-        let unwind_block_hash = self
-            .provider
-            .block_hash(unwind_block_number)?
-            .ok_or_else(|| eyre!("missing proof-history unwind block {unwind_block_number}"))?;
-        let unwind_to = BlockWithParent::new(
-            earliest.hash,
-            BlockNumHash::new(unwind_block_number, unwind_block_hash),
-        );
+        // `unwind_history` reads only the block number and the parent hash.
+        let unwind_to =
+            BlockWithParent::new(earliest.hash, BlockNumHash::new(earliest.number + 1, B256::ZERO));
 
         let storage = self.storage.clone();
         let unwind_task = task::spawn_blocking(move || -> Result<(), OpProofsStorageError> {
@@ -538,75 +492,56 @@ where
 
     /// Initializes proof-history storage immediately or waits for the finalized window.
     async fn initialize_or_wait(&self) -> eyre::Result<bool> {
-        if proof_history_storage_needs_initialization(&self.storage)? {
-            if self.config.backfill_window_only && !self.finalized_window_start_reached()? {
-                return Ok(false);
-            }
-            let provider = self.provider.clone();
-            let storage = self.init_storage.clone();
-            let init_task =
-                task::spawn_blocking(move || initialize_proof_history_storage(&provider, storage));
-            blocking_join_result(init_task.await, "proof-history init worker")??;
+        if self.config.backfill_window_only && !self.finalized_window_start_reached()? {
+            return Ok(false);
         }
-        self.ensure_initialized()?;
+        let provider = self.provider.clone();
+        let storage = self.storage.inner().clone();
+        let init_task =
+            task::spawn_blocking(move || initialize_proof_history_storage(&provider, storage));
+        blocking_join_result(init_task.await, "proof-history init worker")??;
         Ok(true)
     }
 
     /// Returns whether local execution has reached the finalized window start, so empty storage
     /// may initialize in window-only mode.
     fn finalized_window_start_reached(&self) -> eyre::Result<bool> {
-        let finalized_block = finalized_block_number(&self.provider)?;
         // Gate on the on-disk best block: current-state initialization anchors there, while the
         // in-memory canonical tip from `provider().best_block_number()` can outpace disk by up to
         // `engine.persistence-threshold` blocks.
-        let executed_head = self.provider.database_provider_ro()?.best_block_number()?;
+        let db_provider = self.provider.database_provider_ro()?;
+        let finalized_block = db_provider.last_finalized_block_number()?;
+        let executed_head = db_provider.best_block_number()?;
 
-        match delayed_proof_history_start(finalized_block, executed_head, self.config.window) {
-            DelayedProofHistoryStart::WaitForFinalized => {
-                debug!(
-                    target: "reth::taiko::proof_history",
-                    executed_head,
-                    "waiting for finalized head before initializing empty proof-history storage"
-                );
-                Ok(false)
-            }
-            DelayedProofHistoryStart::WaitForExecution { start_block } => {
-                debug!(
-                    target: "reth::taiko::proof_history",
-                    ?finalized_block,
-                    executed_head,
-                    start_block,
-                    "waiting for local execution to reach proof-history window start"
-                );
-                Ok(false)
-            }
-            DelayedProofHistoryStart::Ready { start_block } |
-            DelayedProofHistoryStart::MissedStart { start_block } => {
-                info!(
-                    target: "reth::taiko::proof_history",
-                    ?finalized_block,
-                    executed_head,
-                    start_block,
-                    "local execution reached the finalized window start; initializing empty proof-history storage at the on-disk tip, then backfilling the window"
-                );
-                Ok(true)
-            }
+        let start_block =
+            finalized_window_start(finalized_block, executed_head, self.config.window);
+        if let Some(start_block) = start_block {
+            info!(
+                target: "reth::taiko::proof_history",
+                ?finalized_block,
+                executed_head,
+                start_block,
+                "local execution reached the finalized window start; initializing empty proof-history storage at the on-disk tip, then backfilling the window"
+            );
+        } else {
+            debug!(
+                target: "reth::taiko::proof_history",
+                ?finalized_block,
+                executed_head,
+                "waiting for local execution to reach the finalized proof-history window start"
+            );
         }
+        Ok(start_block.is_some())
     }
 
     /// Verifies the proof-history database is initialized and safe to prune automatically.
     fn ensure_initialized(&self) -> eyre::Result<()> {
-        let provider_ro = self.storage.provider_ro()?;
-        let earliest_block_number = opt_block(provider_ro.get_earliest_block())?
-            .ok_or_else(|| eyre!("proof-history storage is not initialized"))?
-            .0;
-        let latest_block_number = opt_block(provider_ro.get_latest_block())?
-            .ok_or_else(|| eyre!("proof-history storage is not initialized"))?
-            .0;
+        let ProofWindowRange { earliest, latest } =
+            self.storage.provider_ro()?.get_proof_window()?;
 
-        let target_earliest = latest_block_number.saturating_sub(self.config.window);
-        if target_earliest > earliest_block_number {
-            let blocks_to_prune = target_earliest - earliest_block_number;
+        let target_earliest = latest.number.saturating_sub(self.config.window);
+        if target_earliest > earliest.number {
+            let blocks_to_prune = target_earliest - earliest.number;
             if blocks_to_prune > self.config.max_startup_prune_blocks {
                 return Err(eyre!(
                     "configuration requires pruning {} proof-history blocks, which exceeds the safety threshold of {}; raise --proofs-history.max-startup-prune-blocks or restore the previous --proofs-history.window to proceed",
@@ -632,6 +567,14 @@ where
         let prune_interval = self.config.prune_interval;
         let retention_window = self.config.window;
         let write_lock = self.write_lock.clone();
+        let storage = self.storage.clone();
+        let provider = self.provider.clone();
+        let stored_head_is_canonical = move || -> eyre::Result<bool> {
+            let latest = storage.provider_ro()?.get_latest_block()?;
+            // The provider also finds replaced blocks on disk above the chain's head.
+            Ok(latest.number <= provider.best_block_number()? &&
+                provider.block_hash(latest.number)? == Some(latest.hash))
+        };
 
         self.task_executor
             .spawn_critical_with_graceful_shutdown_signal(
@@ -649,30 +592,27 @@ where
 
                     loop {
                         tokio::select! {
+                            // Checked first, so no prune starts after a shutdown request.
+                            biased;
                             _ = &mut signal => {
                                 info!(target: "reth::taiko::proof_history", "proof-history pruner task stopped");
                                 break;
                             }
                             _ = interval.tick() => {
                                 let _write_guard = write_lock.lock().await;
-                                let pruner = pruner.clone();
-                                let mut prune_task = task::spawn_blocking(move || pruner.run());
-                                tokio::select! {
-                                    result = &mut prune_task => log_prune_join_result(result),
-                                    _ = &mut signal => {
-                                        // `spawn_blocking` workers cannot be aborted, so wait for
-                                        // the prune to finish to avoid tearing down a write txn
-                                        // mid-flight. A deeper fix would need a cancel-aware
-                                        // pruner API or smaller prune chunks.
-                                        info!(
-                                            target: "reth::taiko::proof_history",
-                                            "shutdown requested while proof-history prune is running; waiting for prune to finish"
-                                        );
-                                        log_prune_join_result(prune_task.await);
-                                        info!(target: "reth::taiko::proof_history", "proof-history pruner task stopped");
-                                        break;
-                                    }
+                                // The pruner takes the hash of the new earliest block from the
+                                // chain, which must not label the state of a replaced block.
+                                let canonical = stored_head_is_canonical();
+                                if !matches!(canonical, Ok(true)) {
+                                    warn!(target: "reth::taiko::proof_history", ?canonical, "skipped a prune because the stored head is not canonical");
+                                    continue;
                                 }
+                                let pruner = pruner.clone();
+                                // Blocking work cannot be aborted: shutdown waits here for the prune,
+                                // so no write transaction is torn down.
+                                log_prune_join_result(
+                                    task::spawn_blocking(move || pruner.run()).await,
+                                );
                             }
                         }
                     }
@@ -724,71 +664,27 @@ where
     ) {
         debug!(target: "reth::taiko::proof_history", "starting proof-history sync loop");
 
-        // Whether the current divergence episode (stored head ahead of executed head) has already
-        // been warned about, so the 5s idle poll does not re-emit the warning on every tick.
-        let mut divergence_logged = false;
-
         loop {
             let write_guard = write_lock.lock().await;
-            let latest = match storage.provider_ro().and_then(|p| p.get_latest_block()) {
-                Ok(numhash) => numhash.number,
-                Err(OpProofsStorageError::NoBlocksFound) => {
-                    error!(target: "reth::taiko::proof_history", "proof-history sync loop found no stored blocks; stopping sync loop");
-                    return;
-                }
+            let heads = (|| -> eyre::Result<(u64, u64)> {
+                let latest = storage.provider_ro()?.get_latest_block()?.number;
+                // The on-disk head, not the in-memory tip.
+                let executed_head = provider.database_provider_ro()?.best_block_number()?;
+                Ok((latest, executed_head))
+            })();
+            let (latest, executed_head) = match heads {
+                Ok(heads) => heads,
                 Err(error) => {
-                    error!(target: "reth::taiko::proof_history", ?error, "failed to read proof-history latest block");
+                    error!(target: "reth::taiko::proof_history", ?error, "failed to read proof-history latest block or executed head");
                     drop(write_guard);
-                    if Self::sleep_or_shutdown(&mut shutdown, PROOF_HISTORY_SYNC_IDLE_SLEEP).await {
+                    if Self::sleep_or_shutdown(&mut shutdown, PROOF_HISTORY_POLL_INTERVAL).await {
                         return;
                     }
                     continue;
                 }
             };
-
-            // Track the node's on-disk executed head, not just the last notified canonical tip.
-            // Using the on-disk head (rather than the in-memory tip) guarantees the blocks the
-            // backfill re-executes are persisted, and lets proof-history catch up across a
-            // staged-sync gap even when no live notification arrives.
-            let executed_head = match provider
-                .database_provider_ro()
-                .and_then(|p| p.best_block_number())
-            {
-                Ok(number) => number,
-                Err(error) => {
-                    error!(target: "reth::taiko::proof_history", ?error, "failed to read executed head for proof-history sync");
-                    drop(write_guard);
-                    if Self::sleep_or_shutdown(&mut shutdown, PROOF_HISTORY_SYNC_IDLE_SLEEP).await {
-                        return;
-                    }
-                    continue;
-                }
-            };
-
-            // Surface divergence: proof-history's stored head sits above the node's executed head.
-            // This only arises after the on-disk head regresses (a reorg/unwind) and is normally
-            // repaired by the notification-driven reorg/revert handlers — which never run when no
-            // live notification arrives, the staged-sync-gap case this loop guards. Warn once per
-            // episode (the idle poll would otherwise re-warn every tick) so a stuck/diverged
-            // sidecar is observable instead of indistinguishable from healthy idle.
-            if latest > executed_head {
-                if !divergence_logged {
-                    warn!(
-                        target: "reth::taiko::proof_history",
-                        latest,
-                        executed_head,
-                        "proof-history stored head is ahead of the node's executed head; awaiting a canonical notification to reconcile"
-                    );
-                    divergence_logged = true;
-                }
-            } else {
-                divergence_logged = false;
-            }
 
             let Some(target) = proof_history_sync_target(latest, executed_head) else {
-                // Caught up to the locally executed head. Wake on the next live notification (fast
-                // path) or after a poll delay, so a staged-sync gap is still picked up with no
-                // notifications.
                 drop(write_guard);
                 tokio::select! {
                     _ = &mut shutdown => {
@@ -796,7 +692,7 @@ where
                         return;
                     }
                     _ = wake.notified() => {}
-                    _ = time::sleep(PROOF_HISTORY_HEAD_POLL_INTERVAL) => {}
+                    _ = time::sleep(PROOF_HISTORY_POLL_INTERVAL) => {}
                 }
                 continue;
             };
@@ -806,43 +702,17 @@ where
             let batch_evm_config = evm_config.clone();
             // Each block write commits independently; if this batch fails part-way through, the
             // next loop rereads `latest` and resumes after the last committed block.
-            let mut batch_task = task::spawn_blocking(move || {
-                let collector_storage = batch_storage.clone();
+            let batch_task = task::spawn_blocking(move || {
                 let collector = LiveTrieCollector::new(
                     batch_evm_config,
                     batch_provider.clone(),
-                    &collector_storage,
+                    &batch_storage,
                 );
-                Self::process_batch(
-                    latest,
-                    target,
-                    &batch_provider,
-                    &collector,
-                    PROOF_HISTORY_SYNC_BATCH_SIZE,
-                )
+                Self::process_batch(latest, target, &batch_provider, &collector)
             });
-            let batch_result = tokio::select! {
-                result = &mut batch_task => {
-                    blocking_join_result(result, "proof-history batch worker")
-                        .and_then(|result| result)
-                }
-                _ = &mut shutdown => {
-                    // `spawn_blocking` workers cannot be aborted; wait for the in-flight batch so
-                    // its per-block commits finish cleanly before stopping.
-                    info!(
-                        target: "reth::taiko::proof_history",
-                        "shutdown requested while proof-history backfill batch is running; waiting for batch to finish"
-                    );
-                    let result = blocking_join_result(batch_task.await, "proof-history batch worker")
-                        .and_then(|result| result);
-                    drop(write_guard);
-                    if let Err(error) = result {
-                        error!(target: "reth::taiko::proof_history", ?error, "proof-history batch processing failed");
-                    }
-                    info!(target: "reth::taiko::proof_history", "proof-history sync loop stopped");
-                    return;
-                }
-            };
+            // Blocking work cannot be aborted: shutdown waits here for the batch and its commits.
+            let batch_result = blocking_join_result(batch_task.await, "proof-history batch worker")
+                .and_then(|result| result);
             drop(write_guard);
 
             match batch_result {
@@ -856,19 +726,22 @@ where
                 }
                 Err(error) => {
                     error!(target: "reth::taiko::proof_history", ?error, "proof-history batch processing failed");
-                    if Self::sleep_or_shutdown(&mut shutdown, PROOF_HISTORY_SYNC_IDLE_SLEEP).await {
+                    if Self::sleep_or_shutdown(&mut shutdown, PROOF_HISTORY_POLL_INTERVAL).await {
                         return;
                     }
                 }
             }
 
-            task::yield_now().await;
+            if Self::sleep_or_shutdown(&mut shutdown, Duration::ZERO).await {
+                return;
+            }
         }
     }
 
     /// Sleeps for `duration` unless shutdown is requested first; returns whether to stop.
     async fn sleep_or_shutdown(shutdown: &mut GracefulShutdown, duration: Duration) -> bool {
         tokio::select! {
+            biased;
             _ = shutdown => {
                 info!(target: "reth::taiko::proof_history", "proof-history sync loop stopped");
                 true
@@ -885,9 +758,8 @@ where
         target: u64,
         provider: &Node::Provider,
         collector: &LiveTrieCollector<'_, Node::Evm, Node::Provider, Storage>,
-        batch_size: usize,
     ) -> eyre::Result<u64> {
-        let end = start.saturating_add(batch_size as u64).min(target);
+        let end = start.saturating_add(PROOF_HISTORY_SYNC_BATCH_SIZE).min(target);
         debug!(target: "reth::taiko::proof_history", start, end, "processing proof-history batch");
 
         for block_num in (start + 1)..=end {
@@ -908,24 +780,21 @@ where
         sync_wake: &Notify,
     ) -> eyre::Result<()> {
         let _write_guard = self.write_lock.lock().await;
-        let provider_ro = self.storage.provider_ro()?;
-        let earliest_stored = opt_block(provider_ro.get_earliest_block())?
-            .ok_or_else(|| eyre!("no earliest proof-history block stored"))?;
-        let latest_stored = opt_block(provider_ro.get_latest_block())?
-            .ok_or_else(|| eyre!("no latest proof-history block stored"))?
-            .0;
-        let earliest_stored = BlockNumHash::new(earliest_stored.0, earliest_stored.1);
+        let ProofWindowRange { earliest, latest } =
+            self.storage.provider_ro()?.get_proof_window()?;
 
         match &notification {
             CanonStateNotification::Commit { new } => {
-                self.handle_chain_committed(new, latest_stored, collector, sync_wake)?
-            }
-            // A reorg that replaces the old blocks with nothing is a plain revert.
-            CanonStateNotification::Reorg { old, new } if new.is_empty() => {
-                self.handle_chain_reverted(old, earliest_stored, latest_stored, collector)?
+                self.handle_chain_committed(new, latest, collector, sync_wake).await?
             }
             CanonStateNotification::Reorg { old, new } => {
-                self.handle_chain_reorged(old, new, earliest_stored, latest_stored, collector)?
+                if old.first().number() > latest.number && !new.is_empty() {
+                    // Nothing stored is replaced, so the new branch is a plain commit.
+                    self.handle_chain_committed(new, latest, collector, sync_wake).await?
+                } else {
+                    self.handle_chain_reorged(old, new, earliest, latest, collector, sync_wake)
+                        .await?
+                }
             }
         }
 
@@ -933,28 +802,31 @@ where
     }
 
     /// Handles a canonical chain commit notification.
-    fn handle_chain_committed(
+    async fn handle_chain_committed(
         &self,
         new: &Chain<Primitives>,
-        latest_stored: u64,
+        latest: BlockNumHash,
         collector: &LiveTrieCollector<'_, Node::Evm, Node::Provider, Storage>,
         sync_wake: &Notify,
     ) -> eyre::Result<()> {
-        if new.tip().number() <= latest_stored {
+        if new.tip().number() <= latest.number {
             return Ok(());
         }
 
-        let best_block = self.provider.best_block_number()?;
-        let is_contiguous = committed_chain_is_contiguous(new.first().number(), latest_stored);
-        let is_near_tip = best_block.saturating_sub(new.tip().number()) <
-            PROOF_HISTORY_REAL_TIME_BLOCKS_THRESHOLD;
-
-        if is_contiguous && is_near_tip {
-            for block_number in latest_stored.saturating_add(1)..=new.tip().number() {
-                self.process_block(block_number, new, collector)?;
-            }
-        } else {
+        let Some(next) = new.blocks().get(&(latest.number + 1)) else {
+            // The backfill closes the gap.
             sync_wake.notify_one();
+            return Ok(());
+        };
+        // Staged sync unwound the stored head if the commit builds on another branch. A commit that
+        // a queued reorg replaced again does not count, and `process_block` skips it.
+        if next.parent_hash() != latest.hash &&
+            self.provider.block_hash(next.number())? == Some(next.hash())
+        {
+            return self.recover_missed_notifications(sync_wake).await;
+        }
+        for block_number in next.number()..=new.tip().number() {
+            self.process_block(block_number, new, collector)?;
         }
 
         Ok(())
@@ -967,50 +839,62 @@ where
         chain: &Chain<Primitives>,
         collector: &LiveTrieCollector<'_, Node::Evm, Node::Provider, Storage>,
     ) -> eyre::Result<()> {
+        let block = &chain.blocks()[&block_number];
         let should_verify = self.config.verification_interval > 0 &&
             block_number.is_multiple_of(self.config.verification_interval);
 
-        if !should_verify &&
-            let Some(block) = chain.blocks().get(&block_number) &&
-            let Some(trie_data) = chain.trie_data_at(block_number)
-        {
+        let result = if !should_verify && let Some(trie_data) = chain.trie_data_at(block_number) {
             let SortedTrieData { hashed_state, trie_updates } = trie_data.get();
             collector.store_block_updates(
                 block.block_with_parent(),
                 (**trie_updates).clone(),
                 (**hashed_state).clone(),
-            )?;
+            )
+        } else {
+            collector.execute_and_store_block_updates(block)
+        };
+        // A reorg can replace a queued block and drop its parent state. Skip such a block and its
+        // descendants: the reorg's own notification follows in the queue and stores the new branch.
+        if let Err(error) = &result &&
+            self.provider.block_hash(block_number)? != Some(block.hash())
+        {
+            debug!(target: "reth::taiko::proof_history", block_number, %error, "skipped a block that is no longer canonical");
             return Ok(());
         }
-
-        let block = self
-            .provider
-            .recovered_block(block_number.into(), TransactionVariant::NoHash)?
-            .ok_or_else(|| eyre!("missing block {block_number} in provider"))?;
-        collector.execute_and_store_block_updates(&block)?;
-        Ok(())
+        Ok(result?)
     }
 
-    /// Handles a canonical chain reorg notification.
-    fn handle_chain_reorged(
+    /// Handles a canonical chain reorg notification. An empty `new` chain is a plain revert.
+    async fn handle_chain_reorged(
         &self,
         old: &Chain<Primitives>,
         new: &Chain<Primitives>,
         earliest_stored: BlockNumHash,
-        latest_stored: u64,
+        latest: BlockNumHash,
         collector: &LiveTrieCollector<'_, Node::Evm, Node::Provider, Storage>,
+        sync_wake: &Notify,
     ) -> eyre::Result<()> {
-        if old.first().number() > latest_stored {
+        if old.first().number() > latest.number {
             return Ok(());
         }
 
+        // The storage cannot check the fork block, because it keeps no hash for it. The fork block
+        // is the stored one if the stored head is on the old branch, or on the new one, which the
+        // backfill can store first.
+        let has_stored_head = |chain: &Chain<Primitives>| {
+            chain.blocks().get(&latest.number).is_some_and(|block| block.hash() == latest.hash)
+        };
+        if !has_stored_head(old) && !has_stored_head(new) {
+            return self.recover_missed_notifications(sync_wake).await;
+        }
+
         ensure_canonical_update_above_earliest(
-            "reorg",
+            if new.is_empty() { "revert" } else { "reorg" },
             earliest_stored,
             BlockNumHash::new(old.first().number(), old.first().hash()),
         )?;
 
-        if old.fork_block() != new.fork_block() {
+        if !new.is_empty() && old.fork_block() != new.fork_block() {
             return Err(eyre!(
                 "proof-history fork blocks do not match: old={:?}, new={:?}",
                 old.fork_block(),
@@ -1021,33 +905,26 @@ where
         // A reorg replacing the whole retained window bases at the earliest stored block, which
         // `replace_updates` rejects even though `unwind_history` accepts unwinding one block
         // higher. Route that boundary through the unwind path so the reorg still applies.
-        if old.first().number() == earliest_stored.number + 1 {
+        if new.is_empty() || old.first().number() == earliest_stored.number + 1 {
             return self.reorg_by_unwind_and_reprocess(old, new, collector);
         }
 
-        let mut block_updates: Vec<(
-            BlockWithParent,
-            Arc<TrieUpdatesSorted>,
-            Arc<HashedPostStateSorted>,
-        )> = Vec::with_capacity(new.len());
-
+        let mut block_updates = Vec::with_capacity(new.len());
         for (block_number, block) in new.blocks() {
             let Some(trie_data) = new.trie_data_at(*block_number) else {
-                // Missing trie data on at least one new block.
                 return self.reorg_by_unwind_and_reprocess(old, new, collector);
             };
             let SortedTrieData { hashed_state, trie_updates } = trie_data.get();
             block_updates.push((
                 block.block_with_parent(),
-                trie_updates.clone(),
-                hashed_state.clone(),
+                BlockStateDiff {
+                    sorted_trie_updates: (**trie_updates).clone(),
+                    sorted_post_state: (**hashed_state).clone(),
+                },
             ));
         }
 
-        if !block_updates.is_empty() {
-            collector.unwind_and_store_block_updates(block_updates)?;
-        }
-
+        collector.unwind_and_store_block_updates(block_updates)?;
         Ok(())
     }
 
@@ -1067,35 +944,13 @@ where
         }
         Ok(())
     }
-
-    /// Handles a canonical chain revert notification.
-    fn handle_chain_reverted(
-        &self,
-        old: &Chain<Primitives>,
-        earliest_stored: BlockNumHash,
-        latest_stored: u64,
-        collector: &LiveTrieCollector<'_, Node::Evm, Node::Provider, Storage>,
-    ) -> eyre::Result<()> {
-        if old.first().number() > latest_stored {
-            return Ok(());
-        }
-
-        ensure_canonical_update_above_earliest(
-            "revert",
-            earliest_stored,
-            BlockNumHash::new(old.first().number(), old.first().hash()),
-        )?;
-
-        collector.unwind_history(old.first().block_with_parent())?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        ProofHistoryStartupAction, committed_chain_is_contiguous,
-        ensure_canonical_update_above_earliest, proof_history_startup_action,
+        ProofHistoryStartupAction, ensure_canonical_update_above_earliest,
+        proof_history_startup_action,
     };
     use alloy_eips::BlockNumHash;
     use alloy_primitives::B256;
@@ -1105,51 +960,20 @@ mod tests {
     }
 
     #[test]
-    fn committed_chain_contiguity_accepts_next_block_and_overlaps() {
-        // The next block extends stored history directly.
-        assert!(committed_chain_is_contiguous(101, 100));
-        // A commit whose chain starts at or below the stored head (e.g. buffered notifications
-        // overlapping blocks the backfill already stored) leaves no gap either; the per-block
-        // loop starts above the stored head and consumes only the new suffix.
-        assert!(committed_chain_is_contiguous(95, 100));
-    }
-
-    #[test]
-    fn committed_chain_contiguity_rejects_gaps() {
-        assert!(!committed_chain_is_contiguous(102, 100));
-    }
-
-    #[test]
-    fn committed_chain_contiguity_saturates_at_max_height() {
-        assert!(committed_chain_is_contiguous(u64::MAX, u64::MAX));
-    }
-
-    #[test]
     fn proof_history_update_guard_rejects_reorg_touching_earliest() {
-        let error = ensure_canonical_update_above_earliest(
-            "reorg",
-            BlockNumHash::new(10, hash(10)),
-            BlockNumHash::new(10, hash(11)),
-        )
-        .expect_err("reorg replacing earliest must fail closed");
+        // The same block at that height means a revert, which would drop the anchor too.
+        for old_hash in [hash(11), hash(10)] {
+            let error = ensure_canonical_update_above_earliest(
+                "reorg",
+                BlockNumHash::new(10, hash(10)),
+                BlockNumHash::new(10, old_hash),
+            )
+            .expect_err("replacing earliest must fail closed");
 
-        let message = error.to_string();
-        assert!(message.contains("proof-history reorg touches retained earliest block 10"));
-        assert!(message.contains("rebuilds proof-history storage"));
-    }
-
-    #[test]
-    fn proof_history_update_guard_rejects_revert_touching_earliest() {
-        let error = ensure_canonical_update_above_earliest(
-            "revert",
-            BlockNumHash::new(10, hash(10)),
-            BlockNumHash::new(10, hash(10)),
-        )
-        .expect_err("revert unwinding earliest must fail closed");
-
-        let message = error.to_string();
-        assert!(message.contains("proof-history revert touches retained earliest block 10"));
-        assert!(message.contains("rebuilds proof-history storage"));
+            let message = error.to_string();
+            assert!(message.contains("proof-history reorg touches retained earliest block 10"));
+            assert!(message.contains("rebuilds proof-history storage"));
+        }
     }
 
     #[test]
@@ -1165,8 +989,8 @@ mod tests {
     #[test]
     fn proof_history_startup_action_ready_when_latest_is_canonical() {
         let action = proof_history_startup_action(
-            Some((10, hash(10))),
-            Some((20, hash(20))),
+            BlockNumHash::new(10, hash(10)),
+            BlockNumHash::new(20, hash(20)),
             20,
             Some(hash(10)),
             Some(hash(20)),
@@ -1177,24 +1001,27 @@ mod tests {
     }
 
     #[test]
-    fn proof_history_startup_action_rebuilds_when_latest_canonical_but_earliest_noncanonical() {
-        let action = proof_history_startup_action(
-            Some((10, hash(11))),
-            Some((20, hash(20))),
-            20,
-            Some(hash(10)),
-            Some(hash(20)),
-        )
-        .unwrap();
+    fn proof_history_startup_action_rebuilds_when_earliest_is_noncanonical() {
+        // A canonical latest block must not hide it, and a reorged one must not cause an unwind.
+        for latest_hash in [hash(20), hash(21)] {
+            let action = proof_history_startup_action(
+                BlockNumHash::new(10, hash(11)),
+                BlockNumHash::new(20, latest_hash),
+                20,
+                Some(hash(10)),
+                Some(hash(20)),
+            )
+            .unwrap();
 
-        assert_eq!(action, ProofHistoryStartupAction::RebuildRequired { earliest: 10 });
+            assert_eq!(action, ProofHistoryStartupAction::RebuildRequired { earliest: 10 });
+        }
     }
 
     #[test]
     fn proof_history_startup_action_unwinds_when_latest_mismatches_and_earliest_is_canonical() {
         let action = proof_history_startup_action(
-            Some((10, hash(10))),
-            Some((20, hash(21))),
+            BlockNumHash::new(10, hash(10)),
+            BlockNumHash::new(20, hash(21)),
             20,
             Some(hash(10)),
             Some(hash(20)),
@@ -1211,12 +1038,9 @@ mod tests {
 
     #[test]
     fn proof_history_startup_action_waits_when_latest_is_ahead_of_canonical_best() {
-        // An ungraceful restart leaves the persisted head a few blocks behind the previously
-        // indexed in-memory tip. The driver re-derives the same blocks within seconds, so wait
-        // for canonical state to catch up instead of discarding the whole retained window.
         let action = proof_history_startup_action(
-            Some((10, hash(10))),
-            Some((25, hash(25))),
+            BlockNumHash::new(10, hash(10)),
+            BlockNumHash::new(25, hash(25)),
             20,
             Some(hash(10)),
             None,
@@ -1231,28 +1055,16 @@ mod tests {
 
     #[test]
     fn proof_history_startup_action_waits_when_canonical_has_not_reached_earliest() {
-        // A re-synced chain database (with retained proof-history storage) has no header at the
-        // stored earliest height yet. Wait for sync instead of failing: the node could never
-        // sync past this point if reconciliation kept crashing it.
-        let action =
-            proof_history_startup_action(Some((10, hash(10))), Some((20, hash(20))), 5, None, None)
-                .expect("canonical chain below stored earliest should wait for sync");
+        let action = proof_history_startup_action(
+            BlockNumHash::new(10, hash(10)),
+            BlockNumHash::new(20, hash(20)),
+            5,
+            None,
+            None,
+        )
+        .expect("canonical chain below stored earliest should wait for sync");
 
         assert_eq!(action, ProofHistoryStartupAction::WaitForCanonicalEarliest { earliest: 10 });
-    }
-
-    #[test]
-    fn proof_history_startup_action_rebuilds_when_earliest_is_noncanonical() {
-        let action = proof_history_startup_action(
-            Some((10, hash(11))),
-            Some((20, hash(21))),
-            20,
-            Some(hash(10)),
-            Some(hash(20)),
-        )
-        .unwrap();
-
-        assert_eq!(action, ProofHistoryStartupAction::RebuildRequired { earliest: 10 });
     }
 
     #[test]
@@ -1260,8 +1072,8 @@ mod tests {
         // The stored latest height is within the canonical chain, yet the canonical hash lookup
         // returned nothing: a provider inconsistency that waiting cannot repair. Fail closed.
         let error = proof_history_startup_action(
-            Some((10, hash(10))),
-            Some((20, hash(20))),
+            BlockNumHash::new(10, hash(10)),
+            BlockNumHash::new(20, hash(20)),
             20,
             Some(hash(10)),
             None,

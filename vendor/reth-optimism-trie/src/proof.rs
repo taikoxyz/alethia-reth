@@ -1,0 +1,451 @@
+//! Provides proof operation implementations for [`crate::OpProofsStorage`].
+
+use crate::{
+    OpProofsHashedAccountCursorFactory, OpProofsTrieCursorFactory, api::OpProofsProviderRO,
+};
+use alloy_primitives::{
+    Address, B256, Bytes, keccak256,
+    map::{B256Map, HashMap},
+};
+use reth_execution_errors::{StateProofError, StateRootError, StorageRootError, TrieWitnessError};
+use reth_trie::{
+    StateRoot, StorageRoot, TrieType,
+    hashed_cursor::HashedPostStateCursorFactory,
+    metrics::TrieRootMetrics,
+    proof::{self, Proof},
+    proof_v2::MultiProofCalculator,
+    trie_cursor::InMemoryTrieCursorFactory,
+    witness::TrieWitness,
+};
+use reth_trie_common::{
+    AccountProof, DecodedMultiProofV2, HashedPostState, HashedPostStateSorted, HashedStorage,
+    MultiProof, MultiProofTargets, MultiProofTargetsV2, StorageMultiProof, StorageProof,
+    TrieInputSorted, updates::TrieUpdates,
+};
+
+/// Extends [`Proof`] with operations specific for working with [`crate::OpProofsStorage`].
+pub trait DatabaseProof<P> {
+    /// Creates a new `DatabaseProof` instance from external storage.
+    fn from_provider(provider: P, block_number: u64) -> Self;
+
+    /// Generates the state proof for target account based on [`TrieInputSorted`].
+    fn overlay_account_proof(
+        provider: P,
+        block_number: u64,
+        input: TrieInputSorted,
+        address: Address,
+        slots: &[B256],
+    ) -> Result<AccountProof, StateProofError>;
+
+    /// Generates the state [`MultiProof`] for target hashed account and storage keys.
+    fn overlay_multiproof(
+        provider: P,
+        block_number: u64,
+        input: TrieInputSorted,
+        targets: MultiProofTargets,
+    ) -> Result<MultiProof, StateProofError>;
+
+    /// Generates the state [`DecodedMultiProofV2`] for target hashed account and storage keys.
+    fn overlay_multiproof_v2(
+        provider: P,
+        block_number: u64,
+        input: TrieInputSorted,
+        targets: MultiProofTargetsV2,
+    ) -> Result<DecodedMultiProofV2, StateProofError>;
+}
+
+impl<P> DatabaseProof<P>
+    for Proof<OpProofsTrieCursorFactory<P>, OpProofsHashedAccountCursorFactory<P>>
+where
+    P: OpProofsProviderRO + Clone,
+{
+    /// Create a new [`Proof`] instance from [`crate::OpProofsStorage`].
+    fn from_provider(provider: P, block_number: u64) -> Self {
+        Self::new(
+            OpProofsTrieCursorFactory::new(provider.clone(), block_number),
+            OpProofsHashedAccountCursorFactory::new(provider, block_number),
+        )
+    }
+
+    /// Generates the state proof for target account based on [`TrieInputSorted`].
+    fn overlay_account_proof(
+        provider: P,
+        block_number: u64,
+        input: TrieInputSorted,
+        address: Address,
+        slots: &[B256],
+    ) -> Result<AccountProof, StateProofError> {
+        let nodes_sorted = input.nodes;
+        let state_sorted = input.state;
+        Proof::new(
+            InMemoryTrieCursorFactory::new(
+                OpProofsTrieCursorFactory::new(provider.clone(), block_number),
+                &nodes_sorted,
+            ),
+            HashedPostStateCursorFactory::new(
+                OpProofsHashedAccountCursorFactory::new(provider, block_number),
+                &state_sorted,
+            ),
+        )
+        .with_prefix_sets_mut(input.prefix_sets)
+        .account_proof(address, slots)
+    }
+
+    /// Generates the state [`MultiProof`] for target hashed account and storage keys.
+    fn overlay_multiproof(
+        provider: P,
+        block_number: u64,
+        input: TrieInputSorted,
+        targets: MultiProofTargets,
+    ) -> Result<MultiProof, StateProofError> {
+        let nodes_sorted = input.nodes;
+        let state_sorted = input.state;
+        Proof::new(
+            InMemoryTrieCursorFactory::new(
+                OpProofsTrieCursorFactory::new(provider.clone(), block_number),
+                &nodes_sorted,
+            ),
+            HashedPostStateCursorFactory::new(
+                OpProofsHashedAccountCursorFactory::new(provider, block_number),
+                &state_sorted,
+            ),
+        )
+        .with_prefix_sets_mut(input.prefix_sets)
+        .multiproof(targets)
+    }
+
+    /// Generates the state [`DecodedMultiProofV2`] for target hashed account and storage keys.
+    fn overlay_multiproof_v2(
+        provider: P,
+        block_number: u64,
+        input: TrieInputSorted,
+        targets: MultiProofTargetsV2,
+    ) -> Result<DecodedMultiProofV2, StateProofError> {
+        let nodes_sorted = input.nodes;
+        let state_sorted = input.state;
+        MultiProofCalculator::new(
+            InMemoryTrieCursorFactory::new(
+                OpProofsTrieCursorFactory::new(provider.clone(), block_number),
+                &nodes_sorted,
+            ),
+            HashedPostStateCursorFactory::new(
+                OpProofsHashedAccountCursorFactory::new(provider, block_number),
+                &state_sorted,
+            ),
+            input.prefix_sets.freeze(),
+            Default::default(),
+        )
+        .multiproof(targets)
+    }
+}
+
+/// Extends [`StorageProof`] with operations specific for working with [`crate::OpProofsStorage`].
+pub trait DatabaseStorageProof<P> {
+    /// Create a new [`StorageProof`] from [`crate::OpProofsStorage`] and account address.
+    fn from_provider(provider: P, block_number: u64, address: Address) -> Self;
+
+    /// Generates the storage proof for target slot based on [`TrieInputSorted`].
+    fn overlay_storage_proof(
+        provider: P,
+        block_number: u64,
+        address: Address,
+        slot: B256,
+        storage: HashedStorage,
+    ) -> Result<StorageProof, StateProofError>;
+
+    /// Generates the storage multiproof for target slots based on [`TrieInputSorted`].
+    fn overlay_storage_multiproof(
+        provider: P,
+        block_number: u64,
+        address: Address,
+        slots: &[B256],
+        storage: HashedStorage,
+    ) -> Result<StorageMultiProof, StateProofError>;
+}
+
+impl<P> DatabaseStorageProof<P>
+    for proof::StorageProof<OpProofsTrieCursorFactory<P>, OpProofsHashedAccountCursorFactory<P>>
+where
+    P: OpProofsProviderRO + Clone,
+{
+    /// Create a new [`StorageProof`] from [`crate::OpProofsStorage`] and account address.
+    fn from_provider(provider: P, block_number: u64, address: Address) -> Self {
+        Self::new(
+            OpProofsTrieCursorFactory::new(provider.clone(), block_number),
+            OpProofsHashedAccountCursorFactory::new(provider, block_number),
+            address,
+        )
+    }
+
+    /// Build a proof of the slot value or its absence at this height.
+    fn overlay_storage_proof(
+        provider: P,
+        block_number: u64,
+        address: Address,
+        slot: B256,
+        hashed_storage: HashedStorage,
+    ) -> Result<StorageProof, StateProofError> {
+        let hashed_address = keccak256(address);
+        let prefix_set = hashed_storage.construct_prefix_set();
+        let state_sorted = HashedPostStateSorted::new(
+            Default::default(),
+            HashMap::from_iter([(hashed_address, hashed_storage.into_sorted())]),
+        );
+        proof::StorageProof::new(
+            OpProofsTrieCursorFactory::new(provider.clone(), block_number),
+            HashedPostStateCursorFactory::new(
+                OpProofsHashedAccountCursorFactory::new(provider, block_number),
+                &state_sorted,
+            ),
+            address,
+        )
+        .with_prefix_set_mut(prefix_set)
+        .storage_proof(slot)
+    }
+
+    /// Collect the shared trie paths for the requested storage keys.
+    fn overlay_storage_multiproof(
+        provider: P,
+        block_number: u64,
+        address: Address,
+        slots: &[B256],
+        hashed_storage: HashedStorage,
+    ) -> Result<StorageMultiProof, StateProofError> {
+        let hashed_address = keccak256(address);
+        let targets = slots.iter().map(keccak256).collect();
+        let prefix_set = hashed_storage.construct_prefix_set();
+        let state_sorted = HashedPostStateSorted::new(
+            Default::default(),
+            HashMap::from_iter([(hashed_address, hashed_storage.into_sorted())]),
+        );
+        proof::StorageProof::new(
+            OpProofsTrieCursorFactory::new(provider.clone(), block_number),
+            HashedPostStateCursorFactory::new(
+                OpProofsHashedAccountCursorFactory::new(provider, block_number),
+                &state_sorted,
+            ),
+            address,
+        )
+        .with_prefix_set_mut(prefix_set)
+        .storage_multiproof(targets)
+    }
+}
+
+/// Extends [`StateRoot`] with operations specific for working with [`crate::OpProofsStorage`].
+pub trait DatabaseStateRoot<P>: Sized {
+    /// Calculate the state root for this [`HashedPostState`].
+    /// Internally, this method retrieves prefixsets and uses them
+    /// to calculate incremental state root.
+    ///
+    /// # Returns
+    ///
+    /// The state root for this [`HashedPostState`].
+    fn overlay_root(
+        provider: P,
+        block_number: u64,
+        post_state: HashedPostState,
+    ) -> Result<B256, StateRootError>;
+
+    /// Calculates the state root for this [`HashedPostState`] and returns it alongside trie
+    /// updates. See [`Self::overlay_root`] for more info.
+    fn overlay_root_with_updates(
+        provider: P,
+        block_number: u64,
+        post_state: HashedPostState,
+    ) -> Result<(B256, TrieUpdates), StateRootError>;
+
+    /// Calculates the state root for provided [`HashedPostState`] using cached intermediate nodes.
+    fn overlay_root_from_nodes(
+        provider: P,
+        block_number: u64,
+        input: TrieInputSorted,
+    ) -> Result<B256, StateRootError>;
+
+    /// Calculates the state root and trie updates for provided [`HashedPostState`] using
+    /// cached intermediate nodes.
+    fn overlay_root_from_nodes_with_updates(
+        provider: P,
+        block_number: u64,
+        input: TrieInputSorted,
+    ) -> Result<(B256, TrieUpdates), StateRootError>;
+}
+
+impl<P> DatabaseStateRoot<P>
+    for StateRoot<OpProofsTrieCursorFactory<P>, OpProofsHashedAccountCursorFactory<P>>
+where
+    P: OpProofsProviderRO + Clone,
+{
+    /// Compute the root after overlaying the supplied changes on this historical state.
+    fn overlay_root(
+        provider: P,
+        block_number: u64,
+        post_state: HashedPostState,
+    ) -> Result<B256, StateRootError> {
+        let prefix_sets = post_state.construct_prefix_sets().freeze();
+        let state_sorted = post_state.into_sorted();
+        StateRoot::new(
+            OpProofsTrieCursorFactory::new(provider.clone(), block_number),
+            HashedPostStateCursorFactory::new(
+                OpProofsHashedAccountCursorFactory::new(provider, block_number),
+                &state_sorted,
+            ),
+        )
+        .with_prefix_sets(prefix_sets)
+        .root()
+    }
+
+    /// Return the resulting root and node changes needed to persist the overlay.
+    fn overlay_root_with_updates(
+        provider: P,
+        block_number: u64,
+        post_state: HashedPostState,
+    ) -> Result<(B256, TrieUpdates), StateRootError> {
+        let prefix_sets = post_state.construct_prefix_sets().freeze();
+        let state_sorted = post_state.into_sorted();
+        StateRoot::new(
+            OpProofsTrieCursorFactory::new(provider.clone(), block_number),
+            HashedPostStateCursorFactory::new(
+                OpProofsHashedAccountCursorFactory::new(provider, block_number),
+                &state_sorted,
+            ),
+        )
+        .with_prefix_sets(prefix_sets)
+        .root_with_updates()
+    }
+
+    /// Compute the root using the supplied intermediate nodes.
+    fn overlay_root_from_nodes(
+        provider: P,
+        block_number: u64,
+        input: TrieInputSorted,
+    ) -> Result<B256, StateRootError> {
+        let state_sorted = input.state;
+        let nodes_sorted = input.nodes;
+        StateRoot::new(
+            InMemoryTrieCursorFactory::new(
+                OpProofsTrieCursorFactory::new(provider.clone(), block_number),
+                &nodes_sorted,
+            ),
+            HashedPostStateCursorFactory::new(
+                OpProofsHashedAccountCursorFactory::new(provider, block_number),
+                &state_sorted,
+            ),
+        )
+        .with_prefix_sets(input.prefix_sets.freeze())
+        .root()
+    }
+
+    /// Return the resulting root and node changes needed to persist the overlay.
+    fn overlay_root_from_nodes_with_updates(
+        provider: P,
+        block_number: u64,
+        input: TrieInputSorted,
+    ) -> Result<(B256, TrieUpdates), StateRootError> {
+        let state_sorted = input.state;
+        let nodes_sorted = input.nodes;
+        StateRoot::new(
+            InMemoryTrieCursorFactory::new(
+                OpProofsTrieCursorFactory::new(provider.clone(), block_number),
+                &nodes_sorted,
+            ),
+            HashedPostStateCursorFactory::new(
+                OpProofsHashedAccountCursorFactory::new(provider, block_number),
+                &state_sorted,
+            ),
+        )
+        .with_prefix_sets(input.prefix_sets.freeze())
+        .root_with_updates()
+    }
+}
+
+/// Extends [`StorageRoot`] with operations specific for working with [`crate::OpProofsStorage`].
+pub trait DatabaseStorageRoot<P> {
+    /// Calculates the storage root for provided [`HashedStorage`].
+    fn overlay_root(
+        provider: P,
+        block_number: u64,
+        address: Address,
+        hashed_storage: HashedStorage,
+    ) -> Result<B256, StorageRootError>;
+}
+
+impl<P> DatabaseStorageRoot<P>
+    for StorageRoot<OpProofsTrieCursorFactory<P>, OpProofsHashedAccountCursorFactory<P>>
+where
+    P: OpProofsProviderRO + Clone,
+{
+    /// Compute the root after overlaying the supplied changes on this historical state.
+    fn overlay_root(
+        provider: P,
+        block_number: u64,
+        address: Address,
+        hashed_storage: HashedStorage,
+    ) -> Result<B256, StorageRootError> {
+        let prefix_set = hashed_storage.construct_prefix_set().freeze();
+        let state_sorted =
+            HashedPostState::from_hashed_storage(keccak256(address), hashed_storage).into_sorted();
+        StorageRoot::new(
+            OpProofsTrieCursorFactory::new(provider.clone(), block_number),
+            HashedPostStateCursorFactory::new(
+                OpProofsHashedAccountCursorFactory::new(provider, block_number),
+                &state_sorted,
+            ),
+            address,
+            prefix_set,
+            TrieRootMetrics::new(TrieType::Custom("op_historical_proofs_storage")),
+        )
+        .root()
+    }
+}
+
+/// Extends [`TrieWitness`] with operations specific for working with [`crate::OpProofsStorage`].
+pub trait DatabaseTrieWitness<P> {
+    /// Creates a new [`TrieWitness`] instance from [`crate::OpProofsStorage`].
+    fn from_provider(provider: P, block_number: u64) -> Self;
+
+    /// Generates the trie witness for the target state based on [`TrieInputSorted`].
+    fn overlay_witness(
+        provider: P,
+        block_number: u64,
+        input: TrieInputSorted,
+        target: HashedPostState,
+    ) -> Result<B256Map<Bytes>, TrieWitnessError>;
+}
+
+impl<P> DatabaseTrieWitness<P>
+    for TrieWitness<OpProofsTrieCursorFactory<P>, OpProofsHashedAccountCursorFactory<P>>
+where
+    P: OpProofsProviderRO + Clone,
+{
+    /// Bind proof generation to the supplied provider and block height.
+    fn from_provider(provider: P, block_number: u64) -> Self {
+        Self::new(
+            OpProofsTrieCursorFactory::new(provider.clone(), block_number),
+            OpProofsHashedAccountCursorFactory::new(provider, block_number),
+        )
+    }
+
+    /// Collect node preimages needed to apply the target state.
+    fn overlay_witness(
+        provider: P,
+        block_number: u64,
+        input: TrieInputSorted,
+        target: HashedPostState,
+    ) -> Result<B256Map<Bytes>, TrieWitnessError> {
+        let nodes_sorted = input.nodes;
+        let state_sorted = input.state;
+        TrieWitness::new(
+            InMemoryTrieCursorFactory::new(
+                OpProofsTrieCursorFactory::new(provider.clone(), block_number),
+                &nodes_sorted,
+            ),
+            HashedPostStateCursorFactory::new(
+                OpProofsHashedAccountCursorFactory::new(provider, block_number),
+                &state_sorted,
+            ),
+        )
+        .with_prefix_sets_mut(input.prefix_sets)
+        .always_include_root_node()
+        .compute(target)
+    }
+}

@@ -7,41 +7,28 @@ use alloy_eips::{eip7685::EMPTY_REQUESTS_HASH, merge::BEACON_NONCE};
 use alloy_primitives::{B256, Bloom, U256};
 use alloy_rlp::Encodable;
 use alloy_rpc_types_eth::Withdrawals;
-use reth_ethereum_primitives::{Block, Receipt, TransactionSigned};
+use reth_ethereum_primitives::Block;
 use reth_evm::{
-    EvmFactory,
-    block::{BlockExecutionError, BlockExecutorFactory},
+    BlockExecutionError,
     execute::{BlockAssembler, BlockAssemblerInput},
 };
 use reth_execution_types::BlockExecutionResult;
 use reth_primitives_traits::{SealedHeader, logs_bloom};
-use reth_revm::context::Block as _;
 
-use crate::{config::TaikoNextBlockEnvAttributes, factory::TaikoBlockExecutionCtx};
+use crate::{config::TaikoNextBlockEnvAttributes, factory::TaikoBlockExecutorFactory};
 
-/// A block assembler for the Taiko network that implements the `BlockAssembler` trait.
-///
-/// Taiko headers are assembled entirely from the execution context and EVM environment, so the
-/// assembler carries no state.
+/// Stateless block assembler for Taiko headers and bodies.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TaikoBlockAssembler;
 
-impl<F> BlockAssembler<F> for TaikoBlockAssembler
-where
-    F: for<'a> BlockExecutorFactory<
-            ExecutionCtx<'a> = TaikoBlockExecutionCtx<'a>,
-            Transaction = TransactionSigned,
-            Receipt = Receipt,
-        >,
-    F::EvmFactory: EvmFactory<Spec = TaikoSpecId>,
-{
+impl BlockAssembler<TaikoBlockExecutorFactory> for TaikoBlockAssembler {
     /// The block type produced by the assembler.
     type Block = Block;
 
     /// Builds a Taiko network block.
     fn assemble_block(
         &self,
-        input: BlockAssemblerInput<'_, '_, F>,
+        input: BlockAssemblerInput<'_, '_, TaikoBlockExecutorFactory>,
     ) -> Result<Self::Block, BlockExecutionError> {
         let BlockAssemblerInput {
             evm_env,
@@ -54,8 +41,7 @@ where
             ..
         } = input;
 
-        let block_env = &evm_env.block_env;
-        let timestamp = block_env.timestamp();
+        let block_env = &evm_env.block;
 
         let transactions_root = proofs::calculate_transaction_root(&transactions);
         let receipts_root = proofs::calculate_receipt_root(
@@ -65,15 +51,16 @@ where
 
         let withdrawals = Some(Withdrawals::default());
         let withdrawals_root = Some(EMPTY_WITHDRAWALS);
-        let requests_hash = ctx.is_unzen_active.then_some(EMPTY_REQUESTS_HASH);
+        let is_unzen = evm_env.spec.is_enabled_in(TaikoSpecId::UNZEN);
+        let requests_hash = is_unzen.then_some(EMPTY_REQUESTS_HASH);
         // Only a fork that meters zk gas (Unzen) commits it to the difficulty.
-        let difficulty = if schedule_for(evm_env.cfg_env.spec).is_some() {
+        let difficulty = if schedule_for(evm_env.spec).is_some() {
             U256::from(ctx.finalized_block_zk_gas())
         } else {
             U256::ZERO
         };
 
-        let is_etna = evm_env.cfg_env.spec == TaikoSpecId::ETNA;
+        let is_etna = evm_env.spec == TaikoSpecId::ETNA;
         if is_etna != block_access_list_hash.is_some() {
             return Err(BlockExecutionError::msg(
                 "block access list presence does not match the Etna fork",
@@ -82,27 +69,27 @@ where
         let header = Header {
             parent_hash: ctx.parent_hash,
             ommers_hash: EMPTY_OMMER_ROOT_HASH,
-            beneficiary: block_env.beneficiary(),
+            beneficiary: block_env.beneficiary,
             state_root,
             transactions_root,
             receipts_root,
             withdrawals_root,
             logs_bloom,
-            timestamp: timestamp.to(),
-            mix_hash: block_env.prevrandao().unwrap_or_default(),
+            timestamp: block_env.timestamp.to(),
+            mix_hash: block_env.prevrandao.into(),
             nonce: BEACON_NONCE.into(),
-            base_fee_per_gas: Some(block_env.basefee()),
-            number: block_env.number().to(),
-            gas_limit: block_env.gas_limit(),
+            base_fee_per_gas: Some(block_env.basefee.to()),
+            number: block_env.number.to(),
+            gas_limit: block_env.gas_limit.to(),
             difficulty,
             gas_used: *gas_used,
             extra_data: ctx.extra_data,
             parent_beacon_block_root: ctx.parent_beacon_block_root,
-            blob_gas_used: ctx.is_unzen_active.then_some(0),
-            excess_blob_gas: ctx.is_unzen_active.then_some(0),
+            blob_gas_used: is_unzen.then_some(0),
+            excess_blob_gas: is_unzen.then_some(0),
             requests_hash,
             block_access_list_hash,
-            slot_number: is_etna.then_some(block_env.slot_num()),
+            slot_number: is_etna.then_some(block_env.slot_num.to()),
         };
 
         Ok(Block {
@@ -149,52 +136,24 @@ pub fn etna_header_length_bound(
 
 #[cfg(test)]
 mod test {
-    use alloy_consensus::{Header, Signed, TxLegacy};
-    use alloy_eips::eip7685::{EMPTY_REQUESTS_HASH, Requests};
-    use alloy_primitives::{Address, B256, Bytes, ChainId, Signature, TxKind, U256};
-    use reth_evm::{
-        EvmEnv,
-        execute::{BlockAssembler, BlockAssemblerInput},
-    };
-    use reth_execution_types::BlockExecutionResult;
-    use reth_primitives_traits::SealedHeader;
-    use reth_revm::db::states::BundleState;
+    use reth_ethereum_primitives::Receipt;
+    use reth_evm::BundleState;
     use reth_storage_api::noop::NoopProvider;
 
     use super::*;
-    use crate::factory::{TaikoBlockExecutionCtx, TaikoBlockExecutorFactory};
-    use alethia_reth_evm::spec::TaikoSpecId;
+    use crate::testutil::{unzen_evm_env, unzen_execution_ctx};
 
     #[test]
-    fn assembled_unzen_block_uses_final_zk_gas_as_difficulty() {
+    fn assembled_unzen_block_uses_final_zk_gas_and_empty_blob_and_request_fields() {
         let assembler = TaikoBlockAssembler;
-        let mut evm_env: EvmEnv<TaikoSpecId> = EvmEnv::default();
-        evm_env.cfg_env.spec = TaikoSpecId::UNZEN;
-        evm_env.block_env.number = U256::from(1);
-        evm_env.block_env.timestamp = U256::from(1);
-        evm_env.block_env.gas_limit = 30_000_000;
-        evm_env.block_env.difficulty = U256::from(999_u64);
+        let mut evm_env = unzen_evm_env();
+        evm_env.block.difficulty = U256::from(999_u64);
 
-        let ctx = TaikoBlockExecutionCtx {
-            parent_hash: B256::ZERO,
-            parent_beacon_block_root: None,
-            ommers: &[],
-            withdrawals: None,
-            basefee_per_gas: 0,
-            extra_data: Bytes::default(),
-            is_unzen_active: true,
-            expected_difficulty: None,
-            finalized_block_zk_gas: Default::default(),
-        };
+        let ctx = unzen_execution_ctx();
         ctx.set_finalized_block_zk_gas(42);
 
         let parent = SealedHeader::seal_slow(Header::default());
-        let output: BlockExecutionResult<Receipt> = BlockExecutionResult {
-            receipts: Vec::new(),
-            requests: Requests::default(),
-            gas_used: 0,
-            blob_gas_used: 0,
-        };
+        let output = BlockExecutionResult::<Receipt>::default();
         let bundle_state = BundleState::default();
         let state_provider = NoopProvider::default();
 
@@ -203,7 +162,7 @@ mod test {
                 evm_env,
                 ctx,
                 &parent,
-                vec![sample_transaction()],
+                vec![],
                 &output,
                 &bundle_state,
                 &state_provider,
@@ -213,69 +172,8 @@ mod test {
             .expect("Unzen block should assemble");
 
         assert_eq!(block.header.difficulty, U256::from(42_u64));
-    }
-
-    #[test]
-    fn assembled_unzen_block_sets_requests_hash() {
-        let assembler = TaikoBlockAssembler;
-        let mut evm_env: EvmEnv<TaikoSpecId> = EvmEnv::default();
-        evm_env.cfg_env.spec = TaikoSpecId::UNZEN;
-        evm_env.block_env.number = U256::from(1);
-        evm_env.block_env.timestamp = U256::from(1);
-        evm_env.block_env.gas_limit = 30_000_000;
-
-        let ctx = TaikoBlockExecutionCtx {
-            parent_hash: B256::ZERO,
-            parent_beacon_block_root: Some(B256::ZERO),
-            ommers: &[],
-            withdrawals: None,
-            basefee_per_gas: 0,
-            extra_data: Bytes::default(),
-            is_unzen_active: true,
-            expected_difficulty: None,
-            finalized_block_zk_gas: Default::default(),
-        };
-
-        let parent = SealedHeader::seal_slow(Header::default());
-        let output: BlockExecutionResult<Receipt> = BlockExecutionResult {
-            receipts: Vec::new(),
-            requests: Default::default(),
-            gas_used: 0,
-            blob_gas_used: 0,
-        };
-        let bundle_state = BundleState::default();
-        let state_provider = NoopProvider::default();
-
-        let block = assembler
-            .assemble_block(BlockAssemblerInput::<TaikoBlockExecutorFactory>::new(
-                evm_env,
-                ctx,
-                &parent,
-                vec![sample_transaction()],
-                &output,
-                &bundle_state,
-                &state_provider,
-                B256::ZERO,
-                None,
-            ))
-            .expect("Unzen block should assemble");
-
         assert_eq!(block.header.requests_hash, Some(EMPTY_REQUESTS_HASH));
         assert_eq!(block.header.blob_gas_used, Some(0));
         assert_eq!(block.header.excess_blob_gas, Some(0));
-    }
-
-    fn sample_transaction() -> TransactionSigned {
-        let tx = TxLegacy {
-            chain_id: Some(ChainId::from(167_u64)),
-            nonce: 0,
-            gas_price: 1,
-            gas_limit: 21_000,
-            to: TxKind::Call(Address::ZERO),
-            value: U256::ZERO,
-            input: Bytes::default(),
-        };
-        let signature = Signature::new(U256::from(1_u64), U256::from(2_u64), false);
-        Signed::new_unchecked(tx, signature, B256::ZERO).into()
     }
 }

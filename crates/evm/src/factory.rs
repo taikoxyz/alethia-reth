@@ -1,123 +1,137 @@
-use std::sync::LazyLock;
-
-use alloy_evm::{Database, EvmEnv, EvmFactory};
-use reth_evm::precompiles::PrecompilesMap;
-use reth_revm::{
-    Context, Inspector, MainBuilder, MainContext,
-    context::{
-        BlockEnv, CfgEnv, DBErrorMarker, TxEnv,
-        result::{EVMError, HaltReason},
-    },
-    context_interface::cfg::{GasId, GasParams},
-    inspector::NoOpInspector,
-    interpreter::interpreter::EthInterpreter,
+use alethia_reth_primitives::ETNA_BASEFEE_SHARING_PCTG;
+use evm2::{
+    BaseEvmConfig, Evm, EvmConfig, EvmConfigSelector, EvmFeatures, ExecutionConfig, NoopInspector,
+    OpcodeConfig, Precompiles, SpecId, Version, constants::MAX_TX_TOTAL_GAS_LIMIT_AMSTERDAM,
+    env::BlockEnv, evm::DynDatabase,
 };
+use reth_evm_ethereum::EthEvmEnv;
 
 use crate::{
-    alloy::{TaikoEvmContext, TaikoEvmWrapper},
-    evm::{TaikoEvm, TaikoEvmExtraExecutionCtx},
-    precompiles::precompiles_for,
+    evm::{TaikoEvm, TaikoEvmExtraExecutionCtx, TaikoEvmTypes, TaikoExecutionState},
+    handler::taiko_tx_registry,
     spec::TaikoSpecId,
-    zk_gas::{adapter::ZkGasInspector, operands, schedule::schedule_for},
+    zk_gas::{adapter::ZkGasInspector, meter::ZkGasMeter, operands, schedule::schedule_for},
 };
-use alethia_reth_primitives::ETNA_BASEFEE_SHARING_PCTG;
 
-/// Returns the fee context every Etna EVM starts with: the fixed base-fee share and no anchor
-/// exemption. Earlier forks start without one.
-fn etna_fee_context(spec_id: TaikoSpecId) -> Option<TaikoEvmExtraExecutionCtx> {
-    spec_id.is_enabled_in(TaikoSpecId::ETNA).then(|| {
-        TaikoEvmExtraExecutionCtx::for_anchorless_block(u64::from(ETNA_BASEFEE_SHARING_PCTG))
-    })
+/// Osaka instructions with Unzen's inactive opcode costs and CREATE2 validation order.
+pub struct UnzenConfig;
+
+impl EvmConfig<TaikoEvmTypes> for UnzenConfig {
+    /// All other instructions and gas costs follow Osaka.
+    const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
+    /// Installs the Unzen overrides on a private copy of the Osaka table.
+    const OPCODE_CONFIG: &'static OpcodeConfig<TaikoEvmTypes> = &{
+        let mut config = OpcodeConfig::base::<Self>();
+        operands::install(&mut config);
+        config
+    };
 }
 
-/// Gas that Etna adds to each cold account access and to each access-list address. It is flat
-/// because revm learns a code's length only after reading it. A charge by length could run out of
-/// gas after the read, which leaves the code in the witness for the price of the access alone.
-const ETNA_COLD_ACCOUNT_SURCHARGE: u64 = 2_048;
+/// Selects a compile-time instruction table from the active Taiko fork.
+pub struct TaikoConfigSelector;
 
-/// Amsterdam's gas table with [`ETNA_COLD_ACCOUNT_SURCHARGE`].
-static ETNA_GAS_PARAMS: LazyLock<GasParams> = LazyLock::new(|| {
-    let mut params = GasParams::new_spec(TaikoSpecId::ETNA.into());
-    let surcharged = [GasId::cold_account_additional_cost(), GasId::tx_access_list_address_cost()]
-        .map(|id| (id, params.get(id) + ETNA_COLD_ACCOUNT_SURCHARGE));
-    params.override_gas(surcharged);
-    params
-});
+impl EvmConfigSelector<TaikoEvmTypes> for TaikoConfigSelector {
+    /// Unmodified Ethereum tables for base specifications.
+    type Config<const BASE: u32, const CUSTOM: u32> = BaseEvmConfig<BASE>;
 
-/// Installs [`ETNA_GAS_PARAMS`] on Etna. Earlier forks keep their gas table.
-fn with_etna_gas_params(cfg: CfgEnv<TaikoSpecId>) -> CfgEnv<TaikoSpecId> {
-    if cfg.spec.is_enabled_in(TaikoSpecId::ETNA) {
-        cfg.with_gas_params(ETNA_GAS_PARAMS.clone())
-    } else {
-        cfg
+    /// Shanghai applies through Shasta. Only Unzen overrides Osaka instructions.
+    fn execution_config(spec: TaikoSpecId) -> ExecutionConfig<TaikoEvmTypes> {
+        match spec {
+            TaikoSpecId::UNZEN => ExecutionConfig::for_config::<UnzenConfig>(),
+            TaikoSpecId::ETNA => {
+                ExecutionConfig::for_config::<BaseEvmConfig<{ SpecId::AMSTERDAM as u32 }>>()
+            }
+            TaikoSpecId::GENESIS |
+            TaikoSpecId::ONTAKE |
+            TaikoSpecId::PACAYA |
+            TaikoSpecId::SHASTA => {
+                ExecutionConfig::for_config::<BaseEvmConfig<{ SpecId::SHANGHAI as u32 }>>()
+            }
+        }
     }
 }
 
-/// A factory type for creating instances of the Taiko EVM given a certain input.
+/// Removes Amsterdam's default combined gas cap for Etna, preserving the 2²⁴ regular gas
+/// cap and any nondefault combined limit supplied by a simulation.
+fn taiko_version(spec: TaikoSpecId, mut version: Version) -> Version {
+    if spec == TaikoSpecId::ETNA && version.tx_total_gas_cap == MAX_TX_TOTAL_GAS_LIMIT_AMSTERDAM {
+        version.tx_total_gas_cap = u64::MAX;
+    }
+    version
+}
+
+/// Constructs Taiko EVMs for reth block execution, RPC simulations and replay.
 #[derive(Default, Debug, Clone, Copy)]
 pub struct TaikoEvmFactory;
 
-impl EvmFactory for TaikoEvmFactory {
-    /// The EVM type that this factory creates.
-    type Evm<DB: Database, I: Inspector<TaikoEvmContext<DB>, EthInterpreter>> =
-        TaikoEvmWrapper<DB, I, Self::Precompiles>;
-    /// Transaction environment.
-    type Tx = TxEnv;
-    /// EVM error.
-    type Error<DBError: DBErrorMarker> = EVMError<DBError>;
-    /// Halt reason.
-    type HaltReason = HaltReason;
-    /// The EVM context for inspectors.
-    type Context<DB: Database> = TaikoEvmContext<DB>;
-    /// The EVM specification identifier
-    type Spec = TaikoSpecId;
-    /// Block environment used by the EVM.
-    type BlockEnv = BlockEnv;
-    /// Precompiles used by the EVM.
-    type Precompiles = PrecompilesMap;
-
-    /// Creates a new instance of an EVM.
-    fn create_evm<DB: Database>(
+impl TaikoEvmFactory {
+    /// Combines the selected Taiko instruction table with the caller's runtime gas settings.
+    fn execution_config(
         &self,
-        db: DB,
-        input: EvmEnv<Self::Spec, Self::BlockEnv>,
-    ) -> Self::Evm<DB, NoOpInspector> {
-        let spec_id = input.cfg_env.spec;
-        let schedule = schedule_for(spec_id);
-        let mut evm = Context::mainnet()
-            .with_cfg(with_etna_gas_params(input.cfg_env))
-            .with_block(input.block_env)
-            .with_db(db)
-            .build_mainnet_with_inspector(ZkGasInspector::new(NoOpInspector {}, None))
-            .with_precompiles(PrecompilesMap::from_static(precompiles_for(spec_id)));
-
-        operands::install(evm.instruction.instruction_table_mut(), schedule.is_some());
-
-        let mut evm = TaikoEvm::new(evm).with_zk_gas_schedule(schedule);
-        evm.extra_execution_ctx = etna_fee_context(spec_id);
-        TaikoEvmWrapper::new(evm, false)
+        spec: TaikoSpecId,
+        version: Version,
+    ) -> ExecutionConfig<TaikoEvmTypes> {
+        let mut version = taiko_version(spec, version);
+        // Like revm, resolve markers on every fork; the registry rejects type-4 txs until Unzen.
+        if !spec.is_enabled_in(TaikoSpecId::UNZEN) {
+            version.features.insert(EvmFeatures::EIP7702);
+        }
+        ExecutionConfig::for_spec_and_version(spec, version)
     }
 
-    /// Creates a new instance of an EVM with an inspector.
-    fn create_evm_with_inspector<DB: Database, I: Inspector<Self::Context<DB>>>(
+    /// Initialize fork-specific state before the first transaction or system call.
+    fn configure_evm(&self, evm: &mut Evm<'_, TaikoEvmTypes>) {
+        let spec = evm.config_spec_id();
+        let meter = schedule_for(spec).map(ZkGasMeter::new);
+        if meter.is_some() {
+            evm.set_inspector(ZkGasInspector::new(NoopInspector::default()));
+        }
+        *evm.ext_mut() = TaikoExecutionState {
+            context: spec.is_enabled_in(TaikoSpecId::ETNA).then(|| TaikoEvmExtraExecutionCtx {
+                base_fee_share_pctg: Some(u64::from(ETNA_BASEFEE_SHARING_PCTG)),
+                anchor_nonce: None,
+            }),
+            meter,
+            ..Default::default()
+        };
+    }
+
+    /// Builds a block or simulation environment with Taiko's fork-specific gas limits.
+    pub fn evm_env(
         &self,
-        db: DB,
-        input: EvmEnv<Self::Spec, Self::BlockEnv>,
-        inspector: I,
-    ) -> Self::Evm<DB, I> {
-        let spec_id = input.cfg_env.spec;
-        let schedule = schedule_for(spec_id);
-        let mut evm = Context::mainnet()
-            .with_cfg(with_etna_gas_params(input.cfg_env))
-            .with_block(input.block_env)
-            .with_db(db)
-            .build_mainnet_with_inspector(ZkGasInspector::new(inspector, schedule))
-            .with_precompiles(PrecompilesMap::from_static(precompiles_for(spec_id)));
+        spec: TaikoSpecId,
+        block: BlockEnv<TaikoEvmTypes>,
+        chain_id: u64,
+    ) -> EthEvmEnv<TaikoEvmTypes> {
+        let mut version = Version::new(spec.into());
+        version.chain_id = chain_id;
+        EthEvmEnv::new_with_version(spec, block, taiko_version(spec, version))
+    }
 
-        operands::install(evm.instruction.instruction_table_mut(), schedule.is_some());
-
-        let mut evm = TaikoEvm::new(evm);
-        evm.extra_execution_ctx = etna_fee_context(spec_id);
-        TaikoEvmWrapper::new(evm, true)
+    /// Constructs a block-scoped EVM over the supplied database. Each instance owns its meter.
+    pub fn create_evm<'a>(
+        &self,
+        db: impl DynDatabase + 'a,
+        env: EthEvmEnv<TaikoEvmTypes>,
+    ) -> TaikoEvm<'a> {
+        let mut inner = Evm::new_with_execution_config(
+            self.execution_config(env.spec, env.version),
+            env.spec,
+            env.block,
+            taiko_tx_registry(env.spec),
+            db,
+            Precompiles::base(env.spec.into()),
+        );
+        self.configure_evm(&mut inner);
+        // Match evm2's native fiber size. Host calls recurse on this stack even in debug builds.
+        #[cfg(feature = "std")]
+        let stack = corosensei::stack::DefaultStack::new(16 * 1024 * 1024)
+            .expect("failed to reserve the EVM execution stack");
+        TaikoEvm {
+            inner,
+            inspector: None,
+            #[cfg(feature = "std")]
+            stack,
+        }
     }
 }

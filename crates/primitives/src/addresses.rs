@@ -1,10 +1,8 @@
 //! Taiko-specific addresses and address derivation helpers.
 
-use std::str::FromStr;
-
 use alloy_primitives::{Address, hex};
 
-/// System caller address used for Taiko anchor system-call pre-execution.
+/// Golden Touch account that sends the anchor transaction of pre-Etna blocks.
 pub const TAIKO_GOLDEN_TOUCH_ADDRESS: [u8; 20] = hex!("0x0000777735367b36bc9b61c50022d9d0700db4ec");
 
 /// Generates the network treasury address based on the chain ID.
@@ -27,35 +25,25 @@ pub fn etna_staking_address(chain_id: u64) -> Option<Address> {
 /// the decimal digits of `suffix`, read as 40 hex characters.
 fn chain_constant_address(chain_id: u64, suffix: u32) -> Address {
     let prefix = chain_id.to_string();
-    let suffix = suffix.to_string();
-
-    let total_len = 40;
-    let padding_len = total_len - prefix.len() - suffix.len();
-    let padding = "0".repeat(padding_len);
-
-    let hex_str = format!("0x{prefix}{padding}{suffix}");
-
-    Address::from_str(&hex_str)
+    let width = 40 - prefix.len();
+    format!("0x{prefix}{suffix:0>width$}")
+        .parse()
         .expect("chain constant address generation should always produce a valid address")
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
+    use alloy_primitives::address;
 
     #[test]
     fn test_get_treasury_address() {
         let treasury = get_treasury_address(167000);
-        assert_eq!(
-            treasury,
-            Address::from_str("0x1670000000000000000000000000000000010001").unwrap()
-        );
+        assert_eq!(treasury, address!("0x1670000000000000000000000000000000010001"));
     }
 
     #[test]
     fn etna_staking_address_is_the_per_chain_constant_address() {
-        use alloy_primitives::address;
-
         for (chain_id, expected) in [
             (167_001, address!("0x1670010000000000000000000000000000010003")),
             (167, address!("0x1670000000000000000000000000000000010003")),

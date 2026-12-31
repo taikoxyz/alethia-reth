@@ -21,21 +21,15 @@ jobs:
         with:
           # Non-package scopes explained:
           # - repo: The repository itself (not a specific package)
-          # - main: For release-please PRs
-          # - deps: For dependabot dependency update PRs
-          # - deps-dev: For dependabot devDependency update PRs
           scopes: |
             repo
-            main
             deps
-            deps-dev
             rpc
             chainspec
             reth
             consensus
             block
             evm
-            network
             payload
             db
             docker

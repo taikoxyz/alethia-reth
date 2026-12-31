@@ -7,35 +7,26 @@ use alethia_reth_primitives::payload::attributes::RpcL1Origin;
 use alloy_primitives::U256;
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 use reth_db_api::transaction::DbTx;
-use reth_provider::{BlockReaderIdExt, DBProvider, DatabaseProviderFactory};
+use reth_provider::{DBProvider, DatabaseProviderFactory};
 
-/// trait interface for a custom rpc namespace: `taiko`
-///
-/// This defines the Taiko namespace where all methods are configured as trait functions.
-#[cfg_attr(not(feature = "client"), rpc(server, namespace = "taiko"))]
-#[cfg_attr(feature = "client", rpc(server, client, namespace = "taiko"))]
+#[rpc(server, namespace = "taiko")]
+/// Read-only `taiko` methods for resolving stored L1 origins by L2 block number or head.
 pub trait TaikoExtApi {
     /// Return the stored L1 origin by L2 block id.
     #[method(name = "l1OriginByID")]
     fn l1_origin_by_id(&self, id: U256) -> RpcResult<Option<RpcL1Origin>>;
-    /// Return the latest non-preconfirmation L1 origin pointer.
+    /// Returns the origin record referenced by the stored head.
     #[method(name = "headL1Origin")]
     fn head_l1_origin(&self) -> RpcResult<Option<RpcL1Origin>>;
 }
 
 /// The Taiko RPC extension implementation.
-pub struct TaikoExt<Provider>
-where
-    Provider: DatabaseProviderFactory + BlockReaderIdExt,
-{
+pub struct TaikoExt<Provider> {
     /// Provider used for read-only DB access.
     provider: Provider,
 }
 
-impl<Provider> TaikoExt<Provider>
-where
-    Provider: DatabaseProviderFactory + BlockReaderIdExt,
-{
+impl<Provider> TaikoExt<Provider> {
     /// Creates a new instance of `TaikoExt` with the given provider.
     pub fn new(provider: Provider) -> Self {
         Self { provider }
@@ -44,7 +35,7 @@ where
 
 impl<Provider> TaikoExtApiServer for TaikoExt<Provider>
 where
-    Provider: DatabaseProviderFactory + BlockReaderIdExt + 'static,
+    Provider: DatabaseProviderFactory + 'static,
 {
     /// Retrieves the L1 origin by its ID from the database.
     fn l1_origin_by_id(&self, id: U256) -> RpcResult<Option<RpcL1Origin>> {

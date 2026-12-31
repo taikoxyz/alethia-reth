@@ -1,11 +1,7 @@
 #!/usr/bin/env bash
 #
-# Fails when the lockfile resolves reth from more than one source.
-# reth-optimism-trie resolves its reth dependencies inside the OP monorepo workspace, so the graph
-# only stays coherent while Alethia's reth pin references the exact repository and commit OP pins
-# (see the reth-optimism-trie note in Cargo.toml). OP may pin a fork rather than paradigmxyz/reth,
-# and cargo treats every distinct source string (URL, `.git` suffix, `rev`/`tag`/`branch` query) as a
-# different source, so any drift splits the workspace into two incompatible reth copies.
+# All reth crates, including dependencies of the local proof store, must agree
+# on the upstream revision. Cargo treats distinct git selectors as distinct types.
 set -euo pipefail
 
 # Distinct full source strings of every reth git dependency.
@@ -16,6 +12,12 @@ count=$(printf '%s' "$sources" | grep -c . || true)
 if [ "$count" -ne 1 ]; then
     echo "Error: expected exactly one reth git source in Cargo.lock, found $count:" >&2
     printf '%s\n' "$sources" >&2
+    exit 1
+fi
+
+if [[ "$sources" != git+https://github.com/paradigmxyz/reth\?* ]] ||
+    grep -qE '^source = "git\+https://github\.com/ethereum-optimism/(optimism|reth)(\.git)?[?#]' Cargo.lock; then
+    echo "Error: expected upstream paradigmxyz/reth and a local proof store" >&2
     exit 1
 fi
 

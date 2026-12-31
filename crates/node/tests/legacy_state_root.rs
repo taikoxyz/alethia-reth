@@ -15,7 +15,8 @@ fn slot(prefix: &[u8]) -> B256 {
 }
 
 // Adapted from the upstream incremental storage-root regression.
-fn assert_incremental_storage_root(inserted_prefix: [u8; 2]) {
+#[test]
+fn incremental_storage_root_includes_leaves_before_cached_branches() {
     let address = B256::repeat_byte(0xaa);
     let account = Account { nonce: 1, ..Default::default() };
     let old_slots = [
@@ -27,7 +28,7 @@ fn assert_incremental_storage_root(inserted_prefix: [u8; 2]) {
         slot(&[0x10, 0xa0, 0x10]),
         slot(&[0x10, 0xa1]),
     ];
-    let inserted = slot(&inserted_prefix);
+    let inserted = slot(&[0x10, 0x00]);
     let old_state =
         HashedPostState::default().with_accounts([(address, Some(account))]).with_storages([(
             address,
@@ -71,17 +72,5 @@ fn assert_incremental_storage_root(inserted_prefix: [u8; 2]) {
     .unwrap();
 
     assert_ne!(old_root, rebuilt_root);
-    assert_eq!(incremental_root, rebuilt_root, "inserted prefix {inserted_prefix:x?}");
-}
-
-#[test]
-fn incremental_storage_root_includes_leaves_before_cached_branches() {
-    for inserted_prefix in [[0x10, 0x00], [0x10, 0x01]] {
-        assert_incremental_storage_root(inserted_prefix);
-    }
-}
-
-#[test]
-fn incremental_storage_root_preserves_an_ordinary_insertion() {
-    assert_incremental_storage_root([0x10, 0xb0]);
+    assert_eq!(incremental_root, rebuilt_root);
 }

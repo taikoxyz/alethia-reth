@@ -1,10 +1,9 @@
-FROM rust:1.99.0-bookworm AS build
+FROM rust:1.100.0-bookworm AS build
 
 WORKDIR /app
 
 RUN apt-get update && \
-  apt-get -y upgrade && \
-  apt-get install -y git libclang-dev pkg-config curl build-essential && \
+  apt-get install -y libclang-dev && \
   rm -rf /var/lib/apt/lists/*
 
 COPY ./ .

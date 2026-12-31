@@ -1,60 +1,51 @@
 #![allow(clippy::too_many_arguments)]
 
-use std::sync::Arc;
-
 use alloy_consensus::BlockHeader as _;
 use alloy_eips::{BlockId, BlockNumberOrTag};
 use alloy_json_rpc::RpcObject;
-use alloy_primitives::{Bytes, U256};
-use async_trait::async_trait;
+use alloy_primitives::{Address, Bytes, U256};
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
-use reth::{
-    revm::primitives::Address,
-    transaction_pool::{PoolConsensusTx, PoolTransaction, TransactionPool},
-};
+use reth::transaction_pool::{PoolConsensusTx, PoolTransaction, TransactionPool};
 use reth_db_api::transaction::{DbTx, DbTxMut};
-use reth_ethereum::{EthPrimitives, TransactionSigned};
-use reth_evm::{
-    ConfigureEngineEvm, block::BlockExecutionError, eth::receipt_builder::ReceiptBuilder,
-    execute::BlockBuilder,
-};
-use reth_evm_ethereum::RethReceiptBuilder;
-use reth_node_api::{Block, NodePrimitives};
+use reth_ethereum::TransactionSigned;
+use reth_evm::{ConfigureEvm, database::StateProviderDatabase, execute::BlockBuilder};
+use reth_node_api::NodePrimitives;
 use reth_provider::{
     BlockReaderIdExt, ChainSpecProvider, DBProvider, DatabaseProviderFactory, StateProvider,
     StateProviderFactory,
 };
-use reth_revm::{State, database::StateProviderDatabase};
 use reth_rpc_eth_api::{RpcConvert, RpcTransaction};
 use reth_rpc_eth_types::EthApiError;
+use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::eth::error::internal_eth_error;
 use alethia_reth_block::{
-    assembler::TaikoBlockAssembler,
-    config::TaikoNextBlockEnvAttributes,
-    executor::TaikoBlockExecutor,
-    factory::TaikoBlockExecutorFactory,
+    config::{TaikoEvmConfig, TaikoNextBlockEnvAttributes},
     tx_selection::{
         DEFAULT_DA_ZLIB_GUARD_BYTES, SelectionOutcome, TxSelectionConfig, ZkOverflowMemory,
         select_and_execute_pool_transactions, selection_state_seed,
     },
 };
-use alethia_reth_chainspec::spec::TaikoChainSpec;
 use alethia_reth_db::model::{
     BatchToLastBlock, STORED_L1_HEAD_ORIGIN_KEY, StoredL1HeadOriginTable, StoredL1OriginTable,
 };
-use alethia_reth_evm::{alloy::TaikoZkGasEvm, factory::TaikoEvmFactory};
-use alethia_reth_primitives::{
-    engine::types::TaikoExecutionData, payload::attributes::RpcL1Origin,
-};
+use alethia_reth_evm::zk_gas::unzen::BLOCK_ZK_GAS_LIMIT;
+use alethia_reth_primitives::payload::attributes::RpcL1Origin;
 
-/// Batch-lookup helpers that resolve the last block for a proposal/batch id.
 mod lookup;
-/// `taikoAuth` request/response types for tx-pool simulation endpoints.
-mod types;
 
-pub use types::{PreBuiltTxList, TxPoolContentParams, TxPoolContentWithMinTipParams};
+/// A pre-built transaction list that contains the mempool content.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreBuiltTxList<T> {
+    /// Selected transactions encoded for RPC response delivery.
+    pub tx_list: Vec<T>,
+    /// Estimated gas used by all transactions in `tx_list`.
+    pub estimated_gas_used: u64,
+    /// Total transaction-list byte length used for DA constraints.
+    pub bytes_length: u64,
+}
 
 /// Conservative zk gas reserved for the mandatory anchor during tx-pool preselection.
 ///
@@ -62,18 +53,7 @@ pub use types::{PreBuiltTxList, TxPoolContentParams, TxPoolContentWithMinTipPara
 /// headroom for anchor execution changes while retaining 98% of the Unzen block budget for user
 /// transactions. Revisit this value if the anchor implementation changes substantially.
 const TX_POOL_ANCHOR_ZK_GAS_RESERVE: u64 = 2_000_000;
-
-/// Applies the anchor zk gas safety margin before tx-pool transaction simulation.
-fn reserve_anchor_zk_gas_for_tx_pool_selection<Evm, Spec, R>(
-    executor: &mut TaikoBlockExecutor<'_, Evm, Spec, R>,
-) -> Result<(), BlockExecutionError>
-where
-    Evm: TaikoZkGasEvm,
-    Spec: Clone,
-    R: ReceiptBuilder,
-{
-    executor.reserve_block_zk_gas(TX_POOL_ANCHOR_ZK_GAS_RESERVE)
-}
+const _: () = assert!(TX_POOL_ANCHOR_ZK_GAS_RESERVE < BLOCK_ZK_GAS_LIMIT);
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -91,11 +71,8 @@ fn combined_tx_lists_gas_limit(
     })
 }
 
-/// trait interface for a custom auth rpc namespace: `taikoAuth`
-///
-/// This defines the Taiko namespace where all methods are configured as trait functions.
-#[cfg_attr(not(feature = "client"), rpc(server, namespace = "taikoAuth"))]
-#[cfg_attr(feature = "client", rpc(server, client, namespace = "taikoAuth"))]
+#[rpc(server, namespace = "taikoAuth")]
+/// Authenticated `taikoAuth` methods for origin storage, batch lookups and pool selection.
 pub trait TaikoAuthExtApi<T: RpcObject> {
     /// Stores the current L1 head origin block id.
     #[method(name = "setHeadL1Origin")]
@@ -148,17 +125,10 @@ pub trait TaikoAuthExtApi<T: RpcObject> {
         locals: Option<Vec<Address>>,
         max_transactions_lists: u64,
     ) -> RpcResult<Vec<PreBuiltTxList<T>>>;
-
-    /// Returns the built-in `EtnaStaking` proxy address every Etna block-start call targets, or
-    /// `null` on a chain without one. Drivers compare it with the address their config hash
-    /// commits.
-    #[method(name = "etnaStakingAddress")]
-    async fn etna_staking_address(&self) -> RpcResult<Option<Address>>;
 }
 
 /// A concrete implementation of the `TaikoAuthExtApi` trait.
-#[derive(Clone)]
-pub struct TaikoAuthExt<Pool, Eth, Evm, Provider: DatabaseProviderFactory> {
+pub struct TaikoAuthExt<Pool, Eth, Provider: DatabaseProviderFactory> {
     /// Provider used for block lookups and database access.
     provider: Provider,
     /// Transaction pool used during candidate-list selection.
@@ -166,29 +136,21 @@ pub struct TaikoAuthExt<Pool, Eth, Evm, Provider: DatabaseProviderFactory> {
     /// RPC transaction converter used for pending tx formatting.
     tx_resp_builder: Eth,
     /// EVM configuration used to construct candidate payload environments.
-    evm_config: Evm,
-    /// Zk gas overflows remembered across candidate-list selections; clones share the same
-    /// memory.
-    zk_overflows: Arc<ZkOverflowMemory>,
+    evm_config: TaikoEvmConfig,
+    /// Zk gas overflows remembered across candidate-list selections.
+    zk_overflows: ZkOverflowMemory,
 }
 
-impl<Pool, Eth, Evm, Provider: DatabaseProviderFactory> TaikoAuthExt<Pool, Eth, Evm, Provider> {
+impl<Pool, Eth, Provider: DatabaseProviderFactory> TaikoAuthExt<Pool, Eth, Provider> {
     /// Creates a new instance of `TaikoAuthExt` with the given provider and an empty zk gas
     /// overflow memory.
-    pub fn new(provider: Provider, pool: Pool, tx_resp_builder: Eth, evm_config: Evm) -> Self {
-        Self { provider, pool, tx_resp_builder, evm_config, zk_overflows: Arc::default() }
-    }
-
-    /// Stores the current L1 head origin block id.
-    fn store_head_l1_origin(&self, id: U256) -> RpcResult<U256> {
-        let tx = self.provider.database_provider_rw().map_err(internal_eth_error)?.into_tx();
-
-        tx.put::<StoredL1HeadOriginTable>(STORED_L1_HEAD_ORIGIN_KEY, id.to::<u64>())
-            .map_err(internal_eth_error)?;
-
-        tx.commit().map_err(internal_eth_error)?;
-
-        Ok(id)
+    pub fn new(
+        provider: Provider,
+        pool: Pool,
+        tx_resp_builder: Eth,
+        evm_config: TaikoEvmConfig,
+    ) -> Self {
+        Self { provider, pool, tx_resp_builder, evm_config, zk_overflows: Default::default() }
     }
 
     /// Stores the mapping from batch ID to its last block number.
@@ -200,27 +162,8 @@ impl<Pool, Eth, Evm, Provider: DatabaseProviderFactory> TaikoAuthExt<Pool, Eth, 
     }
 }
 
-impl<Pool, Eth, Evm, Provider: DatabaseProviderFactory> TaikoAuthExt<Pool, Eth, Evm, Provider>
-where
-    Evm: reth_evm::ConfigureEvm<
-            BlockExecutorFactory = TaikoBlockExecutorFactory<
-                RethReceiptBuilder,
-                Arc<TaikoChainSpec>,
-                TaikoEvmFactory,
-            >,
-        >,
-{
-    /// Returns the `EtnaStaking` proxy address from the block executor's spec, the source the
-    /// block-start call reads, or `None` when that chain has none.
-    pub(super) fn read_etna_staking_address(&self) -> Option<Address> {
-        let spec: &TaikoChainSpec = self.evm_config.block_executor_factory().spec();
-        alethia_reth_chainspec::spec::TaikoExecutorSpec::etna_staking_address(spec)
-    }
-}
-
-#[async_trait]
-impl<Pool, Eth, Evm, Provider> TaikoAuthExtApiServer<RpcTransaction<Eth::Network>>
-    for TaikoAuthExt<Pool, Eth, Evm, Provider>
+impl<Pool, Eth, Provider> TaikoAuthExtApiServer<RpcTransaction<Eth::Network>>
+    for TaikoAuthExt<Pool, Eth, Provider>
 where
     Pool: TransactionPool<Transaction: PoolTransaction<Consensus = TransactionSigned>> + 'static,
     Eth: RpcConvert<Primitives: NodePrimitives<SignedTx = PoolConsensusTx<Pool>>> + 'static,
@@ -229,22 +172,17 @@ where
         + ChainSpecProvider<ChainSpec: reth::chainspec::Hardforks>
         + StateProviderFactory
         + 'static,
-    Evm: ConfigureEngineEvm<
-            TaikoExecutionData,
-            Primitives = EthPrimitives,
-            NextBlockEnvCtx = TaikoNextBlockEnvAttributes,
-            BlockExecutorFactory = TaikoBlockExecutorFactory<
-                RethReceiptBuilder,
-                Arc<TaikoChainSpec>,
-                TaikoEvmFactory,
-            >,
-            BlockAssembler = TaikoBlockAssembler,
-        > + 'static,
-    Evm::Error: core::fmt::Debug,
 {
     /// Sets the L1 head origin in the database.
     async fn set_head_l1_origin(&self, id: U256) -> RpcResult<U256> {
-        self.store_head_l1_origin(id)
+        let tx = self.provider.database_provider_rw().map_err(internal_eth_error)?.into_tx();
+
+        tx.put::<StoredL1HeadOriginTable>(STORED_L1_HEAD_ORIGIN_KEY, id.to::<u64>())
+            .map_err(internal_eth_error)?;
+
+        tx.commit().map_err(internal_eth_error)?;
+
+        Ok(id)
     }
 
     /// Sets the L1 origin signature in the database.
@@ -287,9 +225,7 @@ where
 
     /// Retrieves the last L1 origin for the given batch ID.
     async fn last_l1_origin_by_batch_id(&self, batch_id: U256) -> RpcResult<Option<RpcL1Origin>> {
-        let Some(block_id) = self.filter_batch_lookup_block_number(Some(
-            self.resolve_last_block_number_by_batch_id(batch_id)?,
-        )) else {
+        let Some(block_id) = self.last_block_id_by_batch_id(batch_id).await? else {
             return Ok(None);
         };
         self.read_l1_origin_by_block_id(block_id)
@@ -314,13 +250,9 @@ where
         &self,
         batch_id: U256,
     ) -> RpcResult<Option<RpcL1Origin>> {
-        let Some(block_id) = self.read_cached_last_block_number_by_batch_id(batch_id)? else {
+        let Some(block_id) = self.last_certain_block_id_by_batch_id(batch_id).await? else {
             return Ok(None);
         };
-        let Some(block_id) = self.filter_batch_lookup_block_number(Some(block_id)) else {
-            return Ok(None);
-        };
-
         self.read_l1_origin_by_block_id(block_id)
     }
 
@@ -366,26 +298,18 @@ where
         let combined_gas_limit =
             combined_tx_lists_gas_limit(block_max_gas_limit, max_transactions_lists)?;
 
-        // Fetch the parent block and its state, for building the prebuilt transaction lists later.
-        let parent_block = self
+        let parent = &self
             .provider
-            .block_by_number_or_tag(BlockNumberOrTag::Latest)
+            .latest_header()
             .map_err(internal_eth_error)?
             .ok_or(EthApiError::HeaderNotFound(BlockId::Number(BlockNumberOrTag::Latest)))?;
-        let sealed_parent = parent_block.seal();
-        let parent = sealed_parent.sealed_header();
 
-        let state_provider = self.provider.state_by_block_hash(parent.hash()).map_err(|_| {
-            EthApiError::EvmCustom("Failed to initialize EVM state provider".to_string())
-        })?;
-        let mut db = State::builder()
-            .with_database(StateProviderDatabase::new((&state_provider).into_evm_state_provider()))
-            .with_bundle_update()
-            .build();
+        let state_provider =
+            self.provider.state_by_block_hash(parent.hash()).map_err(internal_eth_error)?;
+        let mut db = StateProviderDatabase::new((&state_provider).into_evm_state_provider());
 
         info!(target: "taiko_rpc_payload_builder", ?parent, "Building prebuilt transaction based on the parent block");
 
-        // Create the block builder based on the parent block and the provided attributes.
         let env_attributes = TaikoNextBlockEnvAttributes {
             timestamp: parent.timestamp(),
             suggested_fee_recipient: beneficiary,
@@ -395,22 +319,19 @@ where
             base_fee_per_gas: base_fee,
             parent_beacon_block_root: None,
         };
-        // Selection starts from the state this simulation runs in: the parent and the block
-        // environment it executes with.
-        let state_seed = selection_state_seed(parent.hash(), &env_attributes, &[]);
+        let state_seed = selection_state_seed(parent.hash(), &env_attributes);
         let mut builder = self
             .evm_config
             .builder_for_next_block(&mut db, parent, env_attributes)
-            .map_err(|_| {
-            EthApiError::EvmCustom("failed to create block builder from EVM config".to_string())
-        })?;
+            .map_err(internal_eth_error)?;
 
-        reserve_anchor_zk_gas_for_tx_pool_selection(builder.executor_mut())
+        builder
+            .executor_mut()
+            .reserve_block_zk_gas(TX_POOL_ANCHOR_ZK_GAS_RESERVE)
             .map_err(|err| EthApiError::Internal(err.into()))?;
 
         info!(target: "taiko_rpc_payload_builder", ?base_fee, ?block_max_gas_limit, ?max_bytes_per_tx_list, ?locals, ?max_transactions_lists, "Building prebuilt transaction lists from the pool");
 
-        // Use the shared transaction selection logic
         let config = TxSelectionConfig {
             base_fee,
             gas_limit_per_list: block_max_gas_limit,
@@ -430,39 +351,31 @@ where
             &self.zk_overflows,
             || false,
         ) {
-            Ok(SelectionOutcome::Completed(lists)) => {
-                // Convert ExecutedTxList to PreBuiltTxList with RPC transactions
-                lists
-                    .into_iter()
-                    .map(|list| {
-                        let tx_list = list
-                            .transactions
-                            .into_iter()
-                            .map(|etx| {
-                                self.tx_resp_builder
-                                    .fill_pending(etx.tx)
-                                    .map_err(|e| EthApiError::Other(Box::new(e.into())))
-                            })
-                            .collect::<Result<Vec<_>, _>>()?;
-                        Ok(PreBuiltTxList {
-                            tx_list,
-                            estimated_gas_used: list.gas.used(),
-                            bytes_length: list.total_da_bytes,
+            Ok(SelectionOutcome::Completed(lists)) => lists
+                .into_iter()
+                .map(|list| {
+                    let tx_list = list
+                        .transactions
+                        .into_iter()
+                        .map(|etx| {
+                            self.tx_resp_builder
+                                .fill_pending(etx.tx)
+                                .map_err(|e| EthApiError::Other(Box::new(e.into())))
                         })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(PreBuiltTxList {
+                        tx_list,
+                        estimated_gas_used: list.gas.used(),
+                        bytes_length: list.total_da_bytes,
                     })
-                    .collect::<Result<Vec<_>, EthApiError>>()
-                    .map_err(Into::into)
-            }
+                })
+                .collect::<Result<Vec<_>, EthApiError>>()
+                .map_err(Into::into),
             Ok(SelectionOutcome::Cancelled) => {
                 // Should never happen since we pass || false
                 unreachable!("tx selection should never be cancelled")
             }
             Err(err) => Err(EthApiError::Internal(err.into()).into()),
         }
-    }
-
-    /// Returns the block executor spec's built-in `EtnaStaking` proxy address.
-    async fn etna_staking_address(&self) -> RpcResult<Option<Address>> {
-        Ok(self.read_etna_staking_address())
     }
 }

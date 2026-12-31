@@ -1,36 +1,31 @@
 use std::sync::Arc;
 
-use alloy_hardforks::EthereumHardforks;
 use alloy_primitives::U256;
 use reth_basic_payload_builder::{
     BuildArguments, BuildOutcome, MissingPayloadBehaviour, PayloadBuilder, PayloadConfig,
 };
 use reth_errors::RethError;
-use reth_ethereum::{Block, EthPrimitives};
+use reth_ethereum::{Block, TransactionSigned, chainspec::EthereumHardforks};
 use reth_evm::{
-    ConfigureEvm,
+    BlockExecutor, ConfigureEvm, EvmEnv, OnStateHook,
+    database::StateProviderDatabase,
     execute::{BlockBuilder, BlockBuilderOutcome},
 };
-use reth_evm_ethereum::RethReceiptBuilder;
 use reth_execution_cache::{CachedStateMetrics, CachedStateMetricsSource, CachedStateProvider};
 use reth_payload_builder::EthBuiltPayload;
 use reth_payload_builder_primitives::PayloadBuilderError;
 use reth_primitives_traits::SealedBlock;
-use reth_provider::{
-    BlockReader, ChainSpecProvider, EvmStateProvider, StateProvider, StateProviderFactory,
-};
-use reth_revm::{database::StateProviderDatabase, db::State};
+use reth_provider::{ChainSpecProvider, EvmStateProvider, StateProvider, StateProviderFactory};
+use reth_transaction_pool::{PoolTransaction, TransactionPool};
 use tracing::{debug, warn};
 
 use alethia_reth_block::{
-    assembler::{TaikoBlockAssembler, etna_header_length_bound},
+    assembler::etna_header_length_bound,
     config::{TaikoEvmConfig, TaikoNextBlockEnvAttributes},
-    factory::TaikoBlockExecutorFactory,
     tx_selection::{ZkOverflowMemory, selection_state_seed},
 };
 use alethia_reth_chainspec::{hardfork::TaikoHardforks, spec::TaikoChainSpec};
 use alethia_reth_consensus::validation::ANCHOR_V3_V4_GAS_LIMIT;
-use alethia_reth_evm::factory::TaikoEvmFactory;
 use alethia_reth_primitives::{
     etna::{ETNA_MAX_BLOCK_BYTES, execution_block_length, max_txs_payload_len},
     payload::{attributes::TaikoPayloadAttributes, builder::TaikoPayloadBuilderAttributes},
@@ -41,78 +36,192 @@ use self::execution::{
     execute_provided_transactions,
 };
 
-/// Transaction-phase execution helpers for legacy/new-mode payload construction.
 mod execution;
-/// Runner for the shared Unzen zk gas block vectors.
 #[cfg(test)]
 mod zk_gas_vectors;
 
 /// Taiko payload builder.
 #[derive(Debug, Clone)]
-pub struct TaikoPayloadBuilder<Client, Pool, EvmConfig = TaikoEvmConfig> {
+pub struct TaikoPayloadBuilder<Client, Pool> {
     /// Client providing access to node state.
     client: Client,
     /// Transaction pool for selecting transactions.
     pool: Pool,
     /// EVM configuration for payload building.
-    evm_config: EvmConfig,
+    evm_config: TaikoEvmConfig,
     /// Zk gas overflows remembered across mempool selections; clones share the same memory.
     zk_overflows: Arc<ZkOverflowMemory>,
 }
 
-impl<Client, Pool, EvmConfig> TaikoPayloadBuilder<Client, Pool, EvmConfig> {
+impl<Client, Pool> TaikoPayloadBuilder<Client, Pool> {
     /// Creates a new payload builder with the given client, pool, and EVM config, and an empty
     /// zk gas overflow memory.
-    pub fn new(client: Client, pool: Pool, evm_config: EvmConfig) -> Self {
+    pub fn new(client: Client, pool: Pool, evm_config: TaikoEvmConfig) -> Self {
         Self { client, pool, evm_config, zk_overflows: Arc::default() }
     }
 }
 
-impl<Client, Pool, EvmConfig> PayloadBuilder for TaikoPayloadBuilder<Client, Pool, EvmConfig>
+impl<Client, Pool> PayloadBuilder for TaikoPayloadBuilder<Client, Pool>
 where
-    EvmConfig: ConfigureEvm<
-            Primitives = EthPrimitives,
-            NextBlockEnvCtx = TaikoNextBlockEnvAttributes,
-            BlockExecutorFactory = TaikoBlockExecutorFactory<
-                RethReceiptBuilder,
-                Arc<TaikoChainSpec>,
-                TaikoEvmFactory,
-            >,
-            BlockAssembler = TaikoBlockAssembler,
-        > + Clone,
-    EvmConfig::Error: core::fmt::Debug,
-    Client: StateProviderFactory
-        + ChainSpecProvider<ChainSpec = TaikoChainSpec>
-        + reth_provider::BlockReader
-        + Clone,
-    Pool: reth_transaction_pool::TransactionPool<
-            Transaction: reth_transaction_pool::PoolTransaction<
-                Consensus = reth_ethereum::TransactionSigned,
-            >,
-        > + Clone,
+    Client: StateProviderFactory + ChainSpecProvider<ChainSpec = TaikoChainSpec> + Clone,
+    Pool: TransactionPool<Transaction: PoolTransaction<Consensus = TransactionSigned>>,
 {
     /// The payload attributes type to accept for building.
     type Attributes = TaikoPayloadAttributes;
     /// The type of the built payload.
     type BuiltPayload = EthBuiltPayload;
 
-    /// Tries to build a transaction payload using provided arguments.
-    ///
-    /// Constructs a transaction payload based on the given arguments,
-    /// returning a `Result` indicating success or an error if building fails.
-    ///
-    /// # Arguments
-    ///
-    /// - `args`: Build arguments containing necessary components.
-    ///
-    /// # Returns
-    ///
-    /// A `Result` indicating the build outcome or an error.
+    /// Builds one Taiko payload from the given transaction list, or from the pool without one.
     fn try_build(
         &self,
         args: BuildArguments<TaikoPayloadAttributes, EthBuiltPayload>,
     ) -> Result<BuildOutcome<EthBuiltPayload>, PayloadBuilderError> {
-        taiko_payload(&self.evm_config, &self.client, &self.pool, &self.zk_overflows, args)
+        let Self { client, pool, evm_config, zk_overflows } = self;
+        let BuildArguments {
+            mut cached_reads,
+            execution_cache,
+            mut state_root_handle,
+            config,
+            cancel,
+            best_payload: _,
+        } = args;
+        let chain_spec = client.chain_spec();
+        let TaikoPayloadBuilderAttributes { transactions, anchor_transaction } =
+            normalize_payload_config(&config, chain_spec.as_ref())?;
+        let PayloadConfig { parent_header, attributes, payload_id, .. } = config;
+        let timestamp = attributes.payload_attributes.timestamp;
+
+        // Etna blocks are bounded in bytes. The header is sealed after execution, so the
+        // transaction byte budget leaves room for a bound on its length.
+        let is_etna = chain_spec.is_etna_active(timestamp);
+        let env_attributes = next_block_env_attributes(&attributes);
+        let tx_bytes_budget = is_etna.then(|| {
+            let header_reserve = etna_header_length_bound(&parent_header, &env_attributes);
+            max_txs_payload_len(header_reserve, ETNA_MAX_BLOCK_BYTES)
+                .expect("the Etna header bound fits ETNA_MAX_BLOCK_BYTES")
+        });
+
+        // Execution reads go through the execution cache when one is supplied; `finish` roots the
+        // block through the uncached provider, since the cache only serves EVM reads.
+        let state_provider = client.state_by_block_hash(parent_header.hash())?;
+        let evm_state_provider = (&state_provider).into_evm_state_provider();
+        let cached_state_provider = execution_cache.map(|execution_cache| {
+            CachedStateProvider::new(
+                &evm_state_provider,
+                execution_cache.cache().clone(),
+                Some(CachedStateMetrics::zeroed(CachedStateMetricsSource::Builder)),
+            )
+        });
+        let state = StateProviderDatabase::new(
+            cached_state_provider
+                .as_ref()
+                .map(|provider| provider as &dyn EvmStateProvider)
+                .unwrap_or(&evm_state_provider),
+        );
+        let db = cached_reads.as_db_mut(state);
+
+        debug!(target: "payload_builder", id=%payload_id, parent_hash=?parent_header.hash(), parent_number=parent_header.number, "building new payload");
+
+        let block_state_seed = selection_state_seed(parent_header.hash(), &env_attributes);
+        let mut builder = evm_config
+            .builder_for_next_block(db, &parent_header, env_attributes)
+            .map_err(PayloadBuilderError::other)?;
+
+        if is_etna {
+            builder.executor_mut().enable_block_access_list_builder();
+        }
+        // Stream committed changes, including system calls, to the sparse trie task.
+        let use_state_root_task = if let Some(task) = state_root_handle.as_mut() {
+            let mut hook = task.take_state_hook();
+            builder.set_state_hook(move |update| hook.on_state(update))
+        } else {
+            false
+        };
+
+        builder.apply_pre_execution_changes().map_err(PayloadBuilderError::other)?;
+
+        let base_fee = builder.evm_env().block_base_fee();
+
+        let execution = match &transactions {
+            Some(transactions) => {
+                debug!(target: "payload_builder", id=%payload_id, tx_count=transactions.len(), "using provided transaction list");
+                execute_provided_transactions(
+                    &mut builder,
+                    transactions,
+                    base_fee,
+                    tx_bytes_budget,
+                    &cancel,
+                )?
+            }
+            None => {
+                debug!(target: "payload_builder", id=%payload_id, "selecting transactions from mempool");
+                let gas_limit = pool_gas_limit(
+                    chain_spec.as_ref(),
+                    timestamp,
+                    attributes.block_metadata.gas_limit,
+                );
+
+                let ctx = PoolExecutionContext {
+                    anchor_tx: anchor_transaction.as_ref(),
+                    parent_header: &parent_header,
+                    block_state_seed,
+                    block_timestamp: timestamp,
+                    payload_id: payload_id.to_string(),
+                    base_fee,
+                    gas_limit,
+                    zk_overflows,
+                    tx_bytes_budget,
+                };
+
+                execute_pool_transactions(&mut builder, pool, &chain_spec, &ctx, &cancel)?
+            }
+        };
+        let ExecutionOutcome::Completed(mut total_fees) = execution else {
+            return Ok(BuildOutcome::Cancelled);
+        };
+
+        // Finishing the executor drops its hook before the callback waits for the trie task.
+        let outcome = builder.finish_with_state_root(state_provider.as_ref(), |_| {
+            let Some(mut handle) = state_root_handle.filter(|_| use_state_root_task) else {
+                return Ok(None);
+            };
+            match handle.state_root() {
+                Ok(outcome) => {
+                    debug!(target: "payload_builder", id=%payload_id, state_root=?outcome.state_root, "received state root from sparse trie");
+                    Ok(Some((outcome.state_root, Arc::unwrap_or_clone(outcome.trie_updates))))
+                }
+                Err(err) => {
+                    warn!(target: "payload_builder", id=%payload_id, %err, "sparse trie failed, falling back to sync state root");
+                    Ok(None)
+                }
+            }
+        })?;
+
+        let BlockBuilderOutcome { execution_result, block, block_access_list, .. } = outcome;
+        // Only pool builds check the item bound. A given list is the caller's block, and import
+        // judges it.
+        if transactions.is_none() &&
+            let Some(bal) = &block_access_list
+        {
+            bal.as_bal().validate_gas_limit(block.gas_limit).map_err(PayloadBuilderError::other)?;
+        }
+
+        debug!(target: "payload_builder", id=%payload_id, sealed_block_header = ?block.sealed_header(), "sealed built block");
+
+        if is_etna {
+            ensure_within_max_block_bytes(block.sealed_block(), ETNA_MAX_BLOCK_BYTES)?;
+            // Etna pays the beneficiary all base fees. Only receipts measure what senders paid.
+            if let Some(last) = execution_result.receipts.last() {
+                total_fees += U256::from(base_fee) * U256::from(last.cumulative_gas_used);
+            }
+        }
+
+        Ok(BuildOutcome::Freeze(EthBuiltPayload::new(
+            Arc::new(block),
+            total_fees,
+            None,
+            block_access_list.map(|bal| bal.split().1),
+        )))
     }
 
     /// Invoked when the payload job is being resolved and there is no payload yet.
@@ -122,43 +231,33 @@ where
         &self,
         _args: BuildArguments<Self::Attributes, Self::BuiltPayload>,
     ) -> MissingPayloadBehaviour<Self::BuiltPayload> {
-        missing_payload_behaviour()
+        MissingPayloadBehaviour::AwaitInProgress
     }
 
-    /// Builds an empty payload without any transaction.
+    /// Always fails with `MissingPayload`: Taiko builds no empty payloads.
     fn build_empty_payload(
         &self,
         _config: PayloadConfig<TaikoPayloadAttributes>,
     ) -> Result<EthBuiltPayload, PayloadBuilderError> {
-        empty_payload_result()
+        Err(PayloadBuilderError::MissingPayload)
     }
 }
 
-/// Normalizes engine-facing payload config into the Taiko builder attribute shape.
+/// Checks a payload job's attributes against its fork and decodes their transactions.
 fn normalize_payload_config(
     config: &PayloadConfig<TaikoPayloadAttributes>,
     chain_spec: &TaikoChainSpec,
 ) -> Result<TaikoPayloadBuilderAttributes, PayloadBuilderError> {
-    let attrs = &config.attributes.payload_attributes;
-    let is_etna_active = chain_spec.is_etna_active(attrs.timestamp);
-    if chain_spec.is_amsterdam_active_at_timestamp(attrs.timestamp) != is_etna_active {
+    let timestamp = config.attributes.payload_attributes.timestamp;
+    let is_etna_active = chain_spec.is_etna_active(timestamp);
+    // Import rejects such a block. Only a custom genesis can split the two forks.
+    if chain_spec.is_amsterdam_active_at_timestamp(timestamp) != is_etna_active {
         return Err(PayloadBuilderError::Internal(RethError::msg(
             "Amsterdam and Etna must activate together",
         )));
     }
-    if is_etna_active && attrs.slot_number != config.parent_header.number.checked_add(1) {
-        return Err(PayloadBuilderError::Internal(RethError::msg(
-            "Etna slot number must equal the next block number",
-        )));
-    }
-    let mut attributes = TaikoPayloadBuilderAttributes::try_new_for_fork(
-        config.parent_header.hash(),
-        config.attributes.clone(),
-        is_etna_active,
-    )
-    .map_err(PayloadBuilderError::other)?;
-    attributes.id = config.payload_id;
-    Ok(attributes)
+    TaikoPayloadBuilderAttributes::try_new_for_fork(&config.attributes, is_etna_active)
+        .map_err(PayloadBuilderError::other)
 }
 
 /// Returns the gas available to pool transactions: the full block limit from Etna on, and the
@@ -171,28 +270,19 @@ fn pool_gas_limit(chain_spec: &TaikoChainSpec, timestamp: u64, gas_limit: u64) -
     }
 }
 
-/// Returns the legacy missing-payload behavior for Taiko payload jobs.
-fn missing_payload_behaviour() -> MissingPayloadBehaviour<EthBuiltPayload> {
-    MissingPayloadBehaviour::AwaitInProgress
-}
-
-/// Returns the legacy empty-payload result for Taiko payload jobs.
-fn empty_payload_result() -> Result<EthBuiltPayload, PayloadBuilderError> {
-    Err(PayloadBuilderError::MissingPayload)
-}
-
-/// Returns the block environment the payload job executes in, derived from its attributes.
-fn next_block_env_attributes(
-    attributes: &TaikoPayloadBuilderAttributes,
-) -> TaikoNextBlockEnvAttributes {
+/// Returns the block environment the payload job executes in, derived from its attributes. They
+/// must have passed [`normalize_payload_config`], which checks that the base fee fits `u64`.
+fn next_block_env_attributes(attributes: &TaikoPayloadAttributes) -> TaikoNextBlockEnvAttributes {
+    let TaikoPayloadAttributes { payload_attributes, block_metadata, base_fee_per_gas, .. } =
+        attributes;
     TaikoNextBlockEnvAttributes {
-        timestamp: attributes.timestamp(),
-        suggested_fee_recipient: attributes.beneficiary,
-        prev_randao: attributes.mix_hash,
-        gas_limit: attributes.gas_limit,
-        extra_data: attributes.extra_data.clone(),
-        base_fee_per_gas: attributes.base_fee_per_gas,
-        parent_beacon_block_root: attributes.parent_beacon_block_root,
+        timestamp: payload_attributes.timestamp,
+        suggested_fee_recipient: block_metadata.beneficiary,
+        prev_randao: payload_attributes.prev_randao,
+        gas_limit: block_metadata.gas_limit,
+        extra_data: block_metadata.extra_data.clone(),
+        base_fee_per_gas: base_fee_per_gas.to(),
+        parent_beacon_block_root: payload_attributes.parent_beacon_block_root,
     }
 }
 
@@ -210,213 +300,27 @@ fn ensure_within_max_block_bytes(
     Ok(())
 }
 
-/// Build a Taiko payload for the given parent/header and job attributes.
-///
-/// `zk_overflows` carries zk gas overflows from earlier mempool selections into this one.
-#[inline]
-fn taiko_payload<EvmConfig, Client, Pool>(
-    evm_config: &EvmConfig,
-    client: &Client,
-    pool: &Pool,
-    zk_overflows: &ZkOverflowMemory,
-    args: BuildArguments<TaikoPayloadAttributes, EthBuiltPayload>,
-) -> Result<BuildOutcome<EthBuiltPayload>, PayloadBuilderError>
-where
-    EvmConfig: ConfigureEvm<
-            Primitives = EthPrimitives,
-            NextBlockEnvCtx = TaikoNextBlockEnvAttributes,
-            BlockExecutorFactory = TaikoBlockExecutorFactory<
-                RethReceiptBuilder,
-                Arc<TaikoChainSpec>,
-                TaikoEvmFactory,
-            >,
-            BlockAssembler = TaikoBlockAssembler,
-        >,
-    EvmConfig::Error: core::fmt::Debug,
-    Client: StateProviderFactory + ChainSpecProvider<ChainSpec = TaikoChainSpec> + BlockReader,
-    Pool: reth_transaction_pool::TransactionPool<
-            Transaction: reth_transaction_pool::PoolTransaction<
-                Consensus = reth_ethereum::TransactionSigned,
-            >,
-        >,
-{
-    let BuildArguments {
-        mut cached_reads,
-        execution_cache,
-        mut state_root_handle,
-        config,
-        cancel,
-        best_payload: _,
-    } = args;
-    let chain_spec = client.chain_spec();
-    let attributes = normalize_payload_config(&config, chain_spec.as_ref())?;
-    let PayloadConfig { parent_header, attributes: _, payload_id, .. } = config;
-
-    // Etna blocks are bounded in bytes. The header is sealed after execution, so the transaction
-    // byte budget leaves room for a bound on its length.
-    let is_etna = chain_spec.is_etna_active(attributes.timestamp());
-    let env_attributes = next_block_env_attributes(&attributes);
-    let tx_bytes_budget = is_etna.then(|| {
-        let header_reserve = etna_header_length_bound(&parent_header, &env_attributes);
-        max_txs_payload_len(header_reserve, ETNA_MAX_BLOCK_BYTES)
-            .expect("the Etna header bound fits ETNA_MAX_BLOCK_BYTES")
-    });
-
-    // Execution reads go through the execution cache when one is supplied; `finish` roots the block
-    // through the uncached provider, since the cache only serves EVM reads.
-    let state_provider = client.state_by_block_hash(parent_header.hash())?;
-    let evm_state_provider = (&state_provider).into_evm_state_provider();
-    let cached_state_provider = execution_cache.map(|execution_cache| {
-        CachedStateProvider::new(
-            &evm_state_provider,
-            execution_cache.cache().clone(),
-            Some(CachedStateMetrics::zeroed(CachedStateMetricsSource::Builder)),
-        )
-    });
-    let state = StateProviderDatabase::new(
-        cached_state_provider
-            .as_ref()
-            .map(|provider| provider as &dyn EvmStateProvider)
-            .unwrap_or(&evm_state_provider),
-    );
-    let mut db = State::builder()
-        .with_database(cached_reads.as_db_mut(state))
-        .with_bundle_update()
-        .with_bal_builder_if(is_etna)
-        .build();
-
-    debug!(target: "payload_builder", id=%payload_id, parent_hash=?parent_header.hash(), parent_number=parent_header.number, "building new payload");
-
-    // New-mode pool selection starts from this payload's parent and block environment.
-    let block_state_seed = selection_state_seed(parent_header.hash(), &env_attributes, &[]);
-    let mut builder = evm_config
-        .builder_for_next_block(&mut db, &parent_header, env_attributes)
-        .map_err(PayloadBuilderError::other)?;
-
-    // If we have a state-root task, wire a state hook that streams per-tx state diffs. Hooks
-    // are delivered through the `State` database in reth v2.4.0.
-    if let Some(task) = state_root_handle.as_mut() {
-        reth_evm::Evm::db_mut(builder.evm_mut())
-            .set_state_hook(Some(Box::new(task.take_state_hook())));
-    }
-
-    builder.apply_pre_execution_changes().map_err(PayloadBuilderError::other)?;
-
-    let base_fee = builder.evm_mut().block.basefee;
-
-    let mut total_fees = match &attributes.transactions {
-        Some(transactions) => {
-            debug!(target: "payload_builder", id=%payload_id, tx_count=transactions.len(), "using provided transaction list");
-            match execute_provided_transactions(
-                &mut builder,
-                transactions,
-                base_fee,
-                tx_bytes_budget,
-                &cancel,
-            )? {
-                ExecutionOutcome::Cancelled => return Ok(BuildOutcome::Cancelled),
-                ExecutionOutcome::Completed(fees) => fees,
-            }
-        }
-        None => {
-            debug!(target: "payload_builder", id=%payload_id, "selecting transactions from mempool");
-            let gas_limit =
-                pool_gas_limit(chain_spec.as_ref(), attributes.timestamp(), attributes.gas_limit);
-
-            let ctx = PoolExecutionContext {
-                anchor_tx: attributes.anchor_transaction.as_ref(),
-                parent_header: &parent_header,
-                block_state_seed,
-                block_timestamp: attributes.timestamp(),
-                payload_id: payload_id.to_string(),
-                base_fee,
-                gas_limit,
-                zk_overflows,
-                tx_bytes_budget,
-            };
-
-            match execute_pool_transactions(&mut builder, &pool, &client, &ctx, &cancel)? {
-                ExecutionOutcome::Cancelled => return Ok(BuildOutcome::Cancelled),
-                ExecutionOutcome::Completed(fees) => fees,
-            }
-        }
-    };
-
-    let outcome = if let Some(mut handle) = state_root_handle {
-        // Drop the state hook so the trie task sees the final state updates and can finalize.
-        reth_evm::Evm::db_mut(builder.evm_mut()).set_state_hook(None);
-
-        // The sparse trie computes alongside transaction execution, so this usually just waits
-        // for the last root/trie update. If that pipeline fails, fall back to synchronous state
-        // root computation inside `finish`.
-        match handle.state_root() {
-            Ok(outcome) => {
-                debug!(target: "payload_builder", id=%payload_id, state_root=?outcome.state_root, "received state root from sparse trie");
-                builder.finish(
-                    state_provider.as_ref(),
-                    Some((outcome.state_root, Arc::unwrap_or_clone(outcome.trie_updates))),
-                )?
-            }
-            Err(err) => {
-                warn!(target: "payload_builder", id=%payload_id, %err, "sparse trie failed, falling back to sync state root");
-                builder.finish(state_provider.as_ref(), None)?
-            }
-        }
-    } else {
-        builder.finish(state_provider.as_ref(), None)?
-    };
-
-    let BlockBuilderOutcome { execution_result, block, block_access_list, .. } = outcome;
-    // Only pool builds check the item bound. A given list is the caller's block, and import
-    // judges it.
-    if attributes.transactions.is_none() &&
-        let Some(bal) = &block_access_list
-    {
-        bal.as_bal().validate_gas_limit(block.gas_limit).map_err(PayloadBuilderError::other)?;
-    }
-
-    debug!(target: "payload_builder", id=%payload_id, sealed_block_header = ?block.sealed_header(), "sealed built block");
-
-    if is_etna {
-        ensure_within_max_block_bytes(block.sealed_block(), ETNA_MAX_BLOCK_BYTES)?;
-        // Etna pays the beneficiary all base fees. Only receipts measure what senders paid.
-        if let Some(last) = execution_result.receipts.last() {
-            total_fees += U256::from(base_fee) * U256::from(last.cumulative_gas_used);
-        }
-    }
-
-    Ok(BuildOutcome::Freeze(EthBuiltPayload::new(
-        Arc::new(block),
-        total_fees,
-        None,
-        block_access_list.map(|bal| bal.split().1),
-    )))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alethia_reth_block::testutil::etna_chain_spec;
-    use alethia_reth_chainspec::{TAIKO_DEVNET, spec::TaikoDevnetConfigExt};
-    use alethia_reth_primitives::{
-        ETNA_EXTRA_DATA_LEN,
-        payload::attributes::{RpcL1Origin, TaikoBlockMetadata},
+    use alethia_reth_block::{
+        factory::TaikoBlockExecutorFactory,
+        testutil::{etna_chain_spec, recovered_tx},
     };
-    use alloy_consensus::{Header, Signed, TxLegacy, TxType};
-    use alloy_genesis::{ChainConfig, Genesis};
-    use alloy_primitives::{Address, B256, Bytes, Log, Signature, TxKind, U256};
+    use alethia_reth_chainspec::TAIKO_DEVNET;
+    use alethia_reth_primitives::payload::attributes::{RpcL1Origin, TaikoBlockMetadata};
+    use alloy_consensus::Header;
+    use alloy_primitives::{Address, B256, Bytes};
     use alloy_rlp::Encodable;
     use alloy_rpc_types_engine::{PayloadAttributes as EthPayloadAttributes, PayloadId};
-    use reth_basic_payload_builder::PayloadConfig;
-    use reth_ethereum::{Receipt, TransactionSigned};
+    use evm2::block::BlockExecutionResult;
+    use reth_ethereum::chainspec::{EthereumHardfork, ForkCondition};
     use reth_evm::{
-        block::BlockExecutionResult,
+        BundleState,
         execute::{BlockAssembler, BlockAssemblerInput},
     };
     use reth_primitives_traits::SealedHeader;
-    use reth_revm::db::BundleState;
     use reth_storage_api::noop::NoopProvider;
-    use std::sync::Arc;
 
     fn test_payload_config(tx_list: Option<Bytes>) -> PayloadConfig<TaikoPayloadAttributes> {
         let parent_header = Arc::new(SealedHeader::seal_slow(Header {
@@ -467,24 +371,22 @@ mod tests {
     }
 
     /// Returns an Etna pool job (45M gas limit, 1 gwei base fee) and its parent.
-    fn etna_job() -> (SealedHeader, TaikoPayloadBuilderAttributes) {
+    fn etna_job() -> (SealedHeader, TaikoPayloadAttributes) {
         let mut config = test_payload_config(None);
         config.attributes.base_fee_per_gas = U256::from(1_000_000_000_u64);
         config.attributes.block_metadata.gas_limit = 45_000_000;
         config.attributes.payload_attributes.slot_number = Some(config.parent_header.number + 1);
         config.attributes.payload_attributes.target_gas_limit = Some(45_000_000);
-        let attributes = normalize_payload_config(&config, &etna_chain_spec())
+        normalize_payload_config(&config, &etna_chain_spec())
             .expect("the Etna job should normalize");
-        assert_eq!(attributes.extra_data.len(), ETNA_EXTRA_DATA_LEN);
-        assert!(attributes.parent_beacon_block_root.is_some_and(|root| !root.is_zero()));
-        (config.parent_header.as_ref().clone(), attributes)
+        (config.parent_header.as_ref().clone(), config.attributes)
     }
 
     /// Assembles, with the builder's block environment and the real assembler, the block an Etna
-    /// job seals after one transaction with a log, `gas_used` gas and `zk_gas` zk gas.
+    /// job seals after one transaction and `gas_used` gas.
     fn assemble_etna_block(
         parent: &SealedHeader,
-        attributes: &TaikoPayloadBuilderAttributes,
+        attributes: &TaikoPayloadAttributes,
         gas_used: u64,
     ) -> reth_ethereum::Block {
         let evm_config = TaikoEvmConfig::new(Arc::new(etna_chain_spec()));
@@ -494,36 +396,11 @@ mod tests {
         let ctx = evm_config
             .context_for_next_block(parent, env_attributes)
             .expect("the Etna execution context builds");
-        let tx: TransactionSigned = Signed::new_unhashed(
-            TxLegacy {
-                chain_id: Some(167),
-                nonce: 0,
-                gas_price: 1_000_000_000,
-                gas_limit: 21_000,
-                to: TxKind::Call(Address::repeat_byte(0x66)),
-                value: U256::ZERO,
-                input: Bytes::new(),
-            },
-            Signature::new(U256::from(1), U256::from(2), false),
-        )
-        .into();
-        let output = BlockExecutionResult {
-            receipts: vec![Receipt {
-                tx_type: TxType::Legacy,
-                success: true,
-                cumulative_gas_used: gas_used,
-                logs: vec![Log::new_unchecked(
-                    Address::repeat_byte(0x77),
-                    vec![B256::repeat_byte(0x88)],
-                    Bytes::from_static(&[0x99; 32]),
-                )],
-            }],
-            requests: Default::default(),
-            gas_used,
-            blob_gas_used: 0,
-        };
+        let tx =
+            recovered_tx(Address::ZERO, Address::repeat_byte(0x66), 0, 1_000_000_000).into_inner();
+        let output = BlockExecutionResult { gas_used, ..Default::default() };
         evm_config
-            .block_assembler
+            .block_assembler()
             .assemble_block(BlockAssemblerInput::<TaikoBlockExecutorFactory>::new(
                 evm_env,
                 ctx,
@@ -536,6 +413,14 @@ mod tests {
                 Some(B256::repeat_byte(0xcd)),
             ))
             .expect("the Etna block should assemble")
+    }
+
+    #[test]
+    fn block_env_takes_the_fee_recipient_from_the_metadata_and_the_randao_from_the_attributes() {
+        let (_, attributes) = etna_job();
+        let env = next_block_env_attributes(&attributes);
+        assert_eq!(env.suggested_fee_recipient, Address::repeat_byte(0x44));
+        assert_eq!(env.prev_randao, B256::repeat_byte(0x11));
     }
 
     #[test]
@@ -568,6 +453,16 @@ mod tests {
     }
 
     #[test]
+    fn etna_and_amsterdam_must_activate_together() {
+        let (parent, attributes) = etna_job();
+        let config = PayloadConfig::new(Arc::new(parent), attributes, PayloadId::default());
+        let mut spec = etna_chain_spec();
+        spec.inner.hardforks.insert(EthereumHardfork::Amsterdam, ForkCondition::Timestamp(101));
+        let err = normalize_payload_config(&config, &spec).unwrap_err();
+        assert!(err.to_string().contains("activate together"), "unexpected error: {err}");
+    }
+
+    #[test]
     fn legacy_normalization_keeps_zero_root_and_anchor_compatibility() {
         let mut config = test_payload_config(None);
         config.attributes.payload_attributes.parent_beacon_block_root = Some(B256::ZERO);
@@ -576,45 +471,5 @@ mod tests {
         let err = normalize_payload_config(&config, &chain_spec_with_etna_at(101))
             .expect_err("legacy malformed anchor bytes should still reach anchor decoding");
         assert!(err.to_string().contains("anchor"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn malformed_attrs_still_await_in_progress_on_missing_payload() {
-        assert!(matches!(missing_payload_behaviour(), MissingPayloadBehaviour::AwaitInProgress));
-    }
-
-    #[test]
-    fn amsterdam_without_etna_is_rejected() {
-        let spec = TaikoChainSpec::from(Genesis {
-            config: ChainConfig { amsterdam_time: Some(100), ..Default::default() },
-            ..Default::default()
-        });
-        let err = normalize_payload_config(&test_payload_config(None), &spec).unwrap_err();
-        assert!(err.to_string().contains("Amsterdam"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn etna_rejects_a_slot_that_does_not_follow_the_parent() {
-        let mut config = test_payload_config(None);
-        config.attributes.payload_attributes.slot_number = Some(1);
-        config.attributes.payload_attributes.target_gas_limit = Some(30_000_000);
-        assert!(normalize_payload_config(&config, &chain_spec_with_etna_at(100)).is_err());
-    }
-
-    #[test]
-    fn malformed_attrs_still_reject_empty_payloads_with_missing_payload() {
-        let mut _config = test_payload_config(None);
-        _config.attributes.anchor_transaction = Some(Bytes::from(vec![0x01]));
-        let err = empty_payload_result().expect_err("Taiko should not build empty payloads");
-
-        assert!(matches!(err, PayloadBuilderError::MissingPayload));
-    }
-
-    #[test]
-    fn valid_attrs_still_reject_empty_payloads_with_missing_payload() {
-        let _config = test_payload_config(None);
-
-        let err = empty_payload_result().expect_err("Taiko should not build empty payloads");
-        assert!(matches!(err, PayloadBuilderError::MissingPayload));
     }
 }

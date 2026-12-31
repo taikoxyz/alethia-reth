@@ -2,7 +2,14 @@ use alethia_reth_chainspec::{
     hardfork::{TAIKO_DEVNET_HARDFORKS, TaikoHardfork},
     spec::TaikoChainSpec,
 };
-use alethia_reth_node::TaikoNode;
+use alethia_reth_node::{
+    TaikoNode,
+    proof_history::{
+        DEFAULT_PROOF_HISTORY_MAX_STARTUP_PRUNE_BLOCKS,
+        DEFAULT_PROOF_HISTORY_VERIFICATION_INTERVAL, DEFAULT_PROOF_HISTORY_WINDOW,
+        ProofHistoryConfig, ProofHistoryStorage, install_proof_history, install_proof_history_rpc,
+    },
+};
 use alethia_reth_primitives::{
     addresses::etna_staking_address,
     etna::ETNA_SYSTEM_CALLER,
@@ -13,27 +20,25 @@ use alloy_eips::{eip2935, eip4788};
 use alloy_genesis::{Genesis, GenesisAccount};
 use alloy_hardforks::{EthereumHardfork, ForkCondition};
 use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_rpc_client::RpcClient;
 use alloy_rpc_types_engine::{
     ExecutionPayloadEnvelopeV2, ExecutionPayloadEnvelopeV6, ForkchoiceState, ForkchoiceUpdated,
     PayloadAttributes,
 };
-use jsonrpsee::{core::client::ClientT, rpc_params};
 use reth::{args::RpcServerArgs, rpc::server_types::RpcModuleSelection, tasks::Runtime};
 use reth_chainspec::ChainSpec;
 use reth_db::{
-    ClientVersion, DatabaseEnv, TableSet, Tables,
-    mdbx::{DatabaseArguments, init_db_for},
-    table::TableInfo,
+    ClientVersion, DatabaseEnv,
+    mdbx::{DatabaseArguments, init_db},
     test_utils::{TempDatabase, tempdir_path},
 };
 use reth_node_api::{FullNodeComponents, TreeConfig};
 use reth_node_builder::{
     EngineNodeLauncher, FullNode, Node, NodeAdapter, NodeBuilder, NodeConfig, RethFullAdapter,
 };
-use reth_provider::providers::BlockchainProvider;
 use reth_rpc::eth::EthApiTypes;
 use serde_json::Value;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 type TestTypes = RethFullAdapter<Arc<TempDatabase<DatabaseEnv>>, TaikoNode>;
 pub type TestNode = FullNode<NodeAdapter<TestTypes>, <TaikoNode as Node<TestTypes>>::AddOns>;
@@ -46,7 +51,7 @@ pub const STAKING_SINK: Address = Address::with_last_byte(0x55);
 const FIXTURE_CHAIN_ID: u64 = 167001;
 
 /// The fixture chain's built-in `EtnaStaking` proxy address, where the staking mock sits.
-fn fixture_staking_address() -> Address {
+pub fn fixture_staking_address() -> Address {
     etna_staking_address(FIXTURE_CHAIN_ID).expect("the fixture chain has an EtnaStaking address")
 }
 
@@ -58,96 +63,37 @@ fn fixture_staking_address() -> Address {
 /// one log, then reverts when the generation is `0xdead`. The sink stores the block number in its
 /// slot 0.
 pub fn fixture_staking_alloc() -> Vec<(Address, GenesisAccount)> {
-    use reth_revm::state::bytecode::opcode;
+    use evm2::interpreter::op as opcode;
     // Jump destinations: offsets of the two `JUMPDEST`s below.
     const AUTHORIZED: u8 = 0x1f;
     const REVERTS: u8 = 0x64;
     let staking = [
-        &[
-            opcode::CALLER,
-            opcode::PUSH20, // the system caller
-        ][..],
+        &[opcode::CALLER, opcode::PUSH20][..],
         ETNA_SYSTEM_CALLER.as_slice(),
-        &[
-            opcode::EQ,
-            opcode::PUSH1,
-            AUTHORIZED,
-            opcode::JUMPI, // the system caller skips the revert
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            0,
-            opcode::REVERT,   // any other caller reverts
-            opcode::JUMPDEST, // AUTHORIZED
-            opcode::PUSH1,
-            4,
-            opcode::CALLDATALOAD, // the generation word
-            opcode::PUSH1,
-            0,
-            opcode::SSTORE, // slot 0 = generation
-            opcode::PUSH1,
-            36,
-            opcode::CALLDATALOAD, // the miss bitmap word
-            opcode::PUSH1,
-            1,
-            opcode::SSTORE, // slot 1 = miss bitmap
-            opcode::NUMBER,
-            opcode::PUSH1,
-            2,
-            opcode::SSTORE, // slot 2 = block number
-            opcode::PUSH1,
-            0, // return size
-            opcode::PUSH1,
-            0, // return offset
-            opcode::PUSH1,
-            0, // argument size
-            opcode::PUSH1,
-            0, // argument offset
-            opcode::PUSH1,
-            0,              // value
-            opcode::PUSH20, // the sink
-        ],
+        &[opcode::EQ, opcode::PUSH1, AUTHORIZED, opcode::JUMPI],
+        // Any other caller reverts.
+        &[opcode::PUSH1, 0, opcode::PUSH1, 0, opcode::REVERT],
+        &[opcode::JUMPDEST], // AUTHORIZED
+        &[opcode::PUSH1, 4, opcode::CALLDATALOAD, opcode::PUSH1, 0, opcode::SSTORE],
+        &[opcode::PUSH1, 36, opcode::CALLDATALOAD, opcode::PUSH1, 1, opcode::SSTORE],
+        &[opcode::NUMBER, opcode::PUSH1, 2, opcode::SSTORE],
+        // Call the sink without data or value, drop the success flag, then log topic 1.
+        &[opcode::PUSH1, 0, opcode::PUSH1, 0, opcode::PUSH1, 0, opcode::PUSH1, 0],
+        &[opcode::PUSH1, 0, opcode::PUSH20],
         STAKING_SINK.as_slice(),
-        &[
-            opcode::GAS,
-            opcode::CALL,
-            opcode::POP, // discard the sink call's success flag
-            opcode::PUSH1,
-            1, // topic
-            opcode::PUSH1,
-            0, // data size
-            opcode::PUSH1,
-            0, // data offset
-            opcode::LOG1,
-            opcode::PUSH1,
-            4,
-            opcode::CALLDATALOAD, // the generation word
-            opcode::PUSH2,
-            0xde,
-            0xad,
-            opcode::EQ,
-            opcode::PUSH1,
-            REVERTS,
-            opcode::JUMPI, // generation 0xdead reverts
-            opcode::STOP,
-            opcode::JUMPDEST, // REVERTS
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            0,
-            opcode::REVERT,
-        ],
+        &[opcode::GAS, opcode::CALL, opcode::POP],
+        &[opcode::PUSH1, 1, opcode::PUSH1, 0, opcode::PUSH1, 0, opcode::LOG1],
+        // Generation 0xdead reverts.
+        &[opcode::PUSH1, 4, opcode::CALLDATALOAD, opcode::PUSH2, 0xde, 0xad, opcode::EQ],
+        &[opcode::PUSH1, REVERTS, opcode::JUMPI, opcode::STOP],
+        &[opcode::JUMPDEST], // REVERTS
+        &[opcode::PUSH1, 0, opcode::PUSH1, 0, opcode::REVERT],
     ]
     .concat();
     assert_eq!(staking[usize::from(AUTHORIZED)], opcode::JUMPDEST);
     assert_eq!(staking[usize::from(REVERTS)], opcode::JUMPDEST);
-    let sink = vec![
-        opcode::SLOTNUM,
-        opcode::PUSH1,
-        0,
-        opcode::SSTORE, // slot 0 = SLOTNUM
-        opcode::STOP,
-    ];
+    // Slot 0 = SLOTNUM.
+    let sink = vec![opcode::SLOTNUM, opcode::PUSH1, 0, opcode::SSTORE, opcode::STOP];
     [(fixture_staking_address(), staking), (STAKING_SINK, sink)]
         .into_iter()
         .map(|(address, code)| {
@@ -161,9 +107,14 @@ pub fn fixture_staking_alloc() -> Vec<(Address, GenesisAccount)> {
 /// The fixture chain: `fixtures/etna-genesis.json` plus [`fixture_staking_alloc`], with Etna from
 /// timestamp 100.
 pub fn fixture_chain_spec() -> Arc<TaikoChainSpec> {
+    fixture_chain_spec_with(|_| {})
+}
+
+pub fn fixture_chain_spec_with(customize: impl FnOnce(&mut Genesis)) -> Arc<TaikoChainSpec> {
     let mut genesis: Genesis =
         serde_json::from_str(include_str!("../fixtures/etna-genesis.json")).unwrap();
     genesis.alloc.extend(fixture_staking_alloc());
+    customize(&mut genesis);
     let mut forks = TAIKO_DEVNET_HARDFORKS.clone();
     forks.insert(TaikoHardfork::Etna, ForkCondition::Timestamp(100));
     forks.insert(EthereumHardfork::Amsterdam, ForkCondition::Timestamp(100));
@@ -217,7 +168,6 @@ pub fn fixture_attributes(timestamp: u64) -> TaikoPayloadAttributes {
     }
 }
 
-/// Returns `attrs` with Etna `extraData` carrying `generation` and `miss_bitmap`.
 pub fn with_extra(
     mut attrs: TaikoPayloadAttributes,
     generation: u64,
@@ -229,7 +179,6 @@ pub fn with_extra(
 
 /// Returns Etna `extraData`: byte 0 = 100, `generation`, L1 anchor block 1, `miss_bitmap`.
 fn etna_extra_data(generation: u64, miss_bitmap: u128) -> Bytes {
-    assert!(generation < 1 << 48, "generation {generation} does not fit 48 bits");
     let mut extra_data = [0u8; 29];
     extra_data[0] = 100;
     extra_data[1..7].copy_from_slice(&generation.to_be_bytes()[2..]);
@@ -250,60 +199,53 @@ pub fn staking_mock_record(node: &TestNode) -> (U256, U256, U256, U256) {
     (slot(staking, 0), slot(staking, 1), slot(staking, 2), slot(STAKING_SINK, 0))
 }
 
-struct TaikoTables;
-impl TableSet for TaikoTables {
-    fn tables() -> Box<dyn Iterator<Item = Box<dyn TableInfo>>> {
-        Box::new(Tables::ALL.iter().map(|t| Box::new(*t) as Box<dyn TableInfo>).chain(
-            alethia_reth_db::model::Tables::ALL.iter().map(|t| Box::new(*t) as Box<dyn TableInfo>),
-        ))
-    }
-}
-
 pub async fn launch_test_node(chain_spec: Arc<TaikoChainSpec>) -> eyre::Result<TestNode> {
     launch_test_node_with(chain_spec, TreeConfig::default()).await
 }
 
-/// Launches a test node whose engine tree runs with `tree`.
 pub async fn launch_test_node_with(
     chain_spec: Arc<TaikoChainSpec>,
     tree: TreeConfig,
 ) -> eyre::Result<TestNode> {
+    let interval = DEFAULT_PROOF_HISTORY_VERIFICATION_INTERVAL;
+    Ok(launch_test_node_with_proofs(chain_spec, tree, interval).await?.0)
+}
+
+/// Also returns the node's proof-history storage, which re-executes every `verification_interval`th
+/// block.
+pub async fn launch_test_node_with_proofs(
+    chain_spec: Arc<TaikoChainSpec>,
+    tree: TreeConfig,
+    verification_interval: u64,
+) -> eyre::Result<(TestNode, ProofHistoryStorage)> {
     let runtime = Runtime::test();
     TEST_RUNTIMES.lock().unwrap().push(runtime.clone());
     let path = tempdir_path();
-    let database: Arc<TempDatabase<DatabaseEnv>> = Arc::new(TempDatabase::new(
-        init_db_for::<PathBuf, TaikoTables>(
-            path.clone(),
-            DatabaseArguments::new(ClientVersion::default()),
-        )?,
-        path.clone(),
-    ));
-    let mut config =
-        NodeConfig::new(chain_spec).with_unused_ports().with_disabled_discovery().with_rpc(
-            RpcServerArgs::default()
-                .with_unused_ports()
-                .with_http()
-                .with_http_api(RpcModuleSelection::All),
-        );
+    let mut database = init_db(&path, DatabaseArguments::new(ClientVersion::default()))?;
+    database.create_and_track_tables_for::<alethia_reth_db::model::Tables>()?;
+    let mut config = NodeConfig::new(chain_spec)
+        .with_disabled_discovery()
+        .with_rpc(RpcServerArgs::default().with_http().with_http_api(RpcModuleSelection::All))
+        .with_unused_ports();
     config.datadir.datadir = path.join("node").into();
-    config.network.bootnodes = Some(vec![]);
-    config.network.trusted_only = true;
     config.network.no_persist_peers = true;
-    let taiko = TaikoNode;
     let builder = NodeBuilder::new(config)
-        .with_database(database)
+        .with_database(Arc::new(TempDatabase::new(database, path.clone())))
         .with_launch_context(runtime)
-        .with_types_and_provider::<TaikoNode, BlockchainProvider<_>>()
-        .with_components(taiko.components_builder())
-        .with_add_ons(taiko.add_ons());
-    let (builder, handles) = alethia_reth_node::proof_history::install_proof_history(
+        .node(TaikoNode);
+    let (builder, handles) = install_proof_history(
         builder,
-        alethia_reth_node::proof_history::ProofHistoryConfig {
-            enabled: true,
-            storage_path: Some(path.join("proof-history")),
-            ..alethia_reth_node::proof_history::ProofHistoryConfig::disabled()
-        },
+        Some(ProofHistoryConfig {
+            storage_path: path.join("proof-history"),
+            window: DEFAULT_PROOF_HISTORY_WINDOW,
+            backfill_window_only: false,
+            prune_interval: Duration::from_secs(15),
+            verification_interval,
+            max_startup_prune_blocks: DEFAULT_PROOF_HISTORY_MAX_STARTUP_PRUNE_BLOCKS,
+        }),
     )?;
+    let handles = handles.unwrap();
+    let storage = handles.0.clone();
     let builder = builder.extend_rpc_modules(move |mut ctx| {
         // Mirror the binary's authenticated `taikoAuth` registration.
         let taiko_auth = TaikoAuthExt::new(
@@ -313,7 +255,7 @@ pub async fn launch_test_node_with(
             ctx.node().evm_config().clone(),
         );
         ctx.auth_module.merge_auth_methods(taiko_auth.into_rpc())?;
-        alethia_reth_node::proof_history::install_proof_history_rpc(&mut ctx, handles.unwrap())
+        install_proof_history_rpc(&mut ctx, handles)
     });
     let handle = tokio::time::timeout(
         Duration::from_secs(30),
@@ -327,21 +269,16 @@ pub async fn launch_test_node_with(
         }),
     )
     .await??;
-    Ok(handle.node)
+    Ok((handle.node, storage))
 }
 
-pub async fn fcu(
-    client: &impl ClientT,
-    genesis: B256,
-    head: B256,
-    attrs: Option<TaikoPayloadAttributes>,
-) -> eyre::Result<ForkchoiceUpdated> {
-    forkchoice_updated(client, "engine_forkchoiceUpdatedV4", genesis, head, attrs).await
+pub async fn fcu(client: &RpcClient, genesis: B256, head: B256) -> eyre::Result<ForkchoiceUpdated> {
+    forkchoice_updated(client, "engine_forkchoiceUpdatedV4", genesis, head, None).await
 }
 
 async fn forkchoice_updated(
-    client: &impl ClientT,
-    method: &str,
+    client: &RpcClient,
+    method: &'static str,
     genesis: B256,
     head: B256,
     attrs: Option<TaikoPayloadAttributes>,
@@ -350,20 +287,19 @@ async fn forkchoice_updated(
         Duration::from_secs(30),
         client.request(
             method,
-            rpc_params![
+            (
                 ForkchoiceState {
                     head_block_hash: head,
                     safe_block_hash: genesis,
-                    finalized_block_hash: genesis
+                    finalized_block_hash: genesis,
                 },
-                attrs
-            ],
+                attrs,
+            ),
         ),
     )
     .await??)
 }
 
-/// The golden-touch key; `signed_tx` signs with it.
 pub const GOLDEN_TOUCH_KEY: &str =
     "0x92954368afd3caa1f3ce3ead0069c1af414054aefe1ef9aeacc1bf426222ce38";
 
@@ -399,6 +335,32 @@ pub fn sign_eip1559(
     Signed::new_unhashed(tx, signature).into()
 }
 
+/// The sender authorizes itself after the transaction increments its nonce.
+pub fn sign_delegation(
+    signer: &alloy_signer_local::PrivateKeySigner,
+    nonce: u64,
+    address: Address,
+    to: Address,
+) -> reth_ethereum_primitives::TransactionSigned {
+    use alloy_consensus::{SignableTransaction, Signed, TxEip7702};
+    use alloy_eips::eip7702::Authorization;
+    use alloy_signer::SignerSync;
+
+    let auth = Authorization { chain_id: U256::from(FIXTURE_CHAIN_ID), address, nonce: nonce + 1 };
+    let signature = signer.sign_hash_sync(&auth.signature_hash()).unwrap();
+    let tx = TxEip7702 {
+        chain_id: FIXTURE_CHAIN_ID,
+        nonce,
+        gas_limit: 1_000_000,
+        max_fee_per_gas: 1_000_000_000,
+        to,
+        authorization_list: vec![auth.into_signed(signature)],
+        ..Default::default()
+    };
+    let signature = signer.sign_hash_sync(&tx.signature_hash()).unwrap();
+    Signed::new_unhashed(tx, signature).into()
+}
+
 pub fn signed_tx(
     nonce: u64,
     anchor: bool,
@@ -418,13 +380,12 @@ pub fn signed_tx_with_key(
     sign_eip1559(key, nonce, 7, 1_000_000, 0, target, input)
 }
 
-/// Submits `tx` to the node's pool through `eth_sendRawTransaction`.
 pub async fn send_raw(
-    http: &impl ClientT,
+    http: &RpcClient,
     tx: &reth_ethereum_primitives::TransactionSigned,
 ) -> eyre::Result<B256> {
     use alloy_eips::eip2718::Encodable2718;
-    Ok(http.request("eth_sendRawTransaction", rpc_params![Bytes::from(tx.encoded_2718())]).await?)
+    Ok(http.request("eth_sendRawTransaction", [Bytes::from(tx.encoded_2718())]).await?)
 }
 
 /// Returns `attrs` without a transaction list, so the build selects from the pool.
@@ -442,7 +403,6 @@ pub fn with_txs(
 }
 
 pub struct Built {
-    pub id: alloy_rpc_types_engine::PayloadId,
     /// Whether the block is served by the Etna methods (V4/V5/V6) rather than V2.
     pub etna: bool,
     /// The `blockValue` of the envelope the block was read from.
@@ -454,7 +414,7 @@ pub struct Built {
 }
 
 pub async fn build(
-    client: &impl ClientT,
+    client: &RpcClient,
     spec: Arc<TaikoChainSpec>,
     parent: &alloy_consensus::Header,
     attrs: TaikoPayloadAttributes,
@@ -463,9 +423,8 @@ pub async fn build(
     build_on(client, spec, parent, 0, attrs).await
 }
 
-/// Builds on `parent`, whose own parent has `grandparent_timestamp`.
 pub async fn build_on(
-    client: &impl ClientT,
+    client: &RpcClient,
     spec: Arc<TaikoChainSpec>,
     parent: &alloy_consensus::Header,
     grandparent_timestamp: u64,
@@ -506,26 +465,21 @@ pub async fn build_on(
     let timeout = Duration::from_secs(30);
     let (block_value, payload, data) = if etna {
         let envelope: ExecutionPayloadEnvelopeV6 =
-            tokio::time::timeout(timeout, client.request("engine_getPayloadV6", rpc_params![id]))
-                .await??;
+            tokio::time::timeout(timeout, client.request("engine_getPayloadV6", [id])).await??;
         let payload = serde_json::to_value(&envelope.execution_payload)?;
         (
             envelope.block_value,
             payload,
-            TaikoExecutionData::from_new_payload_v5(
-                envelope.execution_payload,
-                vec![],
-                root,
-                vec![],
-            ),
+            TaikoExecutionData::from_new_payload_v5(envelope.execution_payload, root),
         )
     } else {
         // V2 carries the Unzen difficulty in `blockValue`; zero root overrides keep the body's.
         let envelope: ExecutionPayloadEnvelopeV2 =
-            tokio::time::timeout(timeout, client.request("engine_getPayloadV2", rpc_params![id]))
-                .await??;
+            tokio::time::timeout(timeout, client.request("engine_getPayloadV2", [id])).await??;
         let mut payload = serde_json::to_value(&envelope.execution_payload)?;
-        payload["headerDifficulty"] = serde_json::to_value(envelope.block_value)?;
+        if spec.commits_zk_gas_to_difficulty(attrs.payload_attributes.timestamp) {
+            payload["headerDifficulty"] = serde_json::to_value(envelope.block_value)?;
+        }
         payload["txHash"] = serde_json::to_value(B256::ZERO)?;
         payload["withdrawalsHash"] = serde_json::to_value(B256::ZERO)?;
         (envelope.block_value, payload.clone(), serde_json::from_value(payload)?)
@@ -533,11 +487,11 @@ pub async fn build_on(
     let validator = alethia_reth_rpc::engine::validator::TaikoEngineValidator::new(spec);
     let block =
         <_ as PayloadValidator<TaikoEngineTypes>>::convert_payload_to_block(&validator, data)?;
-    Ok(Built { id, etna, block_value, payload, root, block, attrs })
+    Ok(Built { etna, block_value, payload, root, block: Arc::unwrap_or_clone(block), attrs })
 }
 
 pub async fn import(
-    client: &impl ClientT,
+    client: &RpcClient,
     built: &Built,
 ) -> eyre::Result<alloy_rpc_types_engine::PayloadStatus> {
     new_payload(client, built, &built.payload).await
@@ -545,48 +499,37 @@ pub async fn import(
 
 /// Submits `payload` over the `newPayload` version that serves `built`'s fork.
 pub async fn new_payload(
-    client: &impl ClientT,
+    client: &RpcClient,
     built: &Built,
     payload: &Value,
 ) -> eyre::Result<alloy_rpc_types_engine::PayloadStatus> {
     let (method, params) = if built.etna {
         (
             "engine_newPayloadV5",
-            rpc_params![payload, Vec::<B256>::new(), built.root, Vec::<Bytes>::new()],
+            serde_json::json!([payload, Vec::<B256>::new(), built.root, Vec::<Bytes>::new()]),
         )
     } else {
-        ("engine_newPayloadV2", rpc_params![payload])
+        ("engine_newPayloadV2", serde_json::json!([payload]))
     };
     Ok(tokio::time::timeout(Duration::from_secs(30), client.request(method, params)).await??)
 }
 
-pub async fn canonicalize(client: &impl ClientT, genesis: B256, built: &Built) -> eyre::Result<()> {
+pub async fn canonicalize(client: &RpcClient, genesis: B256, built: &Built) -> eyre::Result<()> {
     let status = import(client, built).await?;
     assert!(status.status.is_valid(), "{status:?}");
-    let status = fcu(client, genesis, built.block.hash(), None).await?;
+    let status = fcu(client, genesis, built.block.hash()).await?;
     assert!(status.payload_status.status.is_valid(), "{status:?}");
     Ok(())
 }
 
-/// Returns the node's `debug_executionWitnessByBlockHash` witness of block `hash`, waiting while
-/// the proof history has not reached the block yet.
+/// Returns the node's `debug_executionWitnessByBlockHash` witness of block `hash`.
 pub async fn execution_witness(
     node: &TestNode,
     hash: B256,
 ) -> eyre::Result<alloy_rpc_types_debug::ExecutionWitness> {
     let http = node.rpc_server_handle().http_client().unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            match http.request("debug_executionWitnessByBlockHash", rpc_params![hash]).await {
-                Ok(witness) => break Ok(witness),
-                Err(error) if error.to_string().contains("not ready") => {
-                    tokio::time::sleep(Duration::from_millis(20)).await
-                }
-                Err(error) => break Err(error.into()),
-            }
-        }
-    })
-    .await?
+    let witness = http.request("debug_executionWitnessByBlockHash", [hash]);
+    Ok(tokio::time::timeout(Duration::from_secs(30), witness).await??)
 }
 
 /// Re-executes `built` through the derived-block path and checks that it reproduces the block's zk
@@ -594,13 +537,10 @@ pub async fn execution_witness(
 /// contract the block start reads.
 pub async fn assert_execution_parity(node: &TestNode, built: &Built) -> eyre::Result<()> {
     use alethia_reth_block::derived_block::{assemble_filtered_block, execute_derived_block};
-    use alethia_reth_chainspec::hardfork::TaikoHardforks;
-    use reth_chainspec::EthChainSpec;
-    use reth_revm::database::StateProviderDatabase;
+    use reth_evm::database::StateProviderDatabase;
     use reth_storage_api::{
         HeaderProvider, StateProvider, StateProviderFactory, StateRootProvider,
     };
-    let spec = node.chain_spec();
     let parent = node.provider.sealed_header_by_hash(built.block.parent_hash)?.unwrap();
     let state = node.provider.history_by_block_hash(parent.hash())?;
     let recovered = built.block.clone().try_recover()?;
@@ -621,10 +561,10 @@ pub async fn assert_execution_parity(node: &TestNode, built: &Built) -> eyre::Re
         Duration::from_secs(30),
         http.request(
             "debug_executionWitnessForTxList",
-            rpc_params![
+            (
                 alloy_eips::BlockId::hash(built.block.hash()),
-                built.attrs.block_metadata.tx_list.clone().unwrap()
-            ],
+                built.attrs.block_metadata.tx_list.clone().unwrap(),
+            ),
         ),
     )
     .await??;
@@ -639,7 +579,11 @@ pub async fn assert_execution_parity(node: &TestNode, built: &Built) -> eyre::Re
     assert_eq!(normalized(witness.clone()), normalized(replay));
     assert!(!witness.state.is_empty());
     assert!(!witness.headers.is_empty());
+    // The block-start call loads the staking proxy even when it reverts, so a guest replays it.
+    let staking = fixture_staking_address();
+    let staking_code = state.account_code(&staking)?.expect("the fixture deploys the staking mock");
     for (address, code) in [
+        (staking, staking_code.original_bytes()),
         (eip4788::BEACON_ROOTS_ADDRESS, eip4788::BEACON_ROOTS_CODE.clone()),
         (eip2935::HISTORY_STORAGE_ADDRESS, eip2935::HISTORY_STORAGE_CODE.clone()),
     ] {
@@ -647,18 +591,6 @@ pub async fn assert_execution_parity(node: &TestNode, built: &Built) -> eyre::Re
         assert!(
             witness.keys.contains(&Bytes::copy_from_slice(address.as_slice())),
             "missing {address} account key"
-        );
-    }
-    // The block-start call loads the staking proxy even when it reverts, so a guest replays it.
-    if spec.is_etna_active(built.block.timestamp) &&
-        let Some(staking) = etna_staking_address(spec.chain().id()) &&
-        let Some(code) = state.account_code(&staking)? &&
-        !code.is_empty()
-    {
-        assert!(witness.codes.contains(&code.original_bytes()), "missing staking {staking} code");
-        assert!(
-            witness.keys.contains(&Bytes::copy_from_slice(staking.as_slice())),
-            "missing staking {staking} account key"
         );
     }
     for slot in [
@@ -681,11 +613,12 @@ impl Drop for RuntimeCleanup {
     fn drop(&mut self) {
         // Engine tree/persistence workers keep MDBX alive until their shutdown signal fires.
         // This guard runs before Tokio is dropped, including while unwinding a failed assertion.
+        let mut stopped = true;
         for runtime in TEST_RUNTIMES.lock().unwrap().drain(..) {
-            // Never panic again while unwinding; the explicit normal-path shutdown below
-            // reports timeouts as test errors.
-            runtime.graceful_shutdown_with_timeout(Duration::from_secs(5));
+            stopped &= runtime.graceful_shutdown_with_timeout(Duration::from_secs(5));
         }
+        // Never panic again while unwinding.
+        assert!(stopped || std::thread::panicking(), "node shutdown timed out");
     }
 }
 
@@ -700,24 +633,8 @@ pub fn run_live_test(
         .read(true)
         .write(true)
         .open(std::env::temp_dir().join("alethia-reth-etna-engine-tests.lock"))?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(180);
-    loop {
-        match lock.try_lock() {
-            Ok(()) => break,
-            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50))
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
+    lock.lock()?;
     let tokio = tokio::runtime::Runtime::new()?;
     let _cleanup = RuntimeCleanup;
-    let result =
-        tokio.block_on(async { tokio::time::timeout(Duration::from_secs(60), future).await? });
-    let mut shut_down = true;
-    for runtime in TEST_RUNTIMES.lock().unwrap().drain(..) {
-        shut_down &= runtime.graceful_shutdown_with_timeout(Duration::from_secs(5));
-    }
-    eyre::ensure!(shut_down, "node shutdown timed out");
-    result
+    tokio.block_on(async { tokio::time::timeout(Duration::from_secs(60), future).await? })
 }

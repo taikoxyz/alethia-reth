@@ -1,39 +1,33 @@
-//! Shared test utilities for zk gas integration tests.
-//!
-//! These helpers are used by `crate::executor`, `crate::tx_selection`, and
-//! `alethia_reth_payload::builder::execution` tests to avoid duplicating EVM
-//! setup, chain spec creation, and bytecode generation.
+//! Test fixtures for Unzen and Etna execution: chain specs, EVM environments, transactions and
+//! contracts.
 
-use core::{convert::Infallible, fmt};
+use std::sync::{Arc, LazyLock};
 
+use alethia_reth_evm::evm::TaikoEvmTypes;
 use alloy_consensus::{Signed, TxLegacy, transaction::Recovered};
 use alloy_eips::{
     eip2935::{HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE},
     eip4788::{BEACON_ROOTS_ADDRESS, BEACON_ROOTS_CODE},
 };
-use alloy_evm::EvmEnv;
-use alloy_hardforks::ForkCondition;
 use alloy_primitives::{Address, B256, Bytes, ChainId, Signature, TxKind, U256, address};
-use reth_ethereum_primitives::{EthPrimitives, Receipt, TransactionSigned};
-use reth_evm::{
-    block::{BlockExecutionError, BlockExecutor},
-    execute::{BlockBuilder, BlockBuilderOutcome, ExecutorTx},
+use evm2::{
+    AccountInfo, DatabaseError,
+    bytecode::Bytecode,
+    evm::{Database, InMemoryDB},
+    interpreter::op as opcode,
 };
-use reth_revm::{
-    db::InMemoryDB,
-    state::{AccountInfo, Bytecode, bytecode::opcode},
-};
-use reth_storage_api::StateProvider;
-use reth_trie_common::updates::TrieUpdates;
-use revm_database_interface::{DBErrorMarker, Database};
+use reth_ethereum_primitives::{EthPrimitives, TransactionSigned};
+use reth_evm::{BlockExecutor, execute::BasicBlockBuilder};
+use reth_evm_ethereum::EthEvmEnv;
+use reth_primitives_traits::SealedHeader;
 
-use crate::factory::TaikoBlockExecutionCtx;
-use alethia_reth_chainspec::{
-    TAIKO_DEVNET,
-    hardfork::TaikoHardfork,
-    spec::{TaikoChainSpec, TaikoDevnetConfigExt},
+use crate::{
+    assembler::TaikoBlockAssembler,
+    executor::TaikoBlockExecutor,
+    factory::{TaikoBlockExecutionCtx, TaikoBlockExecutorFactory},
 };
-use alethia_reth_evm::spec::TaikoSpecId;
+use alethia_reth_chainspec::{TAIKO_DEVNET, spec::TaikoChainSpec};
+use alethia_reth_evm::{factory::TaikoEvmFactory, spec::TaikoSpecId};
 
 /// Target address for contracts whose execution succeeds within the zk gas budget.
 pub const BENCH_SUCCESS_TARGET: Address = Address::with_last_byte(0x21);
@@ -55,32 +49,25 @@ pub const BENCH_SMALL_LIMIT_TARGET: Address = Address::with_last_byte(0x25);
 
 /// Returns a [`TaikoChainSpec`] with Unzen activated at timestamp 0.
 pub fn unzen_chain_spec() -> TaikoChainSpec {
-    let mut chain_spec = (*TAIKO_DEVNET).as_ref().clone();
-    chain_spec.inner.hardforks.insert(TaikoHardfork::Unzen, ForkCondition::Timestamp(0));
-    chain_spec
+    TAIKO_DEVNET.as_ref().clone()
 }
 
-/// Returns an [`EvmEnv`] configured for Unzen execution.
-pub fn unzen_evm_env() -> EvmEnv<TaikoSpecId> {
-    let mut env: EvmEnv<TaikoSpecId> = EvmEnv::default();
-    env.cfg_env.spec = TaikoSpecId::UNZEN;
-    env.cfg_env.chain_id = 167;
-    env.block_env.number = U256::from(1_u64);
-    env.block_env.timestamp = U256::from(1_u64);
-    env.block_env.gas_limit = 30_000_000;
+/// Returns an [`EthEvmEnv`] configured for Unzen execution.
+pub fn unzen_evm_env() -> EthEvmEnv<TaikoEvmTypes> {
+    let mut env = TaikoEvmFactory.evm_env(TaikoSpecId::UNZEN, Default::default(), 167);
+    env.block.number = U256::from(1_u64);
+    env.block.timestamp = U256::from(1_u64);
+    env.block.gas_limit = U256::from(30_000_000);
+    env.block.blob_basefee = U256::ONE;
     env
 }
 
 /// Returns a [`TaikoBlockExecutionCtx`] for Unzen test blocks.
-pub fn unzen_execution_ctx<'a>() -> TaikoBlockExecutionCtx<'a> {
+pub fn unzen_execution_ctx() -> TaikoBlockExecutionCtx {
     TaikoBlockExecutionCtx {
         parent_hash: B256::ZERO,
         parent_beacon_block_root: Some(B256::ZERO),
-        ommers: &[],
-        withdrawals: None,
-        basefee_per_gas: 0,
         extra_data: Bytes::default(),
-        is_unzen_active: true,
         expected_difficulty: None,
         finalized_block_zk_gas: Default::default(),
     }
@@ -91,16 +78,15 @@ pub fn etna_chain_spec() -> TaikoChainSpec {
     TAIKO_DEVNET.clone_with_devnet_etna_timestamp(0).unwrap()
 }
 
-/// Returns an [`EvmEnv`] configured for Etna execution.
-pub fn etna_evm_env() -> EvmEnv<TaikoSpecId> {
-    let mut env = unzen_evm_env();
-    env.cfg_env = env.cfg_env.with_spec_and_mainnet_gas_params(TaikoSpecId::ETNA);
-    env.block_env.slot_num = 1;
+/// Returns an [`EthEvmEnv`] configured for Etna execution.
+pub fn etna_evm_env() -> EthEvmEnv<TaikoEvmTypes> {
+    let mut env = TaikoEvmFactory.evm_env(TaikoSpecId::ETNA, unzen_evm_env().block, 167);
+    env.block.slot_num = U256::ONE;
     env
 }
 
 /// Returns an Etna execution context with 29-byte extraData and the supplied beacon root.
-pub fn etna_execution_ctx<'a>(root: B256) -> TaikoBlockExecutionCtx<'a> {
+pub fn etna_execution_ctx(root: B256) -> TaikoBlockExecutionCtx {
     let mut ctx = unzen_execution_ctx();
     ctx.extra_data = vec![
         100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -110,13 +96,39 @@ pub fn etna_execution_ctx<'a>(root: B256) -> TaikoBlockExecutionCtx<'a> {
     ctx
 }
 
+/// Returns an executor over `db` for a block of the given chain, environment and context.
+pub fn test_executor<'a>(
+    db: impl evm2::evm::DynDatabase + 'a,
+    spec: TaikoChainSpec,
+    env: EthEvmEnv<TaikoEvmTypes>,
+    ctx: TaikoBlockExecutionCtx,
+) -> TaikoBlockExecutor<'a> {
+    let evm = TaikoEvmFactory.create_evm(db, env);
+    TaikoBlockExecutor::new(evm, ctx, Arc::new(spec))
+}
+
+/// Returns an executor over `db` for an [`unzen_evm_env`] block.
+pub fn unzen_executor<'a>(
+    db: impl evm2::evm::DynDatabase + 'a,
+    ctx: TaikoBlockExecutionCtx,
+) -> TaikoBlockExecutor<'a> {
+    test_executor(db, unzen_chain_spec(), unzen_evm_env(), ctx)
+}
+
+/// Returns an executor over `db` for an [`etna_evm_env`] block.
+pub fn etna_executor<'a>(
+    db: impl evm2::evm::DynDatabase + 'a,
+    ctx: TaikoBlockExecutionCtx,
+) -> TaikoBlockExecutor<'a> {
+    test_executor(db, etna_chain_spec(), etna_evm_env(), ctx)
+}
+
 /// Returns the `EtnaStaking` proxy address built into the [`etna_chain_spec`] chain.
 pub fn etna_test_staking_address() -> Address {
     address!("0x1670010000000000000000000000000000010003")
 }
 
-/// Builds a recovered legacy transaction targeting `to` from `caller` with empty calldata,
-/// defaulting to the Devnet chain id (`167`).
+/// Builds a recovered chain-id-167 legacy transaction from `caller` to `to` without calldata.
 pub fn recovered_tx(
     caller: Address,
     to: Address,
@@ -126,8 +138,7 @@ pub fn recovered_tx(
     recovered_tx_with_input(caller, to, nonce, gas_price, Bytes::default())
 }
 
-/// Builds a recovered legacy transaction targeting `to` from `caller` with the given calldata,
-/// defaulting to the Devnet chain id (`167`).
+/// Like [`recovered_tx`], with the given calldata. Both use a 5M gas limit.
 pub fn recovered_tx_with_input(
     caller: Address,
     to: Address,
@@ -135,7 +146,7 @@ pub fn recovered_tx_with_input(
     gas_price: u64,
     input: Bytes,
 ) -> Recovered<TransactionSigned> {
-    legacy_recovered_tx(caller, to, nonce, gas_price, 167, input)
+    signed_legacy_tx(caller, to, nonce, gas_price, 167, input, 5_000_000)
 }
 
 /// Builds a recovered legacy transaction like [`recovered_tx`], with an explicit gas limit.
@@ -149,23 +160,11 @@ pub fn recovered_tx_with_gas_limit(
     signed_legacy_tx(caller, to, nonce, gas_price, 167, Bytes::default(), gas_limit)
 }
 
-/// Builds a recovered legacy transaction with a 5M gas limit and a placeholder signature.
-fn legacy_recovered_tx(
-    caller: Address,
-    to: Address,
-    nonce: u64,
-    gas_price: u64,
-    chain_id: u64,
-    input: Bytes,
-) -> Recovered<TransactionSigned> {
-    signed_legacy_tx(caller, to, nonce, gas_price, chain_id, input, 5_000_000)
-}
-
 /// Builds a recovered legacy transaction with a placeholder signature.
 ///
 /// The transaction hash is a placeholder too: the caller's last address byte, with the nonce in
 /// the first eight bytes, so one caller's transactions at different nonces have distinct hashes.
-fn signed_legacy_tx(
+pub fn signed_legacy_tx(
     caller: Address,
     to: Address,
     nonce: u64,
@@ -199,7 +198,7 @@ pub fn db_with_contracts(accounts: &[(Address, u64)]) -> InMemoryDB {
     insert_contract(&mut db, BENCH_SMALL_LIMIT_TARGET, failed_point_evaluation_bytecode());
     for &(address, nonce) in accounts {
         db.insert_account_info(
-            address,
+            &address,
             AccountInfo { nonce, balance: U256::from(10_000_000_000_u64), ..Default::default() },
         );
     }
@@ -210,7 +209,7 @@ pub fn db_with_contracts(accounts: &[(Address, u64)]) -> InMemoryDB {
 pub fn insert_contract(db: &mut InMemoryDB, address: Address, bytecode: Bytecode) {
     let code_hash = bytecode.hash_slow();
     db.insert_account_info(
-        address,
+        &address,
         AccountInfo {
             nonce: 1,
             balance: U256::ZERO,
@@ -241,22 +240,8 @@ pub fn slot_recorder_bytecode(values: &[&[u8]]) -> Bytecode {
     Bytecode::new_raw(code.into())
 }
 
-/// Database fault that [`FailingStorageDb`] injects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InjectedDbError;
-
-impl fmt::Display for InjectedDbError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("injected database fault")
-    }
-}
-
-impl core::error::Error for InjectedDbError {}
-
-impl DBErrorMarker for InjectedDbError {}
-
-/// In-memory database whose read of one storage slot fails with [`InjectedDbError`], so tests can
-/// check how a fault of the node's own database surfaces. Every other read is served by `inner`.
+/// In-memory database whose read of one storage slot fails fatally, so tests can check how a fault
+/// of the node's own database surfaces. Every other read is served by `inner`.
 #[derive(Debug)]
 pub struct FailingStorageDb {
     /// Database that serves every read except the failing one.
@@ -265,31 +250,26 @@ pub struct FailingStorageDb {
     pub failing: (Address, U256),
 }
 
-/// Turns the in-memory database's infallible result into this database's result type.
-fn infallible<T>(result: Result<T, Infallible>) -> Result<T, InjectedDbError> {
-    result.map_err(|never| match never {})
-}
-
 impl Database for FailingStorageDb {
-    type Error = InjectedDbError;
+    type Error = DatabaseError;
 
-    fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-        infallible(self.inner.basic(address))
+    fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Self::Error> {
+        self.inner.get_account(address)
     }
 
-    fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
-        infallible(self.inner.code_by_hash(code_hash))
+    fn get_code_by_hash(&mut self, code_hash: &B256) -> Result<Bytecode, Self::Error> {
+        self.inner.get_code_by_hash(code_hash)
     }
 
-    fn storage(&mut self, address: Address, index: U256) -> Result<U256, Self::Error> {
-        if (address, index) == self.failing {
-            return Err(InjectedDbError);
+    fn get_storage(&mut self, address: &Address, index: &U256) -> Result<U256, Self::Error> {
+        if (*address, *index) == self.failing {
+            return Err(DatabaseError::new(std::io::Error::other("injected database fault"), true));
         }
-        infallible(self.inner.storage(address, index))
+        self.inner.get_storage(address, index)
     }
 
-    fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
-        infallible(self.inner.block_hash(number))
+    fn get_block_hash(&mut self, number: &U256) -> Result<B256, Self::Error> {
+        self.inner.get_block_hash(number)
     }
 }
 
@@ -305,15 +285,17 @@ pub fn arithmetic_bytecode() -> Bytecode {
     ]))
 }
 
-/// KECCAK256 bytecode that exceeds the zk gas block limit.
-///
-/// Hashes a 64 KiB memory region in an infinite loop so the accumulated metered KECCAK256 cost
-/// busts the 100M Unzen block zk gas limit within the per-tx EVM gas budget, even after the
-/// recalibration lowered the keccak256 opcode multiplier (85 -> 31). The interpreter-path meter
-/// aborts with the zk gas limit error before the loop runs out of EVM gas.
+/// Hashes 64 KiB in an endless loop, so the zk gas meter aborts at the 100M Unzen block limit
+/// before the transaction runs out of EVM gas.
 pub fn limit_exceeding_keccak_bytecode() -> Bytecode {
-    Bytecode::new_raw(Bytes::from(vec![
-        opcode::JUMPDEST, // loop entry at offset 0
+    Bytecode::new_raw(keccak_loop(0).into())
+}
+
+/// The endless loop of [`limit_exceeding_keccak_bytecode`], for code that places it at offset
+/// `entry`.
+pub fn keccak_loop(entry: u8) -> [u8; 12] {
+    [
+        opcode::JUMPDEST,
         opcode::PUSH3,
         0x01,
         0x00,
@@ -323,9 +305,9 @@ pub fn limit_exceeding_keccak_bytecode() -> Bytecode {
         opcode::KECCAK256,
         opcode::POP, // discard the digest
         opcode::PUSH1,
-        0x00,         // jump destination 0
-        opcode::JUMP, // loop
-    ]))
+        entry,
+        opcode::JUMP,
+    ]
 }
 
 /// Bytecode that calls the point evaluation precompile (`0x0a`) with every gas unit left and an
@@ -371,7 +353,7 @@ pub fn near_limit_keccak_bytecode() -> Bytecode {
 /// otherwise runs the 64 KiB KECCAK256 loop of [`limit_exceeding_keccak_bytecode`], which exceeds
 /// the zk gas limit. A transaction that overflows before the switch is set therefore fits after.
 pub fn switch_keccak_bytecode() -> Bytecode {
-    Bytecode::new_raw(Bytes::from(vec![
+    let mut code = vec![
         opcode::CALLDATASIZE,
         opcode::ISZERO,
         opcode::PUSH1,
@@ -392,64 +374,33 @@ pub fn switch_keccak_bytecode() -> Bytecode {
         0x14, // jump to the loop while slot 0 is unset
         opcode::JUMPI,
         opcode::STOP,
-        opcode::JUMPDEST, // loop entry at offset 0x14
-        opcode::PUSH3,
-        0x01,
-        0x00,
-        0x00, // len 0x010000 (64 KiB)
-        opcode::PUSH1,
-        0x00, // memory offset 0
-        opcode::KECCAK256,
-        opcode::POP, // discard the digest
-        opcode::PUSH1,
-        0x14,         // jump destination 0x14
-        opcode::JUMP, // loop
-    ]))
+    ];
+    code.extend(keccak_loop(0x14));
+    Bytecode::new_raw(code.into())
 }
 
-/// Minimal [`BlockBuilder`] adapter backed by a [`BlockExecutor`] for unit tests.
-pub struct ExecutorBackedBuilder<E> {
-    /// The underlying executor.
-    pub executor: E,
-}
+/// Reth's block builder over an executor that the test made itself.
+pub type ExecutorBackedBuilder<'a> = BasicBlockBuilder<
+    'static,
+    TaikoBlockExecutorFactory,
+    TaikoBlockExecutor<'a>,
+    TaikoBlockAssembler,
+    EthPrimitives,
+>;
 
-impl<E> BlockBuilder for ExecutorBackedBuilder<E>
-where
-    E: BlockExecutor<Transaction = TransactionSigned, Receipt = Receipt>,
-{
-    type Primitives = EthPrimitives;
-    type Executor = E;
-
-    fn apply_pre_execution_changes(&mut self) -> Result<(), BlockExecutionError> {
-        self.executor.apply_pre_execution_changes()
-    }
-
-    fn execute_transaction_with_commit_condition(
-        &mut self,
-        tx: impl ExecutorTx<Self::Executor>,
-        f: impl FnOnce(&<Self::Executor as BlockExecutor>::Result) -> reth_evm::block::CommitChanges,
-    ) -> Result<Option<reth_evm::block::GasOutput>, BlockExecutionError> {
-        let tx = tx.into_parts();
-        self.executor.execute_transaction_with_commit_condition(tx, f)
-    }
-
-    fn finish(
-        self,
-        _state_provider: impl StateProvider,
-        _state_root_precomputed: Option<(B256, TrieUpdates)>,
-    ) -> Result<BlockBuilderOutcome<Self::Primitives>, BlockExecutionError> {
-        unreachable!("finish is not used in these unit tests")
-    }
-
-    fn executor_mut(&mut self) -> &mut Self::Executor {
-        &mut self.executor
-    }
-
-    fn executor(&self) -> &Self::Executor {
-        &self.executor
-    }
-
-    fn into_executor(self) -> Self::Executor {
-        self.executor
+/// Wraps `executor` for transaction execution. The context and the parent are placeholders, so
+/// tests must not finish the block.
+pub fn executor_backed_builder(executor: TaikoBlockExecutor<'_>) -> ExecutorBackedBuilder<'_> {
+    /// Placeholder parent that outlives every builder.
+    static PARENT: LazyLock<SealedHeader> = LazyLock::new(SealedHeader::default);
+    let evm = executor.evm();
+    let evm_env = EthEvmEnv::new_with_version(evm.config_spec_id(), *evm.block(), *evm.version());
+    ExecutorBackedBuilder {
+        executor,
+        evm_env,
+        transactions: Vec::new(),
+        ctx: unzen_execution_ctx(),
+        parent: &PARENT,
+        assembler: &TaikoBlockAssembler,
     }
 }

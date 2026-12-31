@@ -82,23 +82,6 @@ Etna targets carry no 1,000,000-gas anchor reserve in `blockMetadata.gasLimit` o
 the child block's: 4 seconds for every Etna block, the first included, and 2 seconds before Etna.
 The builder uses the attributes' `baseFeePerGas`; import checks the EIP-4396 value.
 
-### Gas prices
-
-Etna replaces these Amsterdam prices:
-
-- Cold account access: 5,048 gas, up from 3,000. `BALANCE`, `EXTCODESIZE`, `EXTCODECOPY`,
-  `EXTCODEHASH`, the `CALL` family, `SELFDESTRUCT` and EIP-7702 delegation targets pay it. The
-  charges for a transaction's recipient and for contract creation do not change.
-- Access list: 6,228 gas per address, up from 4,180. Storage keys keep their price.
-- BLAKE2F (`0x09`): `2 × rounds` gas.
-- MODEXP (`0x05`): `max(500, multiplication_complexity × max(6, iterations))` gas, with the
-  complexity and iteration count of [EIP-7883](https://eips.ethereum.org/EIPS/eip-7883).
-
-All other operations keep their Amsterdam prices. The prices apply to every call in an Etna block,
-the block-start call included. They come from the proposal in
-[taiko-mono#22553](https://github.com/taikoxyz/taiko-mono/issues/22553), which the pinned `SPEC.md`
-does not yet include.
-
 ## Engine API methods
 
 | Operation                           | Before Etna                                                  | Etna                                                         |
@@ -163,7 +146,6 @@ The list includes the treasury or either queue only if execution otherwise acces
 | Malformed V5 arguments, zero root, withdrawals, blob gas or nonempty side arrays                                      | `-32602`                            |
 | Bad Etna `extraData`, slot, block hash, execution commitment or access-list size on import                            | `INVALID`                           |
 | Unzen zk-gas exhaustion or mismatch                                                                                   | `-32603`                            |
-| A block-start call that reverts, halts or finds no code                                                               | Not an error                        |
 | A node storage fault during the block-start call                                                                      | `-32603`                            |
 | An Etna build that fails on a parent whose state is pruned                                                            | `-38100` (`cannot build on parent`) |
 | Any other failed build, from the FCU that started it                                                                  | `-32603` (`missing payload`)        |
@@ -211,15 +193,11 @@ completed block against the same limit.
 `taikoAuth_txPoolContent` and `taikoAuth_txPoolContentWithMinTip` simulate under the parent's fork
 rules without pre-execution system calls. Results are estimates and ignore the byte limit.
 
-`taikoAuth_etnaStakingAddress` takes no parameters and returns the built-in `EtnaStaking` proxy
-address, or `null` on a chain without one.
-
 ## Devnet flags
 
 `--devnet-etna-timestamp <TIMESTAMP>` (`ALETHIA_RETH_DEVNET_ETNA_TIMESTAMP`) schedules Etna on
-canonical Taiko devnet or a custom genesis that differs from it only in `alloc`; on any other chain
-it fails startup. `0` activates Etna at genesis. A usable Etna devnet needs an `alloc` that
-predeploys EIP-2935, EIP-4788, an L2 `SignalService` with `usesBeaconRoots = true` and the
-`EtnaStaking` proxy, and works only with `0`. Offline commands such as `stage run` and `re-execute`
-do not apply the override. `--devnet-unzen-timestamp` is unchanged and applies only to canonical devnet. A nonzero value
-combined with `--devnet-etna-timestamp` fails startup.
+canonical Taiko devnet or a custom genesis that differs from it only in `alloc` and
+`config.chainId`; on any other chain it fails startup. `0` activates Etna at genesis. A usable Etna
+devnet needs an `alloc` that predeploys EIP-2935, EIP-4788, an L2 `SignalService` with
+`usesBeaconRoots = true` and the chain's `EtnaStaking` proxy, and works only with `0`. Offline
+commands such as `stage run` and `re-execute` do not apply the override.

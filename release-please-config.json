@@ -4,58 +4,47 @@
   "changelog-sections": [
     {
       "type": "feat",
-      "section": "Features",
-      "hidden": false
+      "section": "Features"
     },
     {
       "type": "fix",
-      "section": "Bug Fixes",
-      "hidden": false
+      "section": "Bug Fixes"
     },
     {
       "type": "chore",
-      "section": "Chores",
-      "hidden": false
+      "section": "Chores"
     },
     {
       "type": "docs",
-      "section": "Documentation",
-      "hidden": false
+      "section": "Documentation"
     },
     {
       "type": "style",
-      "section": "Styles",
-      "hidden": false
+      "section": "Styles"
     },
     {
       "type": "refactor",
-      "section": "Code Refactoring",
-      "hidden": false
+      "section": "Code Refactoring"
     },
     {
       "type": "perf",
-      "section": "Performance Improvements",
-      "hidden": false
+      "section": "Performance Improvements"
     },
     {
       "type": "test",
-      "section": "Tests",
-      "hidden": false
+      "section": "Tests"
     },
     {
       "type": "ci",
-      "section": "Workflow",
-      "hidden": false
+      "section": "Workflow"
     },
     {
       "type": "revert",
-      "section": "Reverted Commits",
-      "hidden": false
+      "section": "Reverted Commits"
     },
     {
       "type": "build",
-      "section": "Build",
-      "hidden": false
+      "section": "Build"
     }
   ],
   "separate-pull-requests": true,
@@ -70,62 +59,7 @@
         {
           "type": "toml",
           "path": "Cargo.lock",
-          "jsonpath": "$.package[?(@.name.value == \"alethia-reth-bin\" && !@.source)].version"
-        },
-        {
-          "type": "toml",
-          "path": "Cargo.lock",
-          "jsonpath": "$.package[?(@.name.value == \"alethia-reth-block\" && !@.source)].version"
-        },
-        {
-          "type": "toml",
-          "path": "Cargo.lock",
-          "jsonpath": "$.package[?(@.name.value == \"alethia-reth-chainspec\" && !@.source)].version"
-        },
-        {
-          "type": "toml",
-          "path": "Cargo.lock",
-          "jsonpath": "$.package[?(@.name.value == \"alethia-reth-cli\" && !@.source)].version"
-        },
-        {
-          "type": "toml",
-          "path": "Cargo.lock",
-          "jsonpath": "$.package[?(@.name.value == \"alethia-reth-consensus\" && !@.source)].version"
-        },
-        {
-          "type": "toml",
-          "path": "Cargo.lock",
-          "jsonpath": "$.package[?(@.name.value == \"alethia-reth-db\" && !@.source)].version"
-        },
-        {
-          "type": "toml",
-          "path": "Cargo.lock",
-          "jsonpath": "$.package[?(@.name.value == \"alethia-reth-evm\" && !@.source)].version"
-        },
-        {
-          "type": "toml",
-          "path": "Cargo.lock",
-          "jsonpath": "$.package[?(@.name.value == \"alethia-reth-node\" && !@.source)].version"
-        },
-        {
-          "type": "toml",
-          "path": "Cargo.lock",
-          "jsonpath": "$.package[?(@.name.value == \"alethia-reth-payload\" && !@.source)].version"
-        },
-        {
-          "type": "toml",
-          "path": "Cargo.lock",
-          "jsonpath": "$.package[?(@.name.value == \"alethia-reth-primitives\" && !@.source)].version"
-        },
-        {
-          "type": "toml",
-          "path": "Cargo.lock",
-          "jsonpath": "$.package[?(@.name.value == \"alethia-reth-rpc\" && !@.source)].version"
-        },
-        {
-          "type": "toml",
-          "path": "Cargo.lock",
-          "jsonpath": "$.package[?(@.name.value == \"alethia-reth-rpc-types\" && !@.source)].version"
+          "jsonpath": "$.package[?(@.name.value.startsWith(\"alethia-reth-\") && !@.source)].version"
         }
       ]
     }

@@ -66,7 +66,7 @@ const ETNA_ACCESS_LIST_ADDRESS_GAS: u32 = 4_180 + ETNA_COLD_ACCOUNT_SURCHARGE;
 /// Raises Etna's access-list price and removes Amsterdam's default combined gas cap, preserving
 /// the 2²⁴ regular gas cap and any nondefault combined limit supplied by a simulation.
 fn taiko_version(spec: TaikoSpecId, mut version: Version) -> Version {
-    if spec == TaikoSpecId::ETNA {
+    if spec.is_enabled_in(TaikoSpecId::ETNA) {
         version.gas_params.set(GasId::TxAccessListAddressCost, ETNA_ACCESS_LIST_ADDRESS_GAS);
         if version.tx_total_gas_cap == MAX_TX_TOTAL_GAS_LIMIT_AMSTERDAM {
             version.tx_total_gas_cap = u64::MAX;

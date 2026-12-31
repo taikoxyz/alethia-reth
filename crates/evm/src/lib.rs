@@ -7,5 +7,6 @@ pub mod execution;
 /// Factory wiring for Taiko EVM builders.
 pub mod factory;
 pub mod handler;
+mod precompiles;
 pub mod spec;
 pub mod zk_gas;

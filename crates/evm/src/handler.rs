@@ -8,11 +8,13 @@ use evm2::{
     handler::{GasSettlement, TxHandlerHooks},
     interpreter::GasTracker,
     registry::{HandlerResult, TxRegistry, TxRequest, handler},
+    version::GasId,
 };
 
 use crate::{
     alloy::TAIKO_GOLDEN_TOUCH_ADDRESS,
     evm::{TaikoEvmExtraExecutionCtx, TaikoEvmTypes},
+    factory::{AMSTERDAM_COLD_ACCOUNT_GAS, ETNA_COLD_ACCOUNT_GAS},
     spec::TaikoSpecId,
 };
 pub use alethia_reth_primitives::addresses::get_treasury_address;
@@ -95,6 +97,14 @@ fn prepare<Tx>(
                 anchor_nonce: Some(nonce),
             });
         }
+    }
+    if host.config_spec_id().is_enabled_in(TaikoSpecId::ETNA) {
+        // Etna has no anchor. The intrinsic gas charges the recipient at the cold account price,
+        // which Etna raises only for the accounts that execution reaches.
+        host.gas_params_mut().set(GasId::ColdAccountAdditionalCost, AMSTERDAM_COLD_ACCOUNT_GAS);
+        let prepared = prepare_eth(req);
+        req.host.gas_params_mut().set(GasId::ColdAccountAdditionalCost, ETNA_COLD_ACCOUNT_GAS);
+        return prepared;
     }
     if !is_anchor(host, caller, req.envelope) {
         return prepare_eth(req);

@@ -351,15 +351,7 @@ mod tests {
                     0, 0, 0,
                 ]),
             },
-            l1_origin: RpcL1Origin {
-                block_id: U256::ZERO,
-                l2_block_hash: B256::ZERO,
-                l1_block_height: None,
-                l1_block_hash: None,
-                build_payload_args_id: [0; 8],
-                is_forced_inclusion: false,
-                signature: [0; 65],
-            },
+            l1_origin: None,
             anchor_transaction: None,
         };
 
@@ -466,6 +458,15 @@ mod tests {
     fn legacy_normalization_keeps_zero_root_and_anchor_compatibility() {
         let mut config = test_payload_config(None);
         config.attributes.payload_attributes.parent_beacon_block_root = Some(B256::ZERO);
+        config.attributes.l1_origin = Some(RpcL1Origin {
+            block_id: U256::ZERO,
+            l2_block_hash: B256::ZERO,
+            l1_block_height: None,
+            l1_block_hash: None,
+            build_payload_args_id: [0; 8],
+            is_forced_inclusion: false,
+            signature: [0; 65],
+        });
         config.attributes.anchor_transaction = Some(Bytes::from_static(&[0x01]));
 
         let err = normalize_payload_config(&config, &chain_spec_with_etna_at(101))

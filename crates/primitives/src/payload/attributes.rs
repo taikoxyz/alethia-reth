@@ -29,8 +29,9 @@ pub struct TaikoPayloadAttributes {
     pub base_fee_per_gas: U256,
     /// The metadata for the L2 block.
     pub block_metadata: TaikoBlockMetadata,
-    /// The L1 origin information for the L2 block.
-    pub l1_origin: RpcL1Origin,
+    /// The L1 origin information for the L2 block. Required before Etna; Etna rejects it.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub l1_origin: Option<RpcL1Origin>,
     /// RLP-encoded signed anchor transaction. A pre-Etna pool build (no `txList`) fails without
     /// it; Etna rejects it.
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
@@ -173,7 +174,7 @@ where
                 tx_list: Some(AlloyBytes::new()),
                 extra_data: AlloyBytes::new(),
             },
-            l1_origin: RpcL1Origin {
+            l1_origin: Some(RpcL1Origin {
                 block_id: U256::ZERO,
                 l2_block_hash: B256::ZERO,
                 l1_block_hash: None,
@@ -181,7 +182,7 @@ where
                 build_payload_args_id: [0; 8],
                 is_forced_inclusion: false,
                 signature: [0; 65],
-            },
+            }),
             anchor_transaction: None,
         }
     }

@@ -28,8 +28,9 @@ pub struct TaikoPayloadBuilderAttributes {
 impl TaikoPayloadBuilderAttributes {
     /// Rejects payload attributes that break the rules of the target fork. Every job requires
     /// `blockMetadata.timestamp` to equal the attributes' timestamp. An Etna job requires a
-    /// `targetGasLimit` equal to `blockMetadata.gasLimit`; an earlier job allows neither that nor a
-    /// slot number. Etna slot numbers are the caller's to check, since only it knows the parent.
+    /// `targetGasLimit` equal to `blockMetadata.gasLimit` and allows no `l1Origin`; an earlier job
+    /// requires an `l1Origin` and allows neither that target nor a slot number. Etna slot numbers
+    /// are the caller's to check, since only it knows the parent.
     pub fn validate_for_fork(
         attributes: &TaikoPayloadAttributes,
         is_etna_active: bool,
@@ -53,6 +54,9 @@ impl TaikoPayloadBuilderAttributes {
                 return Err(alloy_rlp::Error::Custom(
                     "Etna payload must not include anchor_transaction",
                 ));
+            }
+            if attributes.l1_origin.is_some() {
+                return Err(alloy_rlp::Error::Custom("Etna payload must not include l1_origin"));
             }
             if attributes
                 .payload_attributes
@@ -91,6 +95,9 @@ impl TaikoPayloadBuilderAttributes {
                 return Err(alloy_rlp::Error::Custom(
                     "slot_number and target_gas_limit are unsupported before Etna",
                 ));
+            }
+            if attributes.l1_origin.is_none() {
+                return Err(alloy_rlp::Error::Custom("l1_origin is required before Etna"));
             }
         }
         Ok(())
@@ -241,7 +248,7 @@ mod test {
                 tx_list,
                 ..Default::default()
             },
-            l1_origin: RpcL1Origin {
+            l1_origin: Some(RpcL1Origin {
                 block_id: U256::ZERO,
                 l2_block_hash: B256::ZERO,
                 l1_block_hash: None,
@@ -249,7 +256,7 @@ mod test {
                 build_payload_args_id: [0; 8],
                 is_forced_inclusion: false,
                 signature: [0; 65],
-            },
+            }),
             anchor_transaction: None,
         }
     }
@@ -259,6 +266,7 @@ mod test {
         attributes.payload_attributes.parent_beacon_block_root = Some(B256::repeat_byte(0x33));
         attributes.payload_attributes.slot_number = Some(7);
         attributes.payload_attributes.target_gas_limit = Some(30_000_000);
+        attributes.l1_origin = None;
         // Generation 1, anchor block 258 and a miss bitmap with seats 0 and 127 set.
         attributes.block_metadata.extra_data =
             Bytes::from_static(&hex!("6400000000000100000000010280000000000000000000000000000001"));
@@ -308,6 +316,22 @@ mod test {
         let err = TaikoPayloadBuilderAttributes::try_new_for_fork(&short, true)
             .expect_err("a 13-byte Etna extraData must be rejected");
         assert!(err.to_string().contains("exactly 29 bytes"), "{err}");
+    }
+
+    #[test]
+    fn l1_origin_follows_the_fork() {
+        let legacy = create_payload_attrs(1000, None, 1);
+        let mut with_origin = etna_attrs();
+        with_origin.l1_origin = legacy.l1_origin.clone();
+        let err = TaikoPayloadBuilderAttributes::try_new_for_fork(&with_origin, true)
+            .expect_err("an Etna job must not carry an L1 origin");
+        assert!(err.to_string().contains("must not include l1_origin"), "{err}");
+
+        let mut without_origin = legacy;
+        without_origin.l1_origin = None;
+        let err = TaikoPayloadBuilderAttributes::try_new_for_fork(&without_origin, false)
+            .expect_err("a pre-Etna job needs an L1 origin");
+        assert!(err.to_string().contains("l1_origin is required"), "{err}");
     }
 
     #[test]

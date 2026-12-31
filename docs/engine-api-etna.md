@@ -93,8 +93,8 @@ The builder uses the attributes' `baseFeePerGas`; import checks the EIP-4396 val
 
 V2 has no field for the Etna root, so it rejects Etna payloads and build attributes with `-38005`.
 V4, V5 and V6 serve Etna only, so they reject earlier targets with `-38005`. `newPayloadV5` and
-`getPayloadV6` use the standard Amsterdam types. FCUv4 attributes keep Taiko's `baseFeePerGas`,
-`blockMetadata` and `l1Origin` (see [FCU attributes](#fcu-attributes)). A head-only FCU works on
+`getPayloadV6` use the standard Amsterdam types. FCUv4 attributes keep Taiko's `baseFeePerGas` and
+`blockMetadata` but not `l1Origin` (see [FCU attributes](#fcu-attributes)). A head-only FCU works on
 either version for any head. On Unzen, `getPayloadV2.blockValue` carries the header difficulty (the
 block's zk gas), and the `newPayloadV2` payload returns it as `headerDifficulty`.
 `getPayload` checks the built block's own timestamp. An ID stays retrievable only while reth's
@@ -143,6 +143,7 @@ The list includes the treasury or either queue only if execution otherwise acces
 | FCUv4 attributes missing `withdrawals`, `parentBeaconBlockRoot` or `slotNumber`                                       | `-38003`                            |
 | Invalid or missing Etna `targetGasLimit`, inconsistent timestamps, or a nonzero root before Etna                      | `-32602`                            |
 | Invalid Etna attributes: a zero root, a bad `extraData`, or a `txList` that does not decode                           | `-32602`                            |
+| `l1Origin` or `anchorTransaction` in Etna attributes, or no `l1Origin` before Etna                                    | `-32602`                            |
 | Malformed V5 arguments, zero root, withdrawals, blob gas or nonempty side arrays                                      | `-32602`                            |
 | Bad Etna `extraData`, slot, block hash, execution commitment or access-list size on import                            | `INVALID`                           |
 | Unzen zk-gas exhaustion or mismatch                                                                                   | `-32603`                            |
@@ -158,7 +159,8 @@ retry. `getPayload` never answers it.
 Every FCU with attributes sends a `blockMetadata.timestamp` equal to `payloadAttributes.timestamp`.
 FCUv4 also sends `withdrawals: []`, the anchor state root as `parentBeaconBlockRoot`, the parent
 number plus one as `slotNumber` and `blockMetadata.gasLimit` as `targetGasLimit`. Etna requires the
-block's own 29-byte `blockMetadata.extraData` (Base64) and omits `anchorTransaction`.
+block's own 29-byte `blockMetadata.extraData` (Base64) and rejects `l1Origin` and
+`anchorTransaction`. Before Etna, `l1Origin` is required.
 The application checks the configured L2 block gas limit. The EL checks agreement between
 the two gas limit attributes.
 

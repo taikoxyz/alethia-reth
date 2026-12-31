@@ -155,7 +155,7 @@ pub fn fixture_attributes(timestamp: u64) -> TaikoPayloadAttributes {
                 Bytes::from_static(&[0; 7])
             },
         },
-        l1_origin: RpcL1Origin {
+        l1_origin: (timestamp < 100).then(|| RpcL1Origin {
             block_id: U256::from(1),
             l2_block_hash: B256::ZERO,
             l1_block_height: Some(U256::from(1)),
@@ -163,7 +163,7 @@ pub fn fixture_attributes(timestamp: u64) -> TaikoPayloadAttributes {
             build_payload_args_id: [0; 8],
             is_forced_inclusion: false,
             signature: [0; 65],
-        },
+        }),
         anchor_transaction: None,
     }
 }
@@ -444,7 +444,9 @@ pub async fn build_on(
         parent.base_fee_per_gas.unwrap(),
         MIN_BASE_FEE,
     ));
-    attrs.l1_origin.block_id = U256::from(parent.number + 1);
+    if let Some(l1_origin) = &mut attrs.l1_origin {
+        l1_origin.block_id = U256::from(parent.number + 1);
+    }
     let etna = spec.is_etna_active(attrs.payload_attributes.timestamp);
     if etna {
         attrs.payload_attributes.slot_number = Some(parent.number + 1);

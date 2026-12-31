@@ -228,20 +228,17 @@ where
         fork_choice_state: ForkchoiceState,
         payload_attributes: Option<TaikoPayloadAttributes>,
     ) -> RpcResult<ForkchoiceUpdated> {
+        // Valid attributes carry an L1 origin exactly when they target a fork before Etna.
         let build = payload_attributes.as_ref().map(|payload| {
-            let timestamp = payload.payload_attributes.timestamp;
-            let chain_spec = self.inner.chain_spec();
-            let is_etna_build = chain_spec.is_etna_active(timestamp);
-            // Etna extraData bytes 1..7 hold the recovery generation, not a proposal ID.
-            let batch_id = (chain_spec.is_shasta_active(timestamp) && !is_etna_build)
-                .then(|| decode_shasta_proposal_id(payload.block_metadata.extra_data.as_ref()))
-                .flatten();
-            (
-                StoredL1Origin::from(&payload.l1_origin),
-                payload.l1_origin.is_preconf_block(),
-                batch_id,
-                is_etna_build,
-            )
+            payload.l1_origin.as_ref().map(|l1_origin| {
+                let batch_id = self
+                    .inner
+                    .chain_spec()
+                    .is_shasta_active(payload.payload_attributes.timestamp)
+                    .then(|| decode_shasta_proposal_id(payload.block_metadata.extra_data.as_ref()))
+                    .flatten();
+                (StoredL1Origin::from(l1_origin), l1_origin.is_preconf_block(), batch_id)
+            })
         });
         let parent_hash = fork_choice_state.head_block_hash;
 
@@ -263,7 +260,7 @@ where
             return Ok(status);
         }
 
-        if let Some((mut stored_l1_origin, is_preconf_block, batch_id, is_etna_build)) = build {
+        if let Some(l1_origin) = build {
             let payload_id = status
                 .payload_id
                 .ok_or_else(|| Self::internal_error(io::Error::other("missing payload id")))?;
@@ -272,7 +269,7 @@ where
                 Ok(built_payload) => built_payload,
                 // The parent's state is read off the async RPC workers: a first historical read can
                 // be costly.
-                Err(error) if is_etna_build => {
+                Err(error) if l1_origin.is_none() => {
                     let provider = self.provider.clone();
                     let error = tokio::task::spawn_blocking(move || {
                         failed_build_error(error, || read_parent_state(&provider, parent_hash))
@@ -284,7 +281,7 @@ where
                 Err(error) => return Err(error.into()),
             };
 
-            if !is_etna_build {
+            if let Some((mut stored_l1_origin, is_preconf_block, batch_id)) = l1_origin {
                 stored_l1_origin.l2_block_hash = built_payload.block().hash_slow();
 
                 self.persist_l1_origin(stored_l1_origin, is_preconf_block, batch_id)?;
@@ -684,7 +681,7 @@ pub(crate) mod tests {
                 },
                 ..Default::default()
             },
-            l1_origin: RpcL1Origin {
+            l1_origin: (timestamp < 100).then(|| RpcL1Origin {
                 block_id: U256::from(timestamp),
                 l2_block_hash: B256::ZERO,
                 l1_block_height: (!preconf).then_some(U256::from(1)),
@@ -692,7 +689,7 @@ pub(crate) mod tests {
                 build_payload_args_id: [0; 8],
                 is_forced_inclusion: false,
                 signature: [0; 65],
-            },
+            }),
             anchor_transaction: None,
         }
     }
@@ -842,23 +839,28 @@ pub(crate) mod tests {
     async fn invalid_fcu_attributes_never_start_jobs_or_publish_origins() {
         let (module, provider, jobs) = rpc_fixture();
         // A missing beacon root or slot fails the attribute structure (-38003); the other cases
-        // fail Taiko's rules (-32602). Cases 4 and 5 target Unzen over V2.
-        for case in 0..6 {
+        // fail Taiko's rules (-32602). Cases 5 to 7 target Unzen over V2.
+        for case in 0..8 {
             let mut attrs = fcu_attributes(100, false);
             match case {
                 0 => attrs.payload_attributes.parent_beacon_block_root = None,
                 1 => attrs.payload_attributes.slot_number = None,
                 2 => attrs.payload_attributes.parent_beacon_block_root = Some(B256::ZERO),
                 3 => attrs.anchor_transaction = Some(Bytes::new()),
+                4 => attrs.l1_origin = fcu_attributes(99, false).l1_origin,
+                5 => {
+                    attrs = fcu_attributes(99, false);
+                    attrs.l1_origin = None;
+                }
                 // An Unzen target building at an Etna timestamp, or at one wider than `u64`.
                 _ => {
                     attrs = fcu_attributes(99, false);
                     attrs.block_metadata.timestamp =
-                        if case == 4 { U256::from(100) } else { U256::MAX };
+                        if case == 6 { U256::from(100) } else { U256::MAX };
                 }
             }
             let method =
-                if case < 4 { "engine_forkchoiceUpdatedV4" } else { "engine_forkchoiceUpdatedV2" };
+                if case < 5 { "engine_forkchoiceUpdatedV4" } else { "engine_forkchoiceUpdatedV2" };
             let response =
                 rpc_call(&module, method, serde_json::json!([fcu_state(1), attrs])).await;
             let code = if case < 2 { -38003 } else { -32602 };

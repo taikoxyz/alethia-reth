@@ -8,7 +8,7 @@ RUN apt-get update && \
 
 COPY ./ .
 
-RUN cargo build --release --locked
+RUN cargo build --profile maxperf --locked
 
 FROM debian:bookworm-slim
 
@@ -18,4 +18,4 @@ RUN apt-get update && \
 
 WORKDIR /app
 
-COPY --from=build /app/target/release/alethia-reth ./
+COPY --from=build /app/target/maxperf/alethia-reth ./

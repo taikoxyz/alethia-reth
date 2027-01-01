@@ -517,7 +517,7 @@ mod tests {
         }
 
         #[test]
-        fn import_takes_senders_from_the_shared_cache() {
+        fn import_reads_and_fills_the_shared_sender_cache() {
             use crate::testutil::recovered_tx;
             use alloy_eips::Encodable2718;
             use reth_evm::{ConvertTx, ExecutableTxParts, ExecutableTxTuple, RecoveredTx};
@@ -531,8 +531,14 @@ mod tests {
                 let raw = txs.into_iter().next().unwrap();
                 *convert.convert(raw).unwrap().into_parts().1.signer()
             };
+            let signer = tx.try_recover().unwrap();
             let mut config = TaikoEvmConfig::new(TAIKO_DEVNET.clone());
-            assert_eq!(sender(&config), tx.try_recover().unwrap());
+            assert_eq!(sender(&config), signer);
+
+            let cache = SenderRecoveryCache::new(16);
+            config.sender_recovery_cache = Some(cache.clone());
+            assert_eq!(sender(&config), signer);
+            assert_eq!(cache.get(tx.tx_hash()), Some(signer));
 
             // Only a cache hit can give a sender that differs from the signature's.
             let cached = Address::repeat_byte(0xaa);

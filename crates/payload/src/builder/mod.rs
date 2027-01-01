@@ -28,7 +28,10 @@ use alethia_reth_chainspec::{hardfork::TaikoHardforks, spec::TaikoChainSpec};
 use alethia_reth_consensus::validation::ANCHOR_V3_V4_GAS_LIMIT;
 use alethia_reth_primitives::{
     etna::{ETNA_MAX_BLOCK_BYTES, execution_block_length, max_txs_payload_len},
-    payload::{attributes::TaikoPayloadAttributes, builder::TaikoPayloadBuilderAttributes},
+    payload::{
+        attributes::TaikoPayloadAttributes,
+        builder::{TaikoPayloadBuilderAttributes, recover_transactions},
+    },
 };
 
 use self::execution::{
@@ -88,6 +91,7 @@ where
         let chain_spec = client.chain_spec();
         let TaikoPayloadBuilderAttributes { transactions, anchor_transaction } =
             normalize_payload_config(&config, chain_spec.as_ref())?;
+        let transactions = transactions.map(recover_transactions);
         let PayloadConfig { parent_header, attributes, payload_id, .. } = config;
         let timestamp = attributes.payload_attributes.timestamp;
 

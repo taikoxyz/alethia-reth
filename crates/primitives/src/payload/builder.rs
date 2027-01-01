@@ -19,8 +19,9 @@ pub struct TaikoPayloadBuilderAttributes {
     /// The transactions inside the L2 block.
     ///
     /// - `None`: Transactions should be selected from the mempool (new mode).
-    /// - `Some(vec)`: Use the provided transaction list (legacy mode).
-    pub transactions: Option<Vec<Recovered<TransactionSigned>>>,
+    /// - `Some(vec)`: Use the provided transaction list (legacy mode). Its signers are not
+    ///   recovered here: attribute validation needs none, and the payload builder recovers them.
+    pub transactions: Option<Vec<TransactionSigned>>,
     /// Prebuilt anchor transaction for new mode, decoded and recovered.
     pub anchor_transaction: Option<Recovered<TransactionSigned>>,
 }
@@ -115,15 +116,14 @@ impl TaikoPayloadBuilderAttributes {
             // An Etna list must decode: an empty build there is the evidence that lets a
             // forced-inclusion transaction be skipped.
             Some(tx_list) if is_etna_active => {
-                let txs = alloy_rlp::decode_exact(tx_list).map_err(|_| {
+                Some(alloy_rlp::decode_exact(tx_list).map_err(|_| {
                     alloy_rlp::Error::Custom(
                         "Etna payload txList must be an RLP list of block-body transactions",
                     )
-                })?;
-                Some(recover_transactions(txs))
+                })?)
             }
             // Before Etna an undecodable list means an empty block.
-            Some(tx_list) => Some(decode_recovered_transactions(tx_list).unwrap_or_else(|e| {
+            Some(tx_list) => Some(Decodable::decode(&mut &tx_list[..]).unwrap_or_else(|e| {
                 debug!(
                     target: "payload_builder",
                     "Failed to decode transactions: {e}, bytes: {tx_list:?}, mining empty block",
@@ -209,7 +209,7 @@ pub fn decode_recovered_transactions(
 }
 
 /// Recovers signers from a decoded transaction list, dropping transactions with invalid signatures.
-fn recover_transactions(txs: Vec<TransactionSigned>) -> Vec<Recovered<TransactionSigned>> {
+pub fn recover_transactions(txs: Vec<TransactionSigned>) -> Vec<Recovered<TransactionSigned>> {
     txs.into_iter()
         .filter_map(|tx| match tx.try_into_recovered() {
             Ok(recovered) => Some(recovered),

@@ -457,7 +457,8 @@ fn first_etna_build_clears_empty_staking_account_with_sparse_trie_enabled() -> e
 fn etna_given_list_preserves_driver_order_and_obeys_the_byte_limit() -> eyre::Result<()> {
     run_live_test(async {
         use alethia_reth_primitives::etna::ETNA_MAX_BLOCK_BYTES;
-        use alloy_primitives::{Address, Bytes};
+        use alloy_consensus::{Signed, TxLegacy, transaction::SignerRecoverable};
+        use alloy_primitives::{Address, Bytes, Signature, U256};
         let spec = fixture_chain_spec();
         let node = launch_test_node(spec.clone()).await?;
         let client = node.auth_server_handle().http_client();
@@ -468,6 +469,10 @@ fn etna_given_list_preserves_driver_order_and_obeys_the_byte_limit() -> eyre::Re
         // The driver owns FI-first ordering and supplies it through the generic given list.
         let fi = signed_tx(0, false, target, Bytes::new());
         let (fi_hash, p_hash) = (*fi.tx_hash(), *p.tx_hash());
+        // The pool and the builder fill the sender cache that import reads.
+        let senders = node.evm_config.sender_recovery_cache.clone().unwrap();
+        assert_eq!(senders.get(&p_hash), p.recover_signer().ok());
+        assert_eq!(senders.get(&fi_hash), None);
         let attrs = fixture_attributes(100);
         let build_on_genesis = |attrs| build(&client, spec.clone(), spec.genesis_header(), attrs);
         let hashes = |built: &Built| {
@@ -476,6 +481,12 @@ fn etna_given_list_preserves_driver_order_and_obeys_the_byte_limit() -> eyre::Re
 
         let ordered = build_on_genesis(with_txs(attrs.clone(), &[fi.clone(), p.clone()])).await?;
         assert_eq!(hashes(&ordered), [fi_hash, p_hash]);
+        assert_eq!(senders.get(&fi_hash), fi.recover_signer().ok());
+        // A transaction without a recoverable signer is left out, and the list stays valid.
+        let signature = Signature::new(U256::ZERO, U256::ONE, false);
+        let unsigned = Signed::new_unhashed(TxLegacy::default(), signature).into();
+        let skipped = build_on_genesis(with_txs(attrs.clone(), &[unsigned, fi.clone()])).await?;
+        assert_eq!(hashes(&skipped), [fi_hash]);
         // A transaction that would take the block past the Etna byte bound is left out, though
         // its gas limit covers the calldata floor.
         let calldata = Bytes::from(vec![0; ETNA_MAX_BLOCK_BYTES as usize]);

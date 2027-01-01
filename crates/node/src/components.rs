@@ -62,7 +62,9 @@ where
     /// Creates the EVM config, rejecting `--jit` via [`reject_jit_args`].
     async fn build_evm(self, ctx: &BuilderContext<Node>) -> eyre::Result<Self::EVM> {
         reject_jit_args(&ctx.config().jit)?;
-        Ok(TaikoEvmConfig::new(ctx.chain_spec()))
+        let mut config = TaikoEvmConfig::new(ctx.chain_spec());
+        config.sender_recovery_cache = ctx.sender_recovery_cache().cloned();
+        Ok(config)
     }
 }
 

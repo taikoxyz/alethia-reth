@@ -40,5 +40,5 @@
 
 ## Security & Configuration Tips
 - Keep secrets out of the repo; prefer environment variables or CLI flags.
-- Review Dockerfile changes carefully—release images expect the `alethia-reth` binary in `/target/release`.
+- Review Dockerfile changes carefully—release images expect the `alethia-reth` binary in `/target/maxperf`.
 - When adjusting network or RPC crates, verify authentication hooks and engine APIs remain compatible with upstream `reth`.

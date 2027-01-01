@@ -11,6 +11,8 @@ use evm2::env::BlockEnv;
 use reth_chainspec::EthChainSpec;
 use reth_ethereum_forks::Hardforks;
 use reth_ethereum_primitives::EthPrimitives;
+#[cfg(feature = "net")]
+use reth_ethereum_primitives::TransactionSigned;
 #[cfg(any(feature = "net", feature = "prover", not(feature = "std")))]
 use reth_evm::BlockExecutionError;
 #[cfg(feature = "net")]
@@ -19,12 +21,12 @@ use reth_evm::{ConfigureEvm, EvmEnvFor};
 #[cfg(any(feature = "prover", not(feature = "std")))]
 use reth_evm::{Database, Executor};
 #[cfg(feature = "net")]
-use reth_evm::{ExecutableTxIterator, ExecutionCtxFor};
+use reth_evm::{ExecutableTxIterator, ExecutionCtxFor, SenderRecoveryCache};
 #[cfg(feature = "net")]
 use reth_payload_primitives::ExecutionPayload;
 use reth_primitives_traits::{BlockTy, SealedBlock, SealedHeader};
 #[cfg(feature = "net")]
-use reth_primitives_traits::{SignedTransaction, TxTy};
+use reth_primitives_traits::{SignedTransaction, transaction::signed::RecoveryError};
 #[cfg(feature = "net")]
 use reth_rpc_eth_api::helpers::pending_block::BuildPendingEnv;
 use reth_storage_errors::any::AnyError;
@@ -53,12 +55,30 @@ pub struct MissingBaseFee {
 pub struct TaikoEvmConfig {
     /// Block executor factory configured for Taiko execution rules.
     pub executor_factory: TaikoBlockExecutorFactory,
+    /// Senders that transaction ingress, block building and import share, or `None` to recover
+    /// every signature.
+    #[cfg(feature = "net")]
+    pub sender_recovery_cache: Option<SenderRecoveryCache>,
 }
 
 impl TaikoEvmConfig {
     /// Creates the EVM configuration for the given chain spec.
     pub fn new(chain_spec: Arc<TaikoChainSpec>) -> Self {
-        Self { executor_factory: TaikoBlockExecutorFactory::new(chain_spec) }
+        Self {
+            executor_factory: TaikoBlockExecutorFactory::new(chain_spec),
+            #[cfg(feature = "net")]
+            sender_recovery_cache: None,
+        }
+    }
+
+    /// Returns the sender of `tx`, from the cache if it is there. Fails if the signature is
+    /// invalid, which the cache never holds.
+    #[cfg(feature = "net")]
+    pub fn recover_signer(&self, tx: &TransactionSigned) -> Result<Address, RecoveryError> {
+        match &self.sender_recovery_cache {
+            Some(cache) => cache.recover(tx),
+            None => tx.try_recover(),
+        }
     }
 
     /// Returns the chain spec associated with this configuration.
@@ -267,10 +287,10 @@ impl ConfigureEngineEvm<TaikoExecutionData> for TaikoEvmConfig {
         payload: &TaikoExecutionData,
     ) -> Result<impl ExecutableTxIterator<Self>, Self::Error> {
         let txs = payload.execution_payload.transactions.clone().unwrap_or_default();
-        let convert = |tx: Bytes| {
-            let tx =
-                TxTy::<Self::Primitives>::decode_2718_exact(tx.as_ref()).map_err(AnyError::new)?;
-            let signer = tx.try_recover().map_err(AnyError::new)?;
+        let config = self.clone();
+        let convert = move |tx: Bytes| {
+            let tx = TransactionSigned::decode_2718_exact(tx.as_ref()).map_err(AnyError::new)?;
+            let signer = config.recover_signer(&tx).map_err(AnyError::new)?;
             Ok::<_, AnyError>(reth_evm_ethereum::ExecutableRecoveredTx::new(tx.with_signer(signer)))
         };
 
@@ -494,6 +514,38 @@ mod tests {
                 let context = config.context_for_payload(&payload).unwrap();
                 assert_eq!(context.parent_beacon_block_root, expected, "timestamp {timestamp}");
             }
+        }
+
+        #[test]
+        fn import_reads_and_fills_the_shared_sender_cache() {
+            use crate::testutil::recovered_tx;
+            use alloy_eips::Encodable2718;
+            use reth_evm::{ConvertTx, ExecutableTxParts, ExecutableTxTuple, RecoveredTx};
+
+            let raw = recovered_tx(Address::ZERO, Address::ZERO, 0, 0).encoded_2718();
+            let tx = TransactionSigned::decode_2718_exact(&raw).unwrap();
+            let mut payload = sample_payload(None);
+            payload.execution_payload.transactions = Some(vec![raw.into()]);
+            let sender = |config: &TaikoEvmConfig| {
+                let (txs, convert) = config.tx_iterator_for_payload(&payload).unwrap().into_parts();
+                let raw = txs.into_iter().next().unwrap();
+                *convert.convert(raw).unwrap().into_parts().1.signer()
+            };
+            let signer = tx.try_recover().unwrap();
+            let mut config = TaikoEvmConfig::new(TAIKO_DEVNET.clone());
+            assert_eq!(sender(&config), signer);
+
+            let cache = SenderRecoveryCache::new(16);
+            config.sender_recovery_cache = Some(cache.clone());
+            assert_eq!(sender(&config), signer);
+            assert_eq!(cache.get(tx.tx_hash()), Some(signer));
+
+            // Only a cache hit can give a sender that differs from the signature's.
+            let cached = Address::repeat_byte(0xaa);
+            let cache = SenderRecoveryCache::new(16);
+            cache.recover_with(&tx, |_| Ok(cached)).unwrap();
+            config.sender_recovery_cache = Some(cache);
+            assert_eq!(sender(&config), cached);
         }
 
         #[test]

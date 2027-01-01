@@ -91,7 +91,8 @@ where
         let chain_spec = client.chain_spec();
         let TaikoPayloadBuilderAttributes { transactions, anchor_transaction } =
             normalize_payload_config(&config, chain_spec.as_ref())?;
-        let transactions = transactions.map(recover_transactions);
+        let transactions =
+            transactions.map(|txs| recover_transactions(txs, |tx| evm_config.recover_signer(tx)));
         let PayloadConfig { parent_header, attributes, payload_id, .. } = config;
         let timestamp = attributes.payload_attributes.timestamp;
 

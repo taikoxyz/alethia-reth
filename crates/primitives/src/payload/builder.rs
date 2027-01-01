@@ -1,9 +1,9 @@
 //! Taiko payload-builder attribute normalization and payload-id derivation.
-use alloy_primitives::{B256, U256, keccak256};
+use alloy_primitives::{Address, B256, U256, keccak256};
 use alloy_rlp::Decodable;
 use alloy_rpc_types_engine::PayloadId;
 use reth_ethereum_primitives::TransactionSigned;
-use reth_primitives_traits::{Recovered, SignerRecoverable};
+use reth_primitives_traits::{Recovered, SignerRecoverable, transaction::signed::RecoveryError};
 use sha2::{Digest, Sha256};
 use tracing::debug;
 
@@ -205,14 +205,19 @@ fn block_metadata_timestamp_matches(attributes: &TaikoPayloadAttributes) -> bool
 pub fn decode_recovered_transactions(
     bytes: &[u8],
 ) -> Result<Vec<Recovered<TransactionSigned>>, alloy_rlp::Error> {
-    Vec::<TransactionSigned>::decode(&mut &bytes[..]).map(recover_transactions)
+    Vec::<TransactionSigned>::decode(&mut &bytes[..])
+        .map(|txs| recover_transactions(txs, TransactionSigned::recover_signer))
 }
 
-/// Recovers signers from a decoded transaction list, dropping transactions with invalid signatures.
-pub fn recover_transactions(txs: Vec<TransactionSigned>) -> Vec<Recovered<TransactionSigned>> {
+/// Recovers signers from a decoded transaction list with `recover`, dropping transactions with
+/// invalid signatures.
+pub fn recover_transactions(
+    txs: Vec<TransactionSigned>,
+    recover: impl Fn(&TransactionSigned) -> Result<Address, RecoveryError>,
+) -> Vec<Recovered<TransactionSigned>> {
     txs.into_iter()
-        .filter_map(|tx| match tx.try_into_recovered() {
-            Ok(recovered) => Some(recovered),
+        .filter_map(|tx| match recover(&tx) {
+            Ok(signer) => Some(Recovered::new_unchecked(tx, signer)),
             Err(e) => {
                 debug!("Failed to recover transaction: {e}, skipping invalid transaction");
                 None

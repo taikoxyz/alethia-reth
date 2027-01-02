@@ -25,16 +25,20 @@ use super::TaikoAuthExt;
 /// taiko-geth's `maxBatchLookupBlocks`.
 pub(super) const MAX_BACKWARD_SCAN_BLOCKS: u64 = if cfg!(test) { 64 } else { 768 * 21_600 };
 
-/// Mainnet block number of the last Pacaya block accepted by batch lookup RPCs.
-const TAIKO_MAINNET_LAST_PACAYA_BATCH_LOOKUP_BLOCK: u64 = 4_990_434;
-/// Hoodi block number of the last Pacaya block accepted by batch lookup RPCs.
-const TAIKO_HOODI_LAST_PACAYA_BATCH_LOOKUP_BLOCK: u64 = 3_951_005;
+/// Number of the last Pacaya block on Mainnet.
+const TAIKO_MAINNET_LAST_PACAYA_BLOCK: u64 = 4_990_434;
+/// Number of the last Pacaya block on Hoodi.
+const TAIKO_HOODI_LAST_PACAYA_BLOCK: u64 = 3_951_005;
 
 impl<Pool, Eth, Provider> TaikoAuthExt<Pool, Eth, Provider>
 where
     Provider: DatabaseProviderFactory + BlockReaderIdExt + ChainSpecProvider<ChainSpec: Hardforks>,
 {
     /// Reads the cached last block number for a batch ID from the database mapping only.
+    ///
+    /// Pacaya batches and Shasta proposals are both numbered from 1, so a database that was synced
+    /// before the fork can hold a Pacaya block under the ID of a Shasta proposal. Such a mapping
+    /// counts as missing.
     pub(super) fn read_cached_last_block_number_by_batch_id(
         &self,
         batch_id: U256,
@@ -44,20 +48,12 @@ where
             .into_tx()
             .get::<BatchToLastBlock>(batch_id.to())
             .map_err(internal_eth_error)?;
-        Ok(block_number.map(U256::from))
-    }
-
-    /// Removes resolved block numbers below this network's last Pacaya block threshold.
-    pub(super) fn filter_batch_lookup_block_number(
-        &self,
-        block_number: Option<U256>,
-    ) -> Option<U256> {
-        let threshold = match self.provider.chain_spec().chain().id() {
-            TAIKO_MAINNET_CHAIN_ID => TAIKO_MAINNET_LAST_PACAYA_BATCH_LOOKUP_BLOCK,
-            TAIKO_HOODI_CHAIN_ID => TAIKO_HOODI_LAST_PACAYA_BATCH_LOOKUP_BLOCK,
-            _ => 0,
+        let last_pacaya_block = match self.provider.chain_spec().chain().id() {
+            TAIKO_MAINNET_CHAIN_ID => Some(TAIKO_MAINNET_LAST_PACAYA_BLOCK),
+            TAIKO_HOODI_CHAIN_ID => Some(TAIKO_HOODI_LAST_PACAYA_BLOCK),
+            _ => None,
         };
-        block_number.filter(|block_number| *block_number >= U256::from(threshold))
+        Ok(block_number.filter(|number| Some(*number) > last_pacaya_block).map(U256::from))
     }
 
     /// Returns the parent of block `number`, or `None` at genesis.

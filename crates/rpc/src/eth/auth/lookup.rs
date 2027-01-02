@@ -36,9 +36,9 @@ where
 {
     /// Reads the cached last block number for a batch ID from the database mapping only.
     ///
-    /// Pacaya batches and Shasta proposals are both numbered from 1, so a database that was synced
-    /// before the fork can hold a Pacaya block under the ID of a Shasta proposal. Such a mapping
-    /// counts as missing.
+    /// Shasta numbers its proposals from 1 again, in the table that the Pacaya batches used. A
+    /// database that was synced before the fork can hold a Pacaya block under the ID of a Shasta
+    /// proposal. Such a mapping counts as missing.
     pub(super) fn read_cached_last_block_number_by_batch_id(
         &self,
         batch_id: U256,

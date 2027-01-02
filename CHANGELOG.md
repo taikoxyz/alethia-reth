@@ -1,5 +1,67 @@
 # Changelog
 
+## [2.0.0](https://github.com/taikoxyz/alethia-reth/compare/v1.5.1...v2.0.0) (2027-01-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* **evm:** an Etna block with nonzero difficulty is invalid, and Etna blocks are not limited by zk gas.
+* **chainspec:** passing `--devnet-unzen-timestamp` fails startup as an unknown argument. `TaikoDevnetConfigExt::clone_with_devnet_unzen_timestamp`, `TAIKO_DEVNET_GENESIS_HASH_SHANGHAI`, and `TaikoNodeExtArgs::devnet_unzen_timestamp` are removed.
+
+### Features
+
+* **block:** build and validate Amsterdam blocks for Etna ([#292](https://github.com/taikoxyz/alethia-reth/issues/292)) ([1abca87](https://github.com/taikoxyz/alethia-reth/commit/1abca87928a2bea261767493cc667afe49e107e5))
+* **chainspec:** allow another chain id in the devnet Etna override ([#296](https://github.com/taikoxyz/alethia-reth/issues/296)) ([284fcd7](https://github.com/taikoxyz/alethia-reth/commit/284fcd72b0414d8eba12f6dd85d8bf1100f69038))
+* **chainspec:** introduce the anchorless `Etna` fork ([#248](https://github.com/taikoxyz/alethia-reth/issues/248)) ([91ab570](https://github.com/taikoxyz/alethia-reth/commit/91ab570a28abc2f4ca8df3d3528ea56b176332de))
+* **evm:** drop Etna zk gas and serve Etna on the stock Engine API ([#288](https://github.com/taikoxyz/alethia-reth/issues/288)) ([1ba8a7f](https://github.com/taikoxyz/alethia-reth/commit/1ba8a7fc09c50ac5582145471c65b287dc20e51c))
+* **evm:** enable Glamsterdam execution for Etna ([#291](https://github.com/taikoxyz/alethia-reth/issues/291)) ([69974c5](https://github.com/taikoxyz/alethia-reth/commit/69974c55f45bb4eb3d506ed82f29823ea456f806))
+* **evm:** reprice BLAKE2F, MODEXP and cold accounts on Etna ([#300](https://github.com/taikoxyz/alethia-reth/issues/300)) ([aa78c01](https://github.com/taikoxyz/alethia-reth/commit/aa78c015d0936cca2a806a303f5399cdba596ec4))
+* **payload:** leave the given-list EIP-7928 item bound to import ([#295](https://github.com/taikoxyz/alethia-reth/issues/295)) ([f022efa](https://github.com/taikoxyz/alethia-reth/commit/f022efafb2517716c692f7c052f17d7e30f7d215))
+* **repo:** skip golden touch txs, keep node logs, check withdrawals ([#316](https://github.com/taikoxyz/alethia-reth/issues/316)) ([baf205c](https://github.com/taikoxyz/alethia-reth/commit/baf205c5289fdf51885a340dd9cf5878a98b5a20))
+* **rpc:** let the server response limit bound the witness manifest ([#303](https://github.com/taikoxyz/alethia-reth/issues/303)) ([aa1fde8](https://github.com/taikoxyz/alethia-reth/commit/aa1fde8bb91bd6a9deeafe68fbb7c0ad6f5567b8))
+* **rpc:** page execution witness code by hash ([#298](https://github.com/taikoxyz/alethia-reth/issues/298)) ([74b8646](https://github.com/taikoxyz/alethia-reth/commit/74b86462e43bcc91d2330c310d54a7f6f46ae1a0))
+* **rpc:** reject l1Origin in Etna payload attributes ([#318](https://github.com/taikoxyz/alethia-reth/issues/318)) ([9b4694e](https://github.com/taikoxyz/alethia-reth/commit/9b4694e763e168bf9942772ecef4d1490f8067c2))
+
+
+### Bug Fixes
+
+* **cli:** write log files only when --log.file.max-files is set ([beecaa7](https://github.com/taikoxyz/alethia-reth/commit/beecaa72814539c3f464206734a283a67dd02a7c))
+* **repo:** write log files only when --log.file.max-files is set ([#317](https://github.com/taikoxyz/alethia-reth/issues/317)) ([beecaa7](https://github.com/taikoxyz/alethia-reth/commit/beecaa72814539c3f464206734a283a67dd02a7c))
+* **rpc:** look up the Shasta block when a batch maps to a Pacaya block ([#320](https://github.com/taikoxyz/alethia-reth/issues/320)) ([7975632](https://github.com/taikoxyz/alethia-reth/commit/7975632ab574485eed604922a8dead9edf9ca4fa))
+* **rpc:** reconcile proof history after a staged-sync reorg ([#315](https://github.com/taikoxyz/alethia-reth/issues/315)) ([f15ab2f](https://github.com/taikoxyz/alethia-reth/commit/f15ab2f7fbfa5d539a178d568c75ee4eee7cfd2b))
+* **rpc:** simulate Etna blocks on the parent's beacon root ([#306](https://github.com/taikoxyz/alethia-reth/issues/306)) ([47ae60f](https://github.com/taikoxyz/alethia-reth/commit/47ae60f9a616ff846e0673424f597407809cdad4))
+
+
+### Chores
+
+* **deps:** upgrade op-reth to v2.12.0 ([#290](https://github.com/taikoxyz/alethia-reth/issues/290)) ([754eb85](https://github.com/taikoxyz/alethia-reth/commit/754eb85fdcfd1cc871c7529009af198cdd6163b0))
+
+
+### Code Refactoring
+
+* **engine:** make the Etna byte limit a constant, not an attribute ([#283](https://github.com/taikoxyz/alethia-reth/issues/283)) ([7811db1](https://github.com/taikoxyz/alethia-reth/commit/7811db14abd555119b006b09d17ad8bd4f8a8747))
+* **evm:** migrate Taiko execution to upstream reth and evm2 ([#311](https://github.com/taikoxyz/alethia-reth/issues/311)) ([951a55c](https://github.com/taikoxyz/alethia-reth/commit/951a55c40eb2063a83ab0b2ac1ad8e71fca2c933))
+* **repo:** delete unused and duplicated code ([#313](https://github.com/taikoxyz/alethia-reth/issues/313)) ([c2c2750](https://github.com/taikoxyz/alethia-reth/commit/c2c27508a3ca0f124047d5727694d0247ab44bbd))
+
+
+### Performance Improvements
+
+* **block:** give the block assembler's noop provider the Taiko chain spec ([#289](https://github.com/taikoxyz/alethia-reth/issues/289)) ([5ede87c](https://github.com/taikoxyz/alethia-reth/commit/5ede87c3f07233a016df302f0b211bbaa94c160e))
+* **node:** reuse recovered senders across block build and import ([#319](https://github.com/taikoxyz/alethia-reth/issues/319)) ([a7e37a7](https://github.com/taikoxyz/alethia-reth/commit/a7e37a70ac179ba342ba470f17bdbf02a94c4ecc))
+* **payload:** skip the compressed-size check on Etna pool builds ([#305](https://github.com/taikoxyz/alethia-reth/issues/305)) ([ff83444](https://github.com/taikoxyz/alethia-reth/commit/ff83444816f441d5b51a527616cb2b41bcc7e129))
+
+
+### Workflow
+
+* check Lean zk gas tables against production Rust sources ([#284](https://github.com/taikoxyz/alethia-reth/issues/284)) ([6ccd16f](https://github.com/taikoxyz/alethia-reth/commit/6ccd16f29e2a79982856f89b2f4a7b91a400e616))
+* **repo:** remove [@claude](https://github.com/claude) workflow ([#307](https://github.com/taikoxyz/alethia-reth/issues/307)) ([4c76d94](https://github.com/taikoxyz/alethia-reth/commit/4c76d944f1a73e4840d9494e542b63372c0e5c66))
+* **repo:** remove the automated Claude PR review ([#297](https://github.com/taikoxyz/alethia-reth/issues/297)) ([f49b7ae](https://github.com/taikoxyz/alethia-reth/commit/f49b7ae8eb8dd45a345f36a53d545279e42ac604))
+* **repo:** run release-please with a GitHub App ([#304](https://github.com/taikoxyz/alethia-reth/issues/304)) ([e47a93c](https://github.com/taikoxyz/alethia-reth/commit/e47a93cb782c4671b2736b96a38ddca3e75e549f))
+* **repo:** run the merge gatekeeper when a draft gets ready ([#309](https://github.com/taikoxyz/alethia-reth/issues/309)) ([fbbfd07](https://github.com/taikoxyz/alethia-reth/commit/fbbfd07ce24f97ba413ee36b4334e922fd04870b))
+* **repo:** run the PR title check on pull_request and on ready ([#286](https://github.com/taikoxyz/alethia-reth/issues/286)) ([4c8a4f7](https://github.com/taikoxyz/alethia-reth/commit/4c8a4f7c4758460ae36c9fdf8543576bd7608cec))
+* **repo:** upgrade Node.js to 26.15.1 ([#293](https://github.com/taikoxyz/alethia-reth/issues/293)) ([78cfe37](https://github.com/taikoxyz/alethia-reth/commit/78cfe37d8a158ff4971e474bf3da32853e11e122))
+* **repo:** use the shared AI review ([#308](https://github.com/taikoxyz/alethia-reth/issues/308)) ([4143e2e](https://github.com/taikoxyz/alethia-reth/commit/4143e2e17b607f473d4b2dc9b6e10b2029b5aeff))
+
 ## [1.5.1](https://github.com/taikoxyz/alethia-reth/compare/v1.5.0...v1.5.1) (2026-11-30)
 
 

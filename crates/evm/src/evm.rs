@@ -43,12 +43,20 @@ pub struct TaikoExecutionState {
     pub(crate) standalone: bool,
     /// One-shot request to execute an internal message without transaction-level side effects.
     pub(crate) unmetered_system_call: bool,
+    /// Etna's cold account surcharge in evm2's intrinsic gas for the current recipient.
+    pub(crate) recipient_surcharge: u64,
 }
 
 impl Default for TaikoExecutionState {
     /// Starts standalone, without a context or a meter.
     fn default() -> Self {
-        Self { context: None, meter: None, standalone: true, unmetered_system_call: false }
+        Self {
+            context: None,
+            meter: None,
+            standalone: true,
+            unmetered_system_call: false,
+            recipient_surcharge: 0,
+        }
     }
 }
 

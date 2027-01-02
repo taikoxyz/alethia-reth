@@ -135,11 +135,12 @@ mod tests {
     use alethia_reth_primitives::etna::ETNA_BLOCK_START_CALL_GAS;
     use alloy_consensus::{TxEip1559, TxEip7702};
     use alloy_eips::{
+        eip2930::{AccessList, AccessListItem},
         eip2935::HISTORY_STORAGE_ADDRESS,
         eip4788::{BEACON_ROOTS_ADDRESS, BEACON_ROOTS_CODE},
         eip7702::{Authorization, SignedAuthorization},
     };
-    use alloy_primitives::B256;
+    use alloy_primitives::{B256, hex};
     use evm2::{
         AccountInfo, Inspector, NoopInspector,
         bytecode::Bytecode,
@@ -147,6 +148,7 @@ mod tests {
         interpreter::{InstrStop, Interpreter, Message, MessageResult, op as opcode},
         registry::HandlerError,
     };
+    use reth_evm::EvmEnv;
     use reth_evm_ethereum::EthEvmEnv;
 
     use super::*;
@@ -450,8 +452,8 @@ mod tests {
             (TaikoSpecId::SHASTA, false, 0),
             (TaikoSpecId::UNZEN, true, 21_016),
             (TaikoSpecId::UNZEN, false, 46_016),
-            (TaikoSpecId::ETNA, true, 18_016),
-            (TaikoSpecId::ETNA, false, 253_622),
+            (TaikoSpecId::ETNA, true, 20_064),
+            (TaikoSpecId::ETNA, false, 255_670),
         ] {
             let mut db = InMemoryDB::default();
             fund(&mut db, caller);
@@ -695,6 +697,186 @@ mod tests {
     }
 
     #[test]
+    fn fixed_gas_blake2f_call_needs_twice_the_gas_on_etna() {
+        use opcode::{MSTORE8, PUSH1, SSTORE, STATICCALL, STOP};
+
+        let caller = Address::with_last_byte(0xA1);
+        for (spec, gas, succeeds) in
+            [(TaikoSpecId::UNZEN, 100, 1), (TaikoSpecId::ETNA, 100, 0), (TaikoSpecId::ETNA, 200, 1)]
+        {
+            // Calls `0x09` for 100 rounds with `gas` and stores the success flag in slot 0.
+            let code = [
+                PUSH1, 100, PUSH1, 3, MSTORE8, PUSH1, 0, PUSH1, 0, PUSH1, 213, PUSH1, 0, PUSH1, 9,
+                PUSH1, gas, STATICCALL, PUSH1, 0, SSTORE, STOP,
+            ];
+            for inspected in [false, true] {
+                let mut db = InMemoryDB::default();
+                insert_code(&mut db, PROBE, code);
+                fund(&mut db, caller);
+                let mut evm = create_evm(db, fork_env(167_001, spec), inspected);
+                let result = evm.transact(&user_tx(caller, 200_000)).unwrap().detach();
+                assert!(result.result.is_success(), "{spec:?}: {:?}", result.result);
+                assert_eq!(slot_value(&result, PROBE, 0), U256::from(succeeds), "{spec:?} {gas}");
+            }
+        }
+    }
+
+    /// Calls `PROBE` with `listed` in the access list.
+    fn access_list_tx(caller: Address, listed: Address, gas_limit: u64) -> RecoveredTxEnvelope {
+        let item = AccessListItem { address: listed, storage_keys: Vec::new() };
+        let tx = TxEip1559 {
+            chain_id: 167_001,
+            to: TxKind::Call(PROBE),
+            gas_limit,
+            max_fee_per_gas: u128::from(REPLAY_BASEFEE),
+            access_list: AccessList(vec![item]),
+            ..Default::default()
+        };
+        Recovered::new_unchecked(TxEnvelope::Eip1559(tx), caller)
+    }
+
+    #[test]
+    fn etna_charges_2048_more_for_a_cold_account_before_reading_its_code() {
+        let caller = Address::with_last_byte(0xA1);
+        let target = Address::with_last_byte(0xA3);
+        let code_hash = B256::repeat_byte(0xC0);
+        // The call pays 15,000 gas, 203 for the opcodes with a warm target, and either
+        // 2,900 + 2,048 for a cold one or 4,180 + 2,048 to list it.
+        for (listed, price) in [(false, 20_151), (true, 21_431)] {
+            for (gas_limit, succeeds) in [(price - 1, false), (price, true)] {
+                for inspected in [false, true] {
+                    let mut db = InMemoryDB::default();
+                    fund(&mut db, caller);
+                    let code = [opcode::PUSH1, 0xA3, opcode::EXTCODESIZE, opcode::STOP];
+                    insert_code(&mut db, PROBE, code);
+                    // Only a code read adds this hash to the cached contracts.
+                    db.insert_account_info(
+                        &target,
+                        AccountInfo { code_hash, ..Default::default() },
+                    );
+                    let mut evm = create_evm(db, fork_env(167_001, TaikoSpecId::ETNA), inspected);
+                    let tx = if listed {
+                        access_list_tx(caller, target, gas_limit)
+                    } else {
+                        user_tx(caller, gas_limit)
+                    };
+                    let result = evm.call_tx(&tx).unwrap();
+                    assert_eq!(result.is_success(), succeeds, "{listed} {gas_limit}: {result:?}");
+                    assert_eq!(
+                        evm.overlay_db().cache.contracts.contains_key(&code_hash),
+                        succeeds,
+                        "{listed} {gas_limit}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn etna_raises_the_cold_price_of_every_account_access() {
+        let caller = Address::with_last_byte(0xA1);
+        let target = Address::with_last_byte(0xA3);
+        let delegated = Address::with_last_byte(0xA4);
+        for (name, code, premium) in [
+            ("BALANCE", &hex!("60a331")[..], 4_948),
+            ("EXTCODESIZE", &hex!("60a33b"), 4_948),
+            ("EXTCODECOPY", &hex!("5f5f5f60a33c"), 4_948),
+            ("EXTCODEHASH", &hex!("60a33f"), 4_948),
+            ("CALL", &hex!("5f5f5f5f5f60a35af1"), 4_948),
+            ("CALLCODE", &hex!("5f5f5f5f5f60a35af2"), 4_948),
+            ("DELEGATECALL", &hex!("5f5f5f5f60a35af4"), 4_948),
+            ("STATICCALL", &hex!("5f5f5f5f60a35afa"), 4_948),
+            ("CALL to a delegated account", &hex!("5f5f5f5f5f60a45af1"), 4_948),
+            // A warm beneficiary costs nothing, so a cold one also pays the 100 gas of the access.
+            ("SELFDESTRUCT", &hex!("60a3ff"), 5_048),
+        ] {
+            let mut db = InMemoryDB::default();
+            fund(&mut db, caller);
+            insert_code(&mut db, PROBE, Bytes::copy_from_slice(code));
+            let delegation = AccountInfo::default().with_code(Bytecode::new_eip7702(target));
+            db.insert_account_info(&delegated, delegation);
+            let mut evm = create_evm(db, fork_env(167_001, TaikoSpecId::ETNA), false);
+            let [cold, warm] = [user_tx(caller, 100_000), access_list_tx(caller, target, 100_000)]
+                .map(|tx| {
+                    let result = evm.call_tx(&tx).unwrap();
+                    assert!(result.is_success(), "{name}: {result:?}");
+                    result.tx_gas_used()
+                });
+            assert_eq!(cold, warm - 6_228 + premium, "{name}");
+        }
+    }
+
+    #[test]
+    fn etna_inspector_can_simulate_a_transaction_during_execution() {
+        /// Simulates its transaction at the first step and keeps the gas used.
+        struct Simulator(Option<RecoveredTxEnvelope>, u64);
+
+        impl Inspector<TaikoEvmTypes> for Simulator {
+            fn step(&mut self, interp: &mut Interpreter<'_, '_, TaikoEvmTypes>) {
+                if let Some(tx) = self.0.take() {
+                    self.1 = interp.host().call_tx(&tx).unwrap().tx_gas_used();
+                }
+            }
+        }
+
+        let [caller, other] = [0xA1, 0xA2].map(Address::with_last_byte);
+        let mut db = InMemoryDB::default();
+        fund(&mut db, caller);
+        fund(&mut db, other);
+        insert_code(&mut db, PROBE, [opcode::STOP]);
+        let mut evm = TaikoEvmFactory.create_evm(db, etna_env());
+        let mut simulator = Simulator(Some(user_tx(other, 15_000)), 0);
+        let result = evm.transact_with_inspector(&user_tx(caller, 100_000), &mut simulator);
+        assert!(result.unwrap().discard().is_success());
+        assert_eq!(simulator.1, 15_000);
+    }
+
+    #[test]
+    fn etna_keeps_the_amsterdam_charges_for_the_recipient_and_creation() {
+        let caller = Address::with_last_byte(0xA1);
+        let other = TxKind::Call(Address::with_last_byte(0x99));
+        let env = fork_env(167_001, TaikoSpecId::ETNA);
+        // The transaction pool checks the gas limit with these rules.
+        let pool_rules = env.transaction_validation_gas_rules();
+        let mut db = InMemoryDB::default();
+        fund(&mut db, caller);
+        insert_code(&mut db, PROBE, hex!("609931"));
+        let mut evm = create_evm(db, env, false);
+        for (to, value, input_len, listed, price) in [
+            (other, 1, 0, 0, 21_000),
+            (other, 0, 0, 0, 15_000),
+            (TxKind::Call(caller), 1, 0, 0, 12_000),
+            (TxKind::Create, 1, 0, 0, 24_000),
+            // The calldata floor also contains the recipient's charge.
+            (other, 0, 1_000, 0, 79_000),
+            (other, 0, 0, 1, 21_228),
+        ] {
+            let input = Bytes::from(vec![1; input_len]);
+            let value = U256::from(value);
+            let gas = pool_rules.calculate(caller, to, value, &input, listed, 0, 0);
+            assert_eq!(gas.intrinsic_gas.max(gas.floor_gas), price);
+            for (gas_limit, valid) in [(price - 1, false), (price, true)] {
+                let item = AccessListItem { address: PROBE, storage_keys: Vec::new() };
+                let tx = TxEip1559 {
+                    chain_id: 167_001,
+                    to,
+                    value,
+                    input: input.clone(),
+                    gas_limit,
+                    max_fee_per_gas: u128::from(REPLAY_BASEFEE),
+                    access_list: AccessList(vec![item; listed as usize]),
+                    ..Default::default()
+                };
+                let tx = Recovered::new_unchecked(TxEnvelope::Eip1559(tx), caller);
+                let result = evm.validate_tx(&tx);
+                assert_eq!(result.is_ok(), valid, "{to:?} {gas_limit}: {result:?}");
+            }
+        }
+        // Execution on the same EVM pays Etna's price for a cold account: 15,000 + 3 + 5,048.
+        assert_eq!(evm.call_tx(&user_tx(caller, 100_000)).unwrap().tx_gas_used(), 20_051);
+    }
+
+    #[test]
     fn unmetered_system_call_starts_with_a_transaction_access_set() {
         let beneficiary = Address::with_last_byte(0xBB);
         let accessed = [
@@ -707,7 +889,7 @@ mod tests {
             Address::with_last_byte(0x99),
         ];
         // For each address, stores the gas difference around `PUSH20 a BALANCE POP GAS`, which
-        // is the BALANCE cost plus 7: 107 for a warm address and 3,007 for a cold one.
+        // is the BALANCE cost plus 7: 107 for a warm address and 5,055 for a cold one.
         let mut code = Vec::new();
         for (slot, address) in (0u8..).zip(accessed) {
             code.extend_from_slice(&[opcode::GAS, opcode::PUSH20]);
@@ -741,7 +923,7 @@ mod tests {
         let result = call_probe(&mut evm);
         let costs: Vec<_> =
             (0..accessed.len() as u64).map(|slot| slot_value(&result, PROBE, slot)).collect();
-        assert_eq!(costs, [107u64, 107, 107, 107, 3_007, 3_007, 3_007].map(U256::from));
+        assert_eq!(costs, [107u64, 107, 107, 107, 5_055, 5_055, 5_055].map(U256::from));
     }
 
     #[test]

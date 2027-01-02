@@ -1,14 +1,15 @@
 use alethia_reth_primitives::ETNA_BASEFEE_SHARING_PCTG;
 use evm2::{
     BaseEvmConfig, Evm, EvmConfig, EvmConfigSelector, EvmFeatures, ExecutionConfig, NoopInspector,
-    OpcodeConfig, Precompiles, SpecId, Version, constants::MAX_TX_TOTAL_GAS_LIMIT_AMSTERDAM,
-    env::BlockEnv, evm::DynDatabase,
+    OpcodeConfig, SpecId, Version, constants::MAX_TX_TOTAL_GAS_LIMIT_AMSTERDAM, env::BlockEnv,
+    evm::DynDatabase, version::GasId,
 };
 use reth_evm_ethereum::EthEvmEnv;
 
 use crate::{
     evm::{TaikoEvm, TaikoEvmExtraExecutionCtx, TaikoEvmTypes, TaikoExecutionState},
     handler::taiko_tx_registry,
+    precompiles::precompiles_for,
     spec::TaikoSpecId,
     zk_gas::{adapter::ZkGasInspector, meter::ZkGasMeter, operands, schedule::schedule_for},
 };
@@ -51,11 +52,25 @@ impl EvmConfigSelector<TaikoEvmTypes> for TaikoConfigSelector {
     }
 }
 
-/// Removes Amsterdam's default combined gas cap for Etna, preserving the 2²⁴ regular gas
-/// cap and any nondefault combined limit supplied by a simulation.
+/// Gas that Etna adds to each cold account access and to each access-list address. It is flat
+/// because evm2 learns a code's length only after reading it. A charge by length could run out of
+/// gas after the read, which leaves the code in the witness for the price of the access alone.
+pub(crate) const ETNA_COLD_ACCOUNT_SURCHARGE: u32 = 2_048;
+
+/// Etna's price for a cold account, on top of the warm access price. Amsterdam's is 2,900.
+const ETNA_COLD_ACCOUNT_GAS: u32 = 2_900 + ETNA_COLD_ACCOUNT_SURCHARGE;
+
+/// Etna's price for an access-list address. Amsterdam's is 4,180.
+const ETNA_ACCESS_LIST_ADDRESS_GAS: u32 = 4_180 + ETNA_COLD_ACCOUNT_SURCHARGE;
+
+/// Raises Etna's access-list price and removes Amsterdam's default combined gas cap, preserving
+/// the 2²⁴ regular gas cap and any nondefault combined limit supplied by a simulation.
 fn taiko_version(spec: TaikoSpecId, mut version: Version) -> Version {
-    if spec == TaikoSpecId::ETNA && version.tx_total_gas_cap == MAX_TX_TOTAL_GAS_LIMIT_AMSTERDAM {
-        version.tx_total_gas_cap = u64::MAX;
+    if spec.is_enabled_in(TaikoSpecId::ETNA) {
+        version.gas_params.set(GasId::TxAccessListAddressCost, ETNA_ACCESS_LIST_ADDRESS_GAS);
+        if version.tx_total_gas_cap == MAX_TX_TOTAL_GAS_LIMIT_AMSTERDAM {
+            version.tx_total_gas_cap = u64::MAX;
+        }
     }
     version
 }
@@ -75,6 +90,11 @@ impl TaikoEvmFactory {
         // Like revm, resolve markers on every fork; the registry rejects type-4 txs until Unzen.
         if !spec.is_enabled_in(TaikoSpecId::UNZEN) {
             version.features.insert(EvmFeatures::EIP7702);
+        }
+        // `evm_env` keeps Amsterdam's price because the transaction pool computes the recipient's
+        // charge from it.
+        if spec.is_enabled_in(TaikoSpecId::ETNA) {
+            version.gas_params.set(GasId::ColdAccountAdditionalCost, ETNA_COLD_ACCOUNT_GAS);
         }
         ExecutionConfig::for_spec_and_version(spec, version)
     }
@@ -120,7 +140,7 @@ impl TaikoEvmFactory {
             env.block,
             taiko_tx_registry(env.spec),
             db,
-            Precompiles::base(env.spec.into()),
+            precompiles_for(env.spec),
         );
         self.configure_evm(&mut inner);
         // Match evm2's native fiber size. Host calls recurse on this stack even in debug builds.

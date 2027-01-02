@@ -225,24 +225,17 @@ where
 
     /// Retrieves the last L1 origin for the given batch ID.
     async fn last_l1_origin_by_batch_id(&self, batch_id: U256) -> RpcResult<Option<RpcL1Origin>> {
-        let Some(block_id) = self.last_block_id_by_batch_id(batch_id).await? else {
-            return Ok(None);
-        };
-        self.read_l1_origin_by_block_id(block_id)
+        self.read_l1_origin_by_block_id(self.resolve_last_block_number_by_batch_id(batch_id)?)
     }
 
     /// Retrieves the last block ID for the given batch ID.
     async fn last_block_id_by_batch_id(&self, batch_id: U256) -> RpcResult<Option<U256>> {
-        Ok(self.filter_batch_lookup_block_number(Some(
-            self.resolve_last_block_number_by_batch_id(batch_id)?,
-        )))
+        self.resolve_last_block_number_by_batch_id(batch_id).map(Some)
     }
 
     /// Retrieves the cached last block ID for the given batch ID without fallback scanning.
     async fn last_certain_block_id_by_batch_id(&self, batch_id: U256) -> RpcResult<Option<U256>> {
-        Ok(self.filter_batch_lookup_block_number(
-            self.read_cached_last_block_number_by_batch_id(batch_id)?,
-        ))
+        self.read_cached_last_block_number_by_batch_id(batch_id)
     }
 
     /// Retrieves the cached L1 origin for the given batch ID without fallback scanning.

@@ -1,5 +1,5 @@
 use super::{lookup::MAX_BACKWARD_SCAN_BLOCKS, *};
-use alethia_reth_chainspec::{TAIKO_DEVNET, TAIKO_MAINNET, hardfork::TaikoHardfork};
+use alethia_reth_chainspec::{TAIKO_DEVNET, TAIKO_HOODI, TAIKO_MAINNET, hardfork::TaikoHardfork};
 use alethia_reth_consensus::validation::ANCHOR_V4_SELECTOR;
 use alethia_reth_db::model::{
     BatchToLastBlock, STORED_L1_HEAD_ORIGIN_KEY, StoredL1HeadOriginTable, StoredL1Origin,
@@ -320,25 +320,39 @@ fn returns_last_certain_l1_origin_from_mapping() {
 }
 
 #[test]
-fn filters_batch_lookup_results_below_network_threshold() {
-    let batch_id = U256::from(1u64);
-    let block_id = U256::from(2u64);
-    let genesis_header = Header { number: 0, gas_limit: 1_000_000, ..Default::default() };
-
-    let (factory, mut provider_rw) = create_taiko_test_provider_factory_with_genesis_and_chain_spec(
-        Arc::new(TAIKO_MAINNET.inner.clone()),
-    );
+/// A database that was synced before the Shasta fork can hold a Pacaya block under the ID of a
+/// Shasta proposal. The lookup must find the Shasta block instead.
+fn ignores_cached_pacaya_blocks() {
+    let proposal_id = U256::from(1);
+    for (chain_spec, last_pacaya_block) in
+        [(&TAIKO_MAINNET, 4_990_434u64), (&TAIKO_HOODI, 3_951_005)]
     {
-        let tx = provider_rw.tx_mut();
-        tx.put::<BatchToLastBlock>(batch_id.to(), block_id.to()).expect("insert batch mapping");
+        let (factory, provider_rw) = create_taiko_test_provider_factory_with_genesis_and_chain_spec(
+            Arc::new(chain_spec.inner.clone()),
+        );
+        insert_anchor_block(&provider_rw, 1, proposal_extra(1));
+        let head_header = insert_anchor_block(&provider_rw, 2, proposal_extra(2));
+        provider_rw.commit().expect("commit");
+        let api = create_test_api(factory, head_header);
+
+        for (cached, certain, resolved) in [
+            (last_pacaya_block - 1, None, 1),
+            (last_pacaya_block, None, 1),
+            (last_pacaya_block + 1, Some(last_pacaya_block + 1), last_pacaya_block + 1),
+        ] {
+            api.store_batch_to_last_block(proposal_id, U256::from(cached)).unwrap();
+            assert_eq!(
+                api.resolve_last_block_number_by_batch_id(proposal_id).unwrap(),
+                U256::from(resolved),
+                "cached block {cached}"
+            );
+            assert_eq!(
+                api.read_cached_last_block_number_by_batch_id(proposal_id).unwrap(),
+                certain.map(U256::from),
+                "cached block {cached}"
+            );
+        }
     }
-    provider_rw.commit().expect("commit");
-
-    let api = create_test_api(factory, genesis_header);
-    let raw_resolved = api.read_cached_last_block_number_by_batch_id(batch_id).unwrap();
-
-    assert_eq!(raw_resolved, Some(block_id));
-    assert_eq!(api.filter_batch_lookup_block_number(raw_resolved), None);
 }
 
 #[test]
